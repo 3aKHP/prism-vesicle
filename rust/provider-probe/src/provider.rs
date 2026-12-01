@@ -1,8 +1,27 @@
-use crate::{completion::Completion, stream};
+use crate::{
+    completion::{Completion, Message, ToolDefinition},
+    stream,
+};
 use serde_json::{Value, json};
 use std::time::Duration;
 
-async fn generate(port: u16, messages: &[Value]) -> Result<Completion, &'static str> {
+fn message(value: &Message<'_>) -> Value {
+    match value {
+        Message::System(content) => json!({"role":"system","content":content}),
+        Message::User(content) => json!({"role":"user","content":content}),
+        Message::AssistantCall { content, call } => json!({
+            "role":"assistant","content":if content.is_empty(){None}else{Some(content)},
+            "tool_calls":[{"id":call.id,"type":"function","function":{"name":call.name,"arguments":call.arguments}}]
+        }),
+        Message::Tool { id, content } => json!({"role":"tool","tool_call_id":id,"content":content}),
+    }
+}
+
+pub(super) async fn generate(
+    port: u16,
+    messages: &[Message<'_>],
+    tools: &[ToolDefinition],
+) -> Result<Completion, &'static str> {
     rustls::crypto::ring::default_provider()
         .install_default()
         .map_err(|_| "probe.tls_provider_failed")?;
@@ -13,15 +32,12 @@ async fn generate(port: u16, messages: &[Value]) -> Result<Completion, &'static 
         .timeout(Duration::from_secs(8))
         .build()
         .map_err(|_| "probe.client_failed")?;
-    let request = json!({
-        "model": "oracle-model",
-        "messages": messages,
-        "tools": [{"type": "function", "function": {"name": "write_file", "parameters": {
-            "type": "object", "properties": {"path": {"type": "string"}, "content": {"type": "string"}},
-            "required": ["path", "content"]
-        }}}],
-        "stream": true
-    });
+    let messages: Vec<_> = messages.iter().map(message).collect();
+    let tools: Vec<_> = tools.iter().map(|tool| json!({"type":"function","function":{"name":tool.name,"parameters":tool.schema}})).collect();
+    let mut request = json!({"model":"oracle-model","messages":messages,"stream":true});
+    if !tools.is_empty() {
+        request["tools"] = json!(tools);
+    }
     let response = client
         .post(format!("http://127.0.0.1:{port}/v1/chat/completions"))
         .json(&request)
@@ -41,24 +57,4 @@ async fn generate(port: u16, messages: &[Value]) -> Result<Completion, &'static 
         return Err("probe.expected_sse");
     }
     stream::read(response).await
-}
-
-pub(super) async fn first(port: u16) -> Result<Completion, &'static str> {
-    generate(port, &[json!({"role":"user","content":crate::PROMPT})]).await
-}
-
-pub(super) async fn continue_after(
-    port: u16,
-    prompt: &str,
-    content: &str,
-    call: &crate::completion::ToolCall,
-    result: &str,
-) -> Result<Completion, &'static str> {
-    let messages = [
-        json!({"role":"user","content":prompt}),
-        json!({"role":"assistant","content":if content.is_empty(){None}else{Some(content)},
-            "tool_calls":[{"id":call.id,"type":"function","function":{"name":call.name,"arguments":call.arguments}}]}),
-        json!({"role":"tool","tool_call_id":call.id,"content":result}),
-    ];
-    generate(port, &messages).await
 }

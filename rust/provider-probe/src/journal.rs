@@ -11,12 +11,29 @@ use crate::completion::ToolCall;
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "event", rename_all = "camelCase", deny_unknown_fields)]
 pub(super) enum Event {
-    Start { prompt: String },
-    Proposal { content: String, call: ToolCall },
-    Decision { id: String, allow: bool },
-    ToolResult { id: String, content: String },
+    Start {
+        prompt: String,
+    },
+    StartEtl {
+        prompt: String,
+        harness: crate::harness::Identity,
+    },
+    Proposal {
+        content: String,
+        call: ToolCall,
+    },
+    Decision {
+        id: String,
+        allow: bool,
+    },
+    ToolResult {
+        id: String,
+        content: String,
+    },
     Continuing,
-    Reply { content: String },
+    Reply {
+        content: String,
+    },
 }
 
 const MAX_JOURNAL: u64 = 4 * 1024 * 1024;
