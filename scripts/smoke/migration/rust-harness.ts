@@ -39,15 +39,17 @@ try {
     const server = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(request) {
       const body = await request.json();
       requests++;
-      assert.deepEqual(body.tools.map((tool: { function: { name: string } }) => tool.function.name), ["write_file", "request_confirmation"]);
-      assert.deepEqual(body.tools[1].function.parameters.properties.gate.enum, ["blueprint-confirmation", "phase-confirmation"]);
       const input = [{ role: "system", content: system }, { role: "user", content: fixture.prompt }];
       let delta: object;
       if (requests === 1) {
+        assert.deepEqual(body.tools.map((tool: { function: { name: string } }) => tool.function.name), ["write_file", "request_confirmation"]);
+        assert.deepEqual(body.tools[1].function.parameters.properties.gate.enum, ["blueprint-confirmation", "phase-confirmation"]);
+
         assert.deepEqual(body.messages, input);
         delta = { content: proposal.content, tool_calls: [{ index: 0, ...wireCall }] };
       } else {
         assert.equal(requests, 2);
+        assert.equal(body.tools, undefined);
         const journal = (await readFile(join(root, "probe-session.jsonl"), "utf8")).trimEnd().split("\n").map(line => JSON.parse(line));
         assert.deepEqual(journal[0].harness, { id: manifest.id, version: manifest.version, manifestSha256, engine: "etl" });
         const result = journal[3].content;

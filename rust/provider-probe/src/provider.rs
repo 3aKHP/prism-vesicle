@@ -34,7 +34,10 @@ pub(super) async fn generate(
         .map_err(|_| "probe.client_failed")?;
     let messages: Vec<_> = messages.iter().map(message).collect();
     let tools: Vec<_> = tools.iter().map(|tool| json!({"type":"function","function":{"name":tool.name,"parameters":tool.schema}})).collect();
-    let request = json!({"model":"oracle-model","messages":messages,"tools":tools,"stream":true});
+    let mut request = json!({"model":"oracle-model","messages":messages,"stream":true});
+    if !tools.is_empty() {
+        request["tools"] = json!(tools);
+    }
     let response = client
         .post(format!("http://127.0.0.1:{port}/v1/chat/completions"))
         .json(&request)

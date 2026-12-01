@@ -260,8 +260,7 @@ pub(super) async fn resume(port: u16, root: &Path) -> Result<Value, &'static str
     if let Some(follow_up) = follow_up.as_deref() {
         messages.push(Message::User(follow_up));
     }
-    let final_response =
-        provider::generate(port, &messages, &tool_surface(engine.as_ref())).await?;
+    let final_response = provider::generate(port, &messages, &[]).await?;
     if !final_response.tool_calls.is_empty() {
         return Err("host.expected_final_text");
     }
