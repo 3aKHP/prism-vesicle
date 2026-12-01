@@ -123,6 +123,14 @@ jobs:
         if: steps.rust.outputs.enabled == 'true'
         timeout-minutes: 2
         run: bun scripts/smoke/migration/rust-attachments.ts
+      - name: Check the Rust provider stream against the TS reference
+        if: steps.rust.outputs.enabled == 'true'
+        timeout-minutes: 3
+        run: bun scripts/smoke/migration/rust-provider.ts
+      - name: Exercise the Rust headless tool loop across process restarts
+        if: steps.rust.outputs.enabled == 'true'
+        timeout-minutes: 3
+        run: bun scripts/smoke/migration/rust-tool-loop.ts
       - name: Recover a staged candidate from a copied legacy session
         if: steps.rust.outputs.enabled == 'true'
         timeout-minutes: 2

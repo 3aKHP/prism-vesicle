@@ -12,6 +12,8 @@ The Rust development CLI also exercises [candidate recovery on a separate legacy
 
 A separate [Rust MCP SDK probe](./docs/dev/RUST_MCP_PROBE.md) exercises explicit legacy/modern connections, errors, cancellation and bounded authenticated read-only acceptance. It is not a product Registry integration or full MCP parity claim.
 
+The [Rust provider stream probe](./docs/dev/RUST_DEVELOPMENT.md#provider-stream-probe) makes a single synthetic Chat Completions request over loopback. It reports a textual response or one proposed function call after the stream terminates and exits on an incomplete response. A [headless tool-loop fixture](./docs/dev/RUST_DEVELOPMENT.md#headless-tool-loop) adds a one-time allow/deny decision, create-only note publication and continuation across process restarts using its own append-only journal.
+
 ## Version & Capabilities
 
 Repository package version: **1.1.1**; the Unreleased section of the changelog records changes after that baseline. The `State` column tracks the current development contract rather than the latest public artifact: `released` = enabled by default and intended for the next accepted candidate; `experimental` = shipped for explicit opt-in while real-provider acceptance remains incomplete, or while a passing gate awaits graduation into a released candidate; `deferred` = not included (see [Known Limits & Deferred Work](#known-limits--deferred-work)). See [`CHANGELOG.md`](./CHANGELOG.md) and the public GitHub Release for the exact contents of each published version.
