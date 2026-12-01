@@ -28,6 +28,14 @@ Tool-result records and metadata containing tool calls fail explicitly, so unfin
 
 Verification allows at most 1024 references, 20 MiB per file and 100 MiB of unique verified bytes. Reads are bounded and duplicate references share one file check. Components beneath the explicitly selected project root reject symlinks and Windows reparse points (including junctions); canonical containment is checked as well. The selected root itself may be resolved from a user-supplied path. This is an inspection of a quiescent local store, **not** an atomic filesystem capability against concurrent directory replacement, a model-tool path guard, or permission to restore files. Future model-visible access must use the owning tool/path-guard boundary.
 
+## Candidate Recovery Fixture
+
+`vesicle-rust-dev restore-candidate SOURCE FIXTURE_COPY HEAD [--stage-only]` reads the TS `fixture.jsonl` transcript, checks the two candidate branches and their paired write calls, and verifies both attachment stores and the source backups. It supports the synthetic corpus format with one manifest-controlled artifact at `workspace/candidate.txt`. Supply a separate, quiescent copy of the complete source project. The tool refuses a linked or mismatched project component, damaged attachments, unknown manifest shapes and changed destination bytes.
+
+The probe locks the destination, syncs a pending record and the staged artifact, then replaces the destination note. It commits the selected leaf in `.vesicle/candidate-recovery.json`. The original transcript bytes are preserved in both trees. An interrupted invocation can retry the same target when the pending record and artifact match. `--stage-only` emits a failure before publication so the smoke can stop there and exercise a separate process retry. The smoke also exercises the state between the artifact rename and the final commit. This fixture covers one switch and process interruption. General in-place session continuation, concurrent non-probe editing and power-loss repair remain outside its scope.
+
+Run `bun scripts/smoke/migration/rust-recovery.ts` after building `vesicle-rust-dev`. The lane combines the synthetic candidate file-history and attachment inputs and checks the original trees and both sides of the staged commit.
+
 ## Build And Verification
 
 Install [rustup](https://rust-lang.github.io/rustup/installation/index.html), then run from the repository root:

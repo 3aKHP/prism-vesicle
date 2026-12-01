@@ -7,6 +7,9 @@ mod json;
 mod preferences;
 mod provider_state;
 mod records;
+mod recovery;
+
+pub use recovery::{CandidatePlan, plan_candidate_recovery};
 
 use serde_json::{Value, json};
 
@@ -30,7 +33,7 @@ pub fn inspect(input: &str, head: Option<&str>) -> Result<Value, InspectError> {
     if input.len() > MAX_INPUT_BYTES {
         return Err(InspectError::new("session.input_too_large"));
     }
-    let records = records::parse(input)?;
+    let records = records::parse(input, records::Scope::Inspect)?;
     let branch = records::branch(&records, head)?;
     let preferences = preferences::project(&records);
     let host_state = host_state::project(&records, preferences.clone())?;

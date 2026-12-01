@@ -8,6 +8,8 @@ _Development snapshot date: 2026-09-05. Published package version: 1.1.0 (npm `l
 
 A separate, non-published Cargo workspace provides `vesicle-rust-dev` with help/version and bounded, read-only `inspect-session FILE [--head UUID]`. It normalizes legacy links, selects nested ancestry and projects physical-order host preferences plus persisted migration/Skill identity while retaining opaque metadata. Explicit `verify-attachments PROJECT FILE` checks attachment reference paths, size, SHA-256 and media signatures. Unsupported record kinds fail explicitly; installed Harness/Skill bodies, migration transactions, provider history and file restoration remain unimplemented. Linux and native Windows CI launch the binary and compare the supported record subset with TS. It does not replace the TypeScript product or its release artifacts. See [`docs/dev/RUST_DEVELOPMENT.md`](./docs/dev/RUST_DEVELOPMENT.md).
 
+The Rust development CLI also exercises [candidate recovery on a separate legacy fixture copy](./docs/dev/RUST_DEVELOPMENT.md#candidate-recovery-fixture), including a staged interruption and retry.
+
 A separate [Rust MCP SDK probe](./docs/dev/RUST_MCP_PROBE.md) exercises explicit legacy/modern connections, errors, cancellation and bounded authenticated read-only acceptance. It is not a product Registry integration or full MCP parity claim.
 
 ## Version & Capabilities

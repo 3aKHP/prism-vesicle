@@ -2,9 +2,10 @@ use std::env;
 use std::io::{self, Write};
 use std::process::ExitCode;
 
+mod candidate_recovery;
 mod session_inspection;
 
-const HELP: &str = "vesicle-rust-dev — Rust development entry\n\nUsage: vesicle-rust-dev [--help | --version]\n       vesicle-rust-dev inspect-session FILE [--head UUID]\n       vesicle-rust-dev verify-attachments PROJECT FILE [--head UUID]\n\nBoth commands are read-only; inspect-session does not verify attachments.\nThis prototype has no interactive or provider runtime yet.\nUse the existing vesicle command for supported workflows.\n";
+const HELP: &str = "vesicle-rust-dev — Rust development entry\n\nUsage: vesicle-rust-dev [--help | --version]\n       vesicle-rust-dev inspect-session FILE [--head UUID]\n       vesicle-rust-dev verify-attachments PROJECT FILE [--head UUID]\n\n       vesicle-rust-dev restore-candidate SOURCE FIXTURE_COPY HEAD [--stage-only]\n\nInspection is read-only. Restore applies to a separate candidate fixture copy.\nThis prototype has no interactive or provider runtime yet.\nUse the existing vesicle command for supported workflows.\n";
 const VERSION: &str = concat!("vesicle-rust-dev ", env!("CARGO_PKG_VERSION"), "\n");
 
 fn main() -> ExitCode {
@@ -30,6 +31,14 @@ fn main() -> ExitCode {
                 && head.to_str().is_some_and(|head| !head.is_empty()) =>
         {
             session_inspection::verify(project, path, head.to_str())
+        }
+        [command, source, copy, leaf] if command == "restore-candidate" => {
+            candidate_recovery::restore(source, copy, leaf, false)
+        }
+        [command, source, copy, leaf, stage]
+            if command == "restore-candidate" && stage == "--stage-only" =>
+        {
+            candidate_recovery::restore(source, copy, leaf, true)
         }
         _ => {
             let _ = writeln!(
