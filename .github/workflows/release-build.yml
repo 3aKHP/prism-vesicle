@@ -142,7 +142,8 @@ jobs:
       - name: Install the Windows ConPTY smoke driver
         if: steps.rust.outputs.enabled == 'true' && runner.os == 'Windows'
         timeout-minutes: 2
-        run: python -m pip install --only-binary=:all: --no-deps pywinpty==3.1.2
+        run: >-
+          python -m pip install --only-binary=:all: --no-deps pywinpty==3.1.2 pyte==0.8.2 wcwidth==0.2.13
       - name: Exercise native Windows console input and exit
         if: steps.rust.outputs.enabled == 'true' && runner.os == 'Windows'
         timeout-minutes: 2

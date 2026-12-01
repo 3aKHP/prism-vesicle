@@ -1,9 +1,9 @@
 """Exercise the native Windows binary with console input and a clean exit."""
 from pathlib import Path
-import re
 import select
 import time
 
+from pyte import Screen, Stream
 from winpty import Backend, PtyProcess
 
 child = PtyProcess.spawn(
@@ -11,23 +11,21 @@ child = PtyProcess.spawn(
     dimensions=(24, 80),
     backend=Backend.ConPTY,
 )
-transcript = ""
+screen = Screen(80, 24)
+stream = Stream(screen)
 
 def observe(needle, timeout=8):
-    global transcript
     expires = time.monotonic() + timeout
-    while needle not in re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", transcript):
+    while not any(needle in line for line in screen.display):
         remaining = expires - time.monotonic()
         assert remaining > 0 and select.select([child.fileobj], [], [], remaining)[0], f"Missing terminal marker {needle!r}"
-        transcript += child.read(8192)
+        stream.feed(child.read(8192))
 
 try:
     observe("0 graphemes")
     child.write("x")
-    observe("1 grapheme")
+    observe("1 grapheme ")
     child.write("\x1a")  # Ctrl+Z restores the original draft.
-    # Inspect only frames generated after the undo key.
-    transcript = ""
     observe("0 graphemes")
     child.write("\x11")  # Ctrl+Q takes the editor's cleanup path.
     expires = time.monotonic() + 8
