@@ -20,14 +20,16 @@ fn move_cluster(draft: &mut TextArea, forward: bool) {
             .take_while(|&offset| offset < col)
             .last()
     };
-    if let Some(column) = column {
-        draft.move_cursor(CursorMove::Jump(row as u16, column as u16));
-    } else {
-        draft.move_cursor(if forward {
-            CursorMove::Forward
+    let position = column.map(|column| (row, column)).or_else(|| {
+        if forward {
+            (row + 1 < draft.lines().len()).then_some((row + 1, 0))
         } else {
-            CursorMove::Back
-        });
+            row.checked_sub(1)
+                .map(|row| (row, draft.lines()[row].chars().count()))
+        }
+    });
+    if let Some((row, column)) = position {
+        draft.move_cursor(CursorMove::Jump(row as u16, column as u16));
     }
 }
 
@@ -157,6 +159,15 @@ mod tests {
         );
         key(&mut draft, KeyCode::Backspace.into());
         assert_eq!(draft.lines()[1], "文");
+    }
+
+    #[test]
+    fn joining_lines_keeps_the_preceding_combining_cluster() {
+        let mut draft = TextArea::from(["e\u{301}", "中文"]);
+        draft.move_cursor(CursorMove::Jump(1, 0));
+        key(&mut draft, KeyCode::Backspace.into());
+        assert_eq!(draft.lines(), ["e\u{301}中文"]);
+        assert_eq!(draft.cursor(), (0, 2));
     }
 
     #[test]
