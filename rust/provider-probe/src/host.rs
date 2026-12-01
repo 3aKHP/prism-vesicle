@@ -106,11 +106,16 @@ pub(super) async fn start(
     let mut journal = Journal::open(root, true)?;
     let response = {
         // The journal records the same identity used to construct this request.
-        let identity = engine.as_ref().map(|value| value.identity.clone());
-        journal.append(&Event::Start {
-            prompt: prompt.into(),
-            harness: identity,
-        })?;
+        let event = match engine.as_ref() {
+            Some(value) => Event::StartEtl {
+                prompt: prompt.into(),
+                harness: value.identity.clone(),
+            },
+            None => Event::Start {
+                prompt: prompt.into(),
+            },
+        };
+        journal.append(&event)?;
         provider::start(port, prompt, engine.as_ref()).await?
     };
     let [call]: [ToolCall; 1] = response
@@ -126,20 +131,24 @@ pub(super) async fn start(
     Ok(pending)
 }
 
+fn start_context(event: &Event) -> Result<(&str, Option<Harness>), &'static str> {
+    match event {
+        Event::Start { prompt } => Ok((prompt, reload(None, prompt)?)),
+        Event::StartEtl { prompt, harness } => Ok((prompt, reload(Some(harness), prompt)?)),
+        _ => Err("host.invalid_journal"),
+    }
+}
+
 pub(super) fn decide(root: &Path, id: &str, vote: Vote) -> Result<Value, &'static str> {
     let mut journal = Journal::open(root, false)?;
     let events = journal.read()?;
-    let [
-        Event::Start { prompt, harness },
-        Event::Proposal { call, .. },
-    ] = events.as_slice()
-    else {
+    let [start, Event::Proposal { call, .. }] = events.as_slice() else {
         return Err("host.no_pending_decision");
     };
     if call.id != id {
         return Err("host.decision_mismatch");
     }
-    let engine = reload(harness.as_ref(), prompt)?;
+    let (_, engine) = start_context(start)?;
     let action = Action::checked(call, engine.as_ref())?;
     let allowed = match (&action, vote) {
         (Action::Write(_), Vote::Permission(value))
@@ -165,7 +174,7 @@ pub(super) async fn resume(port: u16, root: &Path) -> Result<Value, &'static str
     let mut journal = Journal::open(root, false)?;
     let events = journal.read()?;
     let [
-        Event::Start { prompt, harness },
+        start,
         Event::Proposal { content, call },
         Event::Decision { id, allow },
         Event::ToolResult {
@@ -177,7 +186,7 @@ pub(super) async fn resume(port: u16, root: &Path) -> Result<Value, &'static str
     else {
         return Err("host.no_paired_result");
     };
-    let engine = reload(harness.as_ref(), prompt)?;
+    let (prompt, engine) = start_context(start)?;
     let action = Action::checked(call, engine.as_ref())?;
     if id != &call.id || result_id != id || result != &action.result(*allow) {
         return Err("host.invalid_journal");

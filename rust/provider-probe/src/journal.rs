@@ -13,8 +13,10 @@ use crate::completion::ToolCall;
 pub(super) enum Event {
     Start {
         prompt: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        harness: Option<crate::harness::Identity>,
+    },
+    StartEtl {
+        prompt: String,
+        harness: crate::harness::Identity,
     },
     Proposal {
         content: String,

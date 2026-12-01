@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { existsSync } from "node:fs";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import cases from "../../../tests/fixtures/migration/oracle/cases.json";
@@ -82,6 +82,17 @@ try {
       } else {
         assert.deepEqual((await run(start)).call, { id: call.id, name: call.name, arguments: args });
         await run(["decide", root, call.id, tool ? "confirm" : "allow"], "host.decision_kind_mismatch");
+        if (tool) {
+          const path = join(root, "probe-session.jsonl");
+          const original = await readFile(path, "utf8");
+          const [startLine, ...rest] = original.split("\n");
+          const startRecord = JSON.parse(startLine!);
+          delete startRecord.harness;
+          await writeFile(path, [JSON.stringify(startRecord), ...rest].join("\n"));
+          await run(["decide", root, call.id, "allow"], "host.invalid_journal");
+          assert.equal(existsSync(join(root, "workspace")), false);
+          await writeFile(path, original);
+        }
         await run(["decide", root, call.id, mode]);
         const response = await run(["resume", port, root]);
         assert.equal(response.reply, tool ? cases["tool-loop"].expected.reply : "Gate decision received.");
