@@ -1,25 +1,124 @@
-use crate::core::tools::checked_note;
+use crate::core::tools::{Note, checked_note};
 use crate::{
     PROMPT,
+    harness::{self, Harness, Identity},
     journal::{Event, Journal},
     provider,
     stream::ToolCall,
 };
+use serde::Deserialize;
 use serde_json::{Value, json};
 use std::path::Path;
 
-pub(super) async fn start(port: u16, root: &Path) -> Result<Value, &'static str> {
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Gate {
+    gate: String,
+    summary: String,
+}
+
+enum Action {
+    Write(Note),
+    Confirm,
+}
+
+impl Action {
+    fn checked(call: &ToolCall, engine: Option<&Harness>) -> Result<Self, &'static str> {
+        if call.id.trim().is_empty() {
+            return Err("host.unsupported_call");
+        }
+        match call.name.as_str() {
+            "write_file" if engine.is_none_or(|value| value.write_file) => {
+                Ok(Self::Write(checked_note(call)?))
+            }
+            "request_confirmation" => {
+                let gate: Gate =
+                    serde_json::from_str(&call.arguments).map_err(|_| "host.invalid_gate")?;
+                if gate.summary.trim().is_empty()
+                    || !engine.is_some_and(|value| value.stop_gates.contains(&gate.gate))
+                {
+                    return Err("host.undeclared_gate");
+                }
+                Ok(Self::Confirm)
+            }
+            _ => Err("host.unsupported_call"),
+        }
+    }
+
+    fn result(&self, approved: bool) -> String {
+        match (self, approved) {
+            (Self::Write(_), true) => json!({"ok":true,"result":"Wrote workspace/note.txt"}),
+            (Self::Write(_), false) => json!({"ok":false,"error":"Permission denied"}),
+            (Self::Confirm, true) => json!({"decision":"confirm"}),
+            (Self::Confirm, false) => json!({"decision":"reject"}),
+        }
+        .to_string()
+    }
+}
+
+pub(super) enum Vote {
+    Permission(bool),
+    Workflow(bool),
+}
+
+impl Vote {
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "allow" => Some(Self::Permission(true)),
+            "deny" => Some(Self::Permission(false)),
+            "confirm" => Some(Self::Workflow(true)),
+            "reject" => Some(Self::Workflow(false)),
+            _ => None,
+        }
+    }
+}
+
+fn reload(identity: Option<&Identity>, prompt: &str) -> Result<Option<Harness>, &'static str> {
+    if !valid_prompt(prompt) {
+        return Err("host.invalid_prompt");
+    }
+    if let Some(identity) = identity {
+        let engine = harness::bundled()?;
+        if &engine.identity != identity {
+            return Err("host.harness_changed");
+        }
+        Ok(Some(engine))
+    } else if prompt == PROMPT {
+        Ok(None)
+    } else {
+        Err("host.invalid_journal")
+    }
+}
+
+fn valid_prompt(prompt: &str) -> bool {
+    !prompt.trim().is_empty() && prompt.len() <= 8192
+}
+
+pub(super) async fn start(
+    port: u16,
+    root: &Path,
+    prompt: &str,
+    engine: Option<Harness>,
+) -> Result<Value, &'static str> {
+    if !valid_prompt(prompt) {
+        return Err("host.invalid_prompt");
+    }
     let mut journal = Journal::open(root, true)?;
-    journal.append(&Event::Start {
-        prompt: PROMPT.into(),
-    })?;
-    let response = provider::first(port).await?;
+    let response = {
+        // The journal records the same identity used to construct this request.
+        let identity = engine.as_ref().map(|value| value.identity.clone());
+        journal.append(&Event::Start {
+            prompt: prompt.into(),
+            harness: identity,
+        })?;
+        provider::start(port, prompt, engine.as_ref()).await?
+    };
     let [call]: [ToolCall; 1] = response
         .tool_calls
         .try_into()
         .map_err(|_| "host.expected_call")?;
-    checked_note(&call)?;
-    let pending = json!({"status":"pending", "call":call});
+    Action::checked(&call, engine.as_ref())?;
+    let pending = json!({"status":"pending","call":call});
     journal.append(&Event::Proposal {
         content: response.content,
         call,
@@ -27,45 +126,47 @@ pub(super) async fn start(port: u16, root: &Path) -> Result<Value, &'static str>
     Ok(pending)
 }
 
-fn tool_result(allow: bool) -> String {
-    if allow {
-        json!({"ok":true,"result":"Wrote workspace/note.txt"}).to_string()
-    } else {
-        json!({"ok":false,"error":"Permission denied"}).to_string()
-    }
-}
-
-pub(super) fn decide(root: &Path, id: &str, allow: bool) -> Result<Value, &'static str> {
+pub(super) fn decide(root: &Path, id: &str, vote: Vote) -> Result<Value, &'static str> {
     let mut journal = Journal::open(root, false)?;
     let events = journal.read()?;
-    let [Event::Start { prompt }, Event::Proposal { call, .. }] = events.as_slice() else {
+    let [
+        Event::Start { prompt, harness },
+        Event::Proposal { call, .. },
+    ] = events.as_slice()
+    else {
         return Err("host.no_pending_decision");
     };
-    if prompt != PROMPT || call.id != id {
+    if call.id != id {
         return Err("host.decision_mismatch");
     }
-    let note = checked_note(call)?;
-    // Persist consumption before the first possible effect. An interrupted
-    // decision is inspectable and never re-executed on a retry.
+    let engine = reload(harness.as_ref(), prompt)?;
+    let action = Action::checked(call, engine.as_ref())?;
+    let allowed = match (&action, vote) {
+        (Action::Write(_), Vote::Permission(value)) | (Action::Confirm, Vote::Workflow(value)) => {
+            value
+        }
+        _ => return Err("host.decision_kind_mismatch"),
+    };
+    // Persist consumption before the first possible effect.
     journal.append(&Event::Decision {
         id: id.into(),
-        allow,
+        allow: allowed,
     })?;
-    if allow {
+    if let (Action::Write(note), true) = (&action, allowed) {
         note.write_new(root)?;
     }
     journal.append(&Event::ToolResult {
         id: id.into(),
-        content: tool_result(allow),
+        content: action.result(allowed),
     })?;
-    Ok(json!({"status":"decided","id":id,"allowed":allow}))
+    Ok(json!({"status":"decided","id":id,"allowed":allowed}))
 }
 
 pub(super) async fn resume(port: u16, root: &Path) -> Result<Value, &'static str> {
     let mut journal = Journal::open(root, false)?;
     let events = journal.read()?;
     let [
-        Event::Start { prompt },
+        Event::Start { prompt, harness },
         Event::Proposal { content, call },
         Event::Decision { id, allow },
         Event::ToolResult {
@@ -77,8 +178,9 @@ pub(super) async fn resume(port: u16, root: &Path) -> Result<Value, &'static str
     else {
         return Err("host.no_paired_result");
     };
-    checked_note(call)?;
-    if prompt != PROMPT || id != &call.id || result_id != id || result != &tool_result(*allow) {
+    let engine = reload(harness.as_ref(), prompt)?;
+    let action = Action::checked(call, engine.as_ref())?;
+    if id != &call.id || result_id != id || result != &action.result(*allow) {
         return Err("host.invalid_journal");
     }
     match tail {
@@ -90,7 +192,8 @@ pub(super) async fn resume(port: u16, root: &Path) -> Result<Value, &'static str
         _ => return Err("host.invalid_journal"),
     }
     journal.append(&Event::Continuing)?;
-    let final_response = provider::continue_after(port, prompt, content, call, result).await?;
+    let final_response =
+        provider::continue_after(port, prompt, content, call, result, engine.as_ref()).await?;
     if !final_response.tool_calls.is_empty() {
         return Err("host.expected_final_text");
     }

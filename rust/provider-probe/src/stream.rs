@@ -125,14 +125,16 @@ impl Attempt {
                     .id
                     .filter(|s| !s.is_empty())
                     .ok_or("probe.invalid_call")?;
-                if self.name.as_deref() != Some("write_file")
-                    || !serde_json::from_str::<Value>(&self.arguments).is_ok_and(|v| v.is_object())
+                if !matches!(
+                    self.name.as_deref(),
+                    Some("write_file" | "request_confirmation")
+                ) || !serde_json::from_str::<Value>(&self.arguments).is_ok_and(|v| v.is_object())
                 {
                     return Err("probe.invalid_call");
                 }
                 vec![ToolCall {
                     id,
-                    name: "write_file".into(),
+                    name: self.name.ok_or("probe.invalid_call")?,
                     arguments: self.arguments,
                 }]
             }

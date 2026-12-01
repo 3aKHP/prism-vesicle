@@ -2,6 +2,7 @@
 mod core {
     pub(crate) mod tools;
 }
+mod harness;
 mod host;
 mod journal;
 mod provider;
@@ -16,7 +17,7 @@ use std::{
 };
 
 const PROMPT: &str = "Write the synthetic note, then report completion.";
-const USAGE: &str = "Usage: vesicle-provider-probe PORT | start PORT NEW_PROJECT | decide PROJECT CALL_ID allow|deny | resume PORT PROJECT";
+const USAGE: &str = "Usage: vesicle-provider-probe PORT | start PORT NEW_PROJECT | start-etl PORT NEW_PROJECT PROMPT | decide PROJECT CALL_ID allow|deny|confirm|reject | resume PORT PROJECT";
 fn port(arg: &OsString) -> Result<u16, &'static str> {
     arg.to_str()
         .and_then(|s| s.parse::<u16>().ok())
@@ -27,14 +28,21 @@ fn port(arg: &OsString) -> Result<u16, &'static str> {
 async fn dispatch(args: &[OsString]) -> Result<Value, &'static str> {
     match args {
         [p] => Ok(json!(provider::first(port(p)?).await?)),
-        [cmd, p, dir] if cmd == "start" => host::start(port(p)?, Path::new(dir)).await,
+        [cmd, p, dir] if cmd == "start" => {
+            host::start(port(p)?, Path::new(dir), PROMPT, None).await
+        }
+        [cmd, p, dir, prompt] if cmd == "start-etl" => {
+            host::start(
+                port(p)?,
+                Path::new(dir),
+                prompt.to_str().ok_or(USAGE)?,
+                Some(harness::bundled()?),
+            )
+            .await
+        }
         [cmd, dir, id, decision] if cmd == "decide" => {
-            let allow = match decision.to_str() {
-                Some("allow") => true,
-                Some("deny") => false,
-                _ => return Err(USAGE),
-            };
-            host::decide(Path::new(dir), id.to_str().ok_or(USAGE)?, allow)
+            let vote = host::Vote::parse(decision.to_str().ok_or(USAGE)?).ok_or(USAGE)?;
+            host::decide(Path::new(dir), id.to_str().ok_or(USAGE)?, vote)
         }
         [cmd, p, dir] if cmd == "resume" => host::resume(port(p)?, Path::new(dir)).await,
         _ => Err(USAGE),

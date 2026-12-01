@@ -11,12 +11,27 @@ use crate::stream::ToolCall;
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "event", rename_all = "camelCase", deny_unknown_fields)]
 pub(super) enum Event {
-    Start { prompt: String },
-    Proposal { content: String, call: ToolCall },
-    Decision { id: String, allow: bool },
-    ToolResult { id: String, content: String },
+    Start {
+        prompt: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        harness: Option<crate::harness::Identity>,
+    },
+    Proposal {
+        content: String,
+        call: ToolCall,
+    },
+    Decision {
+        id: String,
+        allow: bool,
+    },
+    ToolResult {
+        id: String,
+        content: String,
+    },
     Continuing,
-    Reply { content: String },
+    Reply {
+        content: String,
+    },
 }
 
 const MAX_JOURNAL: u64 = 4 * 1024 * 1024;

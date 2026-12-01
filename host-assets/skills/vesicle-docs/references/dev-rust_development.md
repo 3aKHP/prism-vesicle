@@ -68,4 +68,11 @@ Run `bun scripts/smoke/migration/rust-tool-loop.ts` to exercise the S0 note-writ
 
 The headless host records each event in a private append-only `probe-session.jsonl` (4 MiB limit) and syncs it before the next operation. The fixture lock serializes cooperating processes. Fresh directory creation rejects existing workspaces, including links and junctions. Staging and create-only publication prevent a partial write from appearing at the destination. The fixture assumes its owner controls the project tree throughout the run.
 
-A retry after an interrupted write decision or an uncertain provider continuation preserves the journal for inspection and refuses to repeat the effect. The smoke observes the journal and artifact at the second HTTP request, exercises denial, wrong IDs, pre-terminal EOF, a path escape, a redirected workspace, concurrent resume, and failed continuation. The journal supports this one fixture. Production session compatibility, Harness binding, general filesystem dispatch and repair of indeterminate operations remain separate S1 work.
+A retry after an interrupted write decision or an uncertain provider continuation preserves the journal for inspection and refuses to repeat the effect. The smoke observes the journal and artifact at the second HTTP request, exercises denial, wrong IDs, pre-terminal EOF, a path escape, a redirected workspace, concurrent resume, and failed continuation. The journal supports this one fixture. Production session compatibility, general filesystem dispatch and repair of indeterminate operations remain separate S1 work.
+
+
+### Bundled ETL entry
+
+`start-etl PORT NEW_PROJECT PROMPT` takes a UTF-8 prompt up to 8 KiB. It verifies the embedded ETL profile and linked prompt sections against their hashes in the bundled manifest. The profile is decoded with pinned [serde-saphyr 2.2.0](https://docs.rs/serde-saphyr/2.2.0/serde_saphyr/). The schema gates the probe to the bundled ETL subset. The profile admits `write_file` and supplies the allowed `request_confirmation` gate IDs. The journal stores the Harness ID, version, manifest hash and Engine ID for subsequent decisions and continuation.
+
+Use `allow` or `deny` for the write permission. Use `confirm` or `reject` for a declared workflow stop gate. The headless probe settles one proposal per fixture and includes the matching tool result on the subsequent request. Run `bun scripts/smoke/migration/rust-harness.ts` to check these paths and rejection of undeclared gates.
