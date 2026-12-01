@@ -70,19 +70,20 @@ try:
     assert termios.tcgetattr(slave) == original_mode
     assert not has("终端可以"), "Cancelled transcript continued streaming"
     print("80-column alternate screen, concurrent CJK paste and streamed Markdown, resize, cancel and terminal restoration: passed.")
-    transcript.clear()
-    child = spawn()
-    read_until(lambda: has(b"\x1b[?2004h"), 5)
-    child.send_signal(signal.SIGTERM)
-    read_until(lambda: has(b"\x1b[?1049l"), 5)
-    assert child.wait(timeout=5) == 0
-    assert termios.tcgetattr(slave) == original_mode
+    for terminating_signal in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+        transcript.clear()
+        child = spawn()
+        read_until(lambda: has(b"\x1b[?2004h"), 5)
+        child.send_signal(terminating_signal)
+        read_until(lambda: has(b"\x1b[?1049l"), 5)
+        assert child.wait(timeout=5) == 0
+        assert termios.tcgetattr(slave) == original_mode
 
     child = spawn(subprocess.PIPE)
     stdout, _ = child.communicate(timeout=5)
     assert child.returncode != 0 and not stdout
     assert termios.tcgetattr(slave) == original_mode
-    print("SIGTERM restores the terminal and redirected stdout leaves it untouched: passed.")
+    print("External termination signals restore the terminal and redirected stdout leaves it untouched: passed.")
 finally:
     if child and child.poll() is None:
         child.kill()

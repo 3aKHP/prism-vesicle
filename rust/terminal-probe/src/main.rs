@@ -45,7 +45,13 @@ fn run(locale: &Locale) -> io::Result<()> {
     let interrupted = {
         use std::sync::{Arc, atomic::AtomicBool};
         let interrupted = Arc::new(AtomicBool::new(false));
-        signal_hook::flag::register(signal_hook::consts::SIGTERM, Arc::clone(&interrupted))?;
+        for signal in [
+            signal_hook::consts::SIGTERM,
+            signal_hook::consts::SIGINT,
+            signal_hook::consts::SIGHUP,
+        ] {
+            signal_hook::flag::register(signal, Arc::clone(&interrupted))?;
+        }
         interrupted
     };
     terminal::enable_raw_mode()?;
