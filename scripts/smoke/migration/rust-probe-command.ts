@@ -15,18 +15,18 @@ export function executableFromCargo(output: string, name: string): string {
   return executable;
 }
 
-export async function buildProbe(name: "vesicle-mcp-probe" | "vesicle-provider-probe") {
+export async function buildProbe(name: "vesicle-mcp-probe" | "vesicle-provider-probe", env?: NodeJS.ProcessEnv) {
   const settings = Bun.TOML.parse(await Bun.file("rust-toolchain.toml").text()) as { toolchain: { channel: string } };
   if (!/^\d+\.\d+\.\d+$/.test(settings.toolchain.channel)) throw new Error("Pinned Rust toolchain required");
-  const build = Bun.spawn(["rustup", "run", settings.toolchain.channel, "cargo", "build", "--locked", "-p", name, "--message-format=json-render-diagnostics"], { stdout: "pipe", stderr: "inherit" });
+  const build = Bun.spawn(["rustup", "run", settings.toolchain.channel, "cargo", "build", "--locked", "-p", name, "--message-format=json-render-diagnostics"], { stdout: "pipe", stderr: "inherit", env });
   const [output, exit] = await Promise.all([new Response(build.stdout).text(), build.exited]);
   if (exit !== 0) throw new Error(`${name} build failed`);
   return executableFromCargo(output, name);
 }
 
 /** The launcher bounds the entire process, including input and SDK cleanup. */
-export async function executeProbe(binary: string, args: string[], input?: string) {
-  const child = Bun.spawn([binary, ...args], { stdin: input === undefined ? "ignore" : new Blob([input]), stdout: "pipe", stderr: "pipe" });
+export async function executeProbe(binary: string, args: string[], input?: string, env?: NodeJS.ProcessEnv) {
+  const child = Bun.spawn([binary, ...args], { stdin: input === undefined ? "ignore" : new Blob([input]), stdout: "pipe", stderr: "pipe", env });
   let timedOut = false;
   const timer = setTimeout(() => { timedOut = true; child.kill("SIGKILL"); }, 45_000);
   try {

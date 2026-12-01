@@ -8,6 +8,8 @@ publish.workspace = true
 
 [dependencies]
 rmcp.workspace = true
+futures-util.workspace = true
+sse-stream.workspace = true
 reqwest.workspace = true
 rustls.workspace = true
 serde.workspace = true
