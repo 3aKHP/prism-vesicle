@@ -21,3 +21,21 @@ impl ToolCall {
         !id.trim().is_empty() && id.len() <= 512 && !id.chars().any(char::is_control)
     }
 }
+
+pub(super) enum Message<'a> {
+    System(&'a str),
+    User(&'a str),
+    AssistantCall {
+        content: &'a str,
+        call: &'a ToolCall,
+    },
+    Tool {
+        id: &'a str,
+        content: &'a str,
+    },
+}
+
+pub(super) struct ToolDefinition {
+    pub name: &'static str,
+    pub schema: serde_json::Value,
+}

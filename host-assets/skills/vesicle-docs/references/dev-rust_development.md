@@ -54,7 +54,7 @@ A separate development executable and deterministic/live lanes test the official
 
 Run `bun scripts/smoke/migration/rust-provider.ts` from the repository root. The smoke starts an ephemeral HTTP server and launches the Cargo-built `vesicle-provider-probe LOOPBACK_PORT` once per scenario. The binary sends the synthetic note-writing request from the TS migration fixture to `127.0.0.1`. The request has an eight-second deadline, a 256 KiB limit on bytes consumed through the SSE terminal event and no retries, redirects, proxy or credentials.
 
-The supported stream has one choice with index zero. A text response finishes with `stop`. A function response supplies one indexed `write_file` proposal with a nonblank, control-free ID of at most 512 UTF-8 bytes and JSON object arguments, and finishes with `tool_calls`. The probe retains deltas in memory until it receives `[DONE]`, then prints the completed result as JSON. The smoke compares both success cases with the TS Chat Completions reader. It also checks empty stdout and a failing exit for interrupted streams, malformed arguments, provider errors and oversized streams. The stricter rejection of malformed arguments is local to this probe. Product-level pairing of a failed call with its tool result belongs to the host.
+The supported stream has one choice with index zero. A text response finishes with `stop`. A function response supplies one indexed `write_file` proposal with a nonblank, control-free ID of at most 512 UTF-8 bytes and JSON object arguments, and finishes with `tool_calls`. The probe retains deltas in memory until it receives `[DONE]`, then prints the completed result as JSON. The smoke compares successful responses with the TS Chat Completions reader. It also checks empty stdout and a failing exit for interrupted streams, malformed arguments, provider errors and oversized streams. The stricter rejection of malformed arguments is local to this probe. Product-level pairing of a failed call with its tool result belongs to the host.
 
 ## Headless Tool Loop
 
@@ -68,7 +68,14 @@ Run `bun scripts/smoke/migration/rust-tool-loop.ts` to exercise the S0 note-writ
 
 The headless host records each event in a private append-only `probe-session.jsonl` (4 MiB limit) and syncs it before the next operation. The fixture lock serializes cooperating processes. Fresh directory creation rejects existing workspaces, including links and junctions. Staging and create-only publication prevent a partial write from appearing at the destination. The fixture assumes its owner controls the project tree throughout the run.
 
-A retry after an interrupted write decision or an uncertain provider continuation preserves the journal for inspection and refuses to repeat the effect. The smoke observes the journal and artifact at the second HTTP request, exercises denial, wrong IDs, pre-terminal EOF, a path escape, a redirected workspace, concurrent resume, and failed continuation. The journal supports this one fixture. Production session compatibility, Harness binding, general filesystem dispatch and repair of indeterminate operations remain separate S1 work.
+A retry after an interrupted write decision or an uncertain provider continuation preserves the journal for inspection and refuses to repeat the effect. The smoke observes the journal and artifact at the second HTTP request, exercises denial, wrong IDs, pre-terminal EOF, a path escape, a redirected workspace, concurrent resume, and failed continuation. The journal supports this one fixture. Production session compatibility, general filesystem dispatch and repair of indeterminate operations remain separate S1 work.
+
+
+### Bundled ETL entry
+
+`start-etl PORT NEW_PROJECT PROMPT` takes a UTF-8 prompt up to 8 KiB. It verifies the embedded ETL profile and linked prompt sections against their hashes in the bundled manifest. The profile is decoded with pinned [serde-saphyr 2.2.0](https://docs.rs/serde-saphyr/2.2.0/serde_saphyr/). The schema gates the probe to the bundled ETL subset. The profile admits `write_file` and supplies the allowed `request_confirmation` gate IDs. The journal stores the Harness ID, version, manifest hash and Engine ID for subsequent decisions and continuation.
+
+Use `allow` or `deny` for the write permission. Use `confirm` or `reject` for a declared workflow stop gate. The headless probe settles one proposal per fixture and includes the matching tool result on a text-only continuation request. Run `bun scripts/smoke/migration/rust-harness.ts` to check these paths and rejection of undeclared gates.
 
 ## Terminal Editor Probe
 
