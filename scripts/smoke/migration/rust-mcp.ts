@@ -19,11 +19,44 @@ try {
     await Bun.sleep(20);
   }
   const urls = await Bun.file(ready).json();
-  const observed = await executeProbe(binary, ["fixtures", urls.legacy, urls.modern]);
+  const names = { legacy: "archived-server", modern: "active-server" };
+  const registry = (legacy: string, modern: string) => JSON.stringify({ servers: [
+    { id: names.modern, url: modern, negotiation: "auto" },
+    { id: names.legacy, url: legacy, negotiation: "auto" },
+  ] });
+  const command = ["registry", names.legacy, names.modern];
+  const observed = await executeProbe(binary, command, registry(urls.legacy, urls.modern));
   assert.equal(observed.timedOut, false);
   assert.equal(observed.exit, 0, observed.stderr);
   assert.equal(observed.stderr, "");
-  const result = JSON.parse(observed.stdout);
+  const byName = JSON.parse(observed.stdout);
+  assert.deepEqual(Object.keys(byName).sort(), Object.values(names).sort());
+  const result = { legacy: byName[names.legacy], modern: byName[names.modern] };
+  for (const failure of ["auth", "server", "rpc", "uncorrelated", "omitted-id", "null-id", "redirect-rpc", "server-rpc", "timeout"] as const) {
+    const methods: string[] = [];
+    const endpoint = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(request) {
+      const body = await request.json();
+      methods.push(body.method);
+      if (failure === "auth") return new Response(null, { status: 401 });
+      if (failure === "server") return new Response(null, { status: 503 });
+      if (failure === "timeout") return new Response(new ReadableStream({
+        start(controller) { controller.enqueue("{"); },
+      }), { headers: { "Content-Type": "application/json" } });
+      return Response.json({ jsonrpc: "2.0",
+        id: failure === "uncorrelated" ? "wrong-id" : failure === "omitted-id" ? undefined : failure === "null-id" ? null : body.id,
+        error: { code: failure === "rpc" ? -32603 : -32601, message: "synthetic error" },
+      }, { status: failure === "redirect-rpc" ? 302 : failure === "server-rpc" ? 503 : 200 });
+    } });
+    try {
+      const started = performance.now();
+      const rejected = await executeProbe(binary, command, registry(`http://127.0.0.1:${endpoint.port}/mcp`, urls.modern));
+      assert.equal(rejected.timedOut, false);
+      assert.equal(rejected.exit, 1);
+      if (failure === "timeout") assert(performance.now() - started >= 5000, "discovery must wait for the unfinished JSON body");
+      assert.equal(rejected.stdout, "");
+      assert.deepEqual(methods, ["server/discover"], `must never initialize after a ${failure} response`);
+    } finally { await endpoint.stop(true); }
+  }
 
   const secret = "synthetic-do-not-log";
   const rejected = await executeProbe(binary, ["live", "legacy"], JSON.stringify({ url: urls.legacy, headers: { Authorization: `Bearer ${secret}` } }));
@@ -77,11 +110,14 @@ try {
       assert.equal(cancelled.length, 1); assert.equal(cancelled[0]!.cancelledRequestId, slow.jsonRpcId);
       assert.equal(fixture.observations.filter((request) => request.method === "initialize").length, 1);
       assert.equal(fixture.observations.filter((request) => request.method === "notifications/initialized").length, 1);
-      assert(!fixture.observations.some((request) => request.method === "server/discover"));
+      const discover = fixture.observations.filter((request) => request.method === "server/discover");
+      assert.equal(discover.length, 1);
+      const initialize = fixture.observations.find((request) => request.method === "initialize");
+      assert(initialize && initialize.ordinal > discover[0]!.ordinal, "authoritative method rejection must precede fresh initialize");
       assert(fixture.observations.filter((request) => request.method.startsWith("tools/")).every((request) => request.hasSessionId));
     }
   }
-  console.log(JSON.stringify({ schemaVersion: 1, platform: process.platform, result, snapshots, checks: ["mixed-connections", "discovery", "list-call", "tool-rpc-errors", "bound-cancellation", "post-cancel-continuation", "no-replay", "routing-headers", "no-redirect", "redacted-errors"] }, null, 2));
+  console.log(JSON.stringify({ schemaVersion: 1, platform: process.platform, result, snapshots, checks: ["mixed-registry", "bounded-auto-negotiation", "discovery", "list-call", "tool-rpc-errors", "bound-cancellation", "post-cancel-continuation", "no-replay", "routing-headers", "no-redirect", "redacted-errors"] }, null, 2));
 } finally {
   if (server.exitCode === null) server.kill("SIGKILL");
   await server.exited;
