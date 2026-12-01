@@ -4,7 +4,7 @@ import { mkdir, open, readFile, rm, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { loadMcpConfig } from "../../src/mcp/config";
 import { readLiveBudget, reserveLiveSession } from "./mcp-live-budget";
-import { buildMcpProbe, executeMcpProbe } from "../smoke/migration/rust-mcp-command";
+import { buildProbe, executeProbe } from "../smoke/migration/rust-probe-command";
 
 // Explicit, owner-authorized read-only acceptance. Never used by CI. Reuse the
 // same evidence directory on retries; a reserved attempt is spent on failure.
@@ -15,7 +15,7 @@ async function main() {
   assert.equal(status.exitCode, 0); assert.equal(status.stdout.toString().trim(), "", "commit the tested source first");
   const head = Bun.spawnSync(["git", "rev-parse", "HEAD"]);
   assert.equal(head.exitCode, 0); const sourceSha = head.stdout.toString().trim();
-  const binary = await buildMcpProbe();
+  const binary = await buildProbe("vesicle-mcp-probe");
   const binarySha256 = createHash("sha256").update(await readFile(binary)).digest("hex");
   const config = await loadMcpConfig();
   assert(config.configured && config.config.enabled);
@@ -34,7 +34,7 @@ async function main() {
       budget = await reserveLiveSession(budgetPath, budget);
       const startedAt = new Date().toISOString();
       // Credentials cross only this private stdin pipe, never argv or reports.
-      const observed = await executeMcpProbe(binary, ["live", era], JSON.stringify({ url: server.url, headers: server.headers }));
+      const observed = await executeProbe(binary, ["live", era], JSON.stringify({ url: server.url, headers: server.headers }));
       let result: unknown; let error: string | undefined;
       if (observed.exit === 0 && !observed.timedOut) {
         const candidate = JSON.parse(observed.stdout);

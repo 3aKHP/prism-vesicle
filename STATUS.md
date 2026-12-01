@@ -10,6 +10,8 @@ A separate, non-published Cargo workspace provides `vesicle-rust-dev` with help/
 
 A separate [Rust MCP SDK probe](./docs/dev/RUST_MCP_PROBE.md) exercises explicit legacy/modern connections, errors, cancellation and bounded authenticated read-only acceptance. It is not a product Registry integration or full MCP parity claim.
 
+The [Rust provider stream probe](./docs/dev/RUST_DEVELOPMENT.md#provider-stream-probe) makes a single synthetic Chat Completions request over loopback. It reports a textual response or one proposed function call after the stream terminates and exits on an incomplete response. A [headless tool-loop fixture](./docs/dev/RUST_DEVELOPMENT.md#headless-tool-loop) adds a one-time allow/deny decision, create-only note publication and continuation across process restarts using its own append-only journal.
+
 A [Rust terminal editor probe](./docs/dev/RUST_DEVELOPMENT.md#terminal-editor-probe) exercises a native CJK draft, wrapping, clipboard input and cancellable Markdown output with English and Simplified Chinese labels.
 
 ## Version & Capabilities
