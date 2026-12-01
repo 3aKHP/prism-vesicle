@@ -131,6 +131,10 @@ jobs:
         if: steps.rust.outputs.enabled == 'true'
         timeout-minutes: 3
         run: bun scripts/smoke/migration/rust-tool-loop.ts
+      - name: Verify bundled ETL prompts, tools, and workflow decisions
+        if: steps.rust.outputs.enabled == 'true'
+        timeout-minutes: 3
+        run: bun scripts/smoke/migration/rust-harness.ts
       - name: Probe legacy and modern MCP over loopback HTTP
         if: steps.rust.outputs.enabled == 'true'
         timeout-minutes: 3
