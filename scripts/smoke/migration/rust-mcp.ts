@@ -40,16 +40,19 @@ try {
       if (failure === "auth") return new Response(null, { status: 401 });
       if (failure === "server") return new Response(null, { status: 503 });
       if (failure === "timeout") return new Response(new ReadableStream({
-        start(controller) { controller.enqueue(": no result\n\n"); },
-      }), { headers: { "Content-Type": "text/event-stream" } });
+        start(controller) { controller.enqueue("{"); },
+      }), { headers: { "Content-Type": "application/json" } });
       return Response.json({ jsonrpc: "2.0",
         id: failure === "uncorrelated" ? "wrong-id" : failure === "omitted-id" ? undefined : failure === "null-id" ? null : body.id,
         error: { code: failure === "rpc" ? -32603 : -32601, message: "synthetic error" },
       }, { status: failure === "redirect-rpc" ? 302 : failure === "server-rpc" ? 503 : 200 });
     } });
     try {
+      const started = performance.now();
       const rejected = await executeProbe(binary, command, registry(`http://127.0.0.1:${endpoint.port}/mcp`, urls.modern));
+      assert.equal(rejected.timedOut, false);
       assert.equal(rejected.exit, 1);
+      if (failure === "timeout") assert(performance.now() - started >= 5000, "discovery must wait for the unfinished JSON body");
       assert.equal(rejected.stdout, "");
       assert.deepEqual(methods, ["server/discover"], `must never initialize after a ${failure} response`);
     } finally { await endpoint.stop(true); }
