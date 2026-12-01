@@ -49,3 +49,23 @@ These checks establish a usable build, command-entry boundary and the documented
 ## MCP SDK Probe
 
 A separate development executable and deterministic/live lanes test the official Rust SDK against both MCP protocol eras. See [`RUST_MCP_PROBE.md`](./RUST_MCP_PROBE.md) for protocol oracles, credential handling, limits and unimplemented product integration. It does not add MCP execution to the session inspector.
+
+## Provider Stream Probe
+
+Run `bun scripts/smoke/migration/rust-provider.ts` from the repository root. The smoke starts an ephemeral HTTP server and launches the Cargo-built `vesicle-provider-probe LOOPBACK_PORT` once per scenario. The binary sends the synthetic note-writing request from the TS migration fixture to `127.0.0.1`. The request has an eight-second deadline, a 256 KiB response-body limit and no retries, redirects, proxy or credentials.
+
+The supported stream has one choice with index zero. A text response finishes with `stop`. A function response supplies one indexed `write_file` proposal with an ID and JSON object arguments, and finishes with `tool_calls`. The probe retains deltas in memory until it receives `[DONE]`, then prints the completed result as JSON. The smoke compares both success cases with the TS Chat Completions reader. It also checks empty stdout and a failing exit for interrupted streams, malformed arguments, provider errors and oversized streams. The stricter rejection of malformed arguments is local to this probe. Product-level pairing of a failed call with its tool result belongs to the host.
+
+## Headless Tool Loop
+
+Run `bun scripts/smoke/migration/rust-tool-loop.ts` to exercise the S0 note-writing fixture across separate native processes. The loop uses a fresh private project directory on a filesystem that supports hard links. The original one-argument probe still returns the proposed call directly.
+
+| Native probe invocation | Observable result |
+|---|---|
+| `start PORT NEW_PROJECT` | Creates the project, sends the synthetic prompt and journals the completed call. Prints the proposed ID, name and arguments for inspection. |
+| `decide PROJECT CALL_ID allow\|deny` | Consumes one decision for the pending ID. Approval publishes the requested bytes at the single allowed path, `workspace/note.txt`, in a newly created workspace. Denial records a failed tool result. |
+| `resume PORT PROJECT` | Loads the paired call and result from disk, continues the loopback conversation, then journals the final text. Subsequent invocations return the saved reply without another request. |
+
+The headless host records each event in a private append-only `probe-session.jsonl` (4 MiB limit) and syncs it before the next operation. The fixture lock serializes cooperating processes. Fresh directory creation rejects existing workspaces, including links and junctions. Staging and create-only publication prevent a partial write from appearing at the destination. The fixture assumes its owner controls the project tree throughout the run.
+
+A retry after an interrupted write decision or an uncertain provider continuation preserves the journal for inspection and refuses to repeat the effect. The smoke observes the journal and artifact at the second HTTP request, exercises denial, wrong IDs, pre-terminal EOF, a path escape, a redirected workspace, concurrent resume, and failed continuation. The journal supports this one fixture. Production session compatibility, Harness binding, general filesystem dispatch and repair of indeterminate operations remain separate S1 work.

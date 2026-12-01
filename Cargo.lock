@@ -1322,6 +1322,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "vesicle-provider-probe"
+version = "2.0.0-dev.1"
+dependencies = [
+ "futures-util",
+ "reqwest",
+ "rustls",
+ "serde",
+ "serde_json",
+ "sse-stream",
+ "tokio",
+]
+
+[[package]]
 name = "vesicle-session"
 version = "2.0.0-dev.1"
 dependencies = [

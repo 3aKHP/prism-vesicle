@@ -3,7 +3,7 @@ import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { readLiveBudget, reserveLiveSession } from "../../../scripts/probe/mcp-live-budget";
-import { mcpExecutableFromCargo } from "../../../scripts/smoke/migration/rust-mcp-command";
+import { executableFromCargo } from "../../../scripts/smoke/migration/rust-probe-command";
 
 const directories: string[] = [];
 afterEach(async () => { await Promise.all(directories.splice(0).map((directory) => rm(directory, { recursive: true, force: true }))); });
@@ -42,6 +42,6 @@ test("Cargo artifact reports select the built executable under a custom target d
     { reason: "compiler-artifact", target: { name: "vesicle-mcp-probe", kind: ["bin"] }, executable, fresh: true },
     { reason: "build-finished", success: true },
   ].map((message) => JSON.stringify(message)).join("\n");
-  expect(mcpExecutableFromCargo(messages)).toBe(executable);
-  expect(() => mcpExecutableFromCargo('{"reason":"build-finished","success":true}')).toThrow("did not report");
+  expect(executableFromCargo(messages, "vesicle-mcp-probe")).toBe(executable);
+  expect(() => executableFromCargo('{"reason":"build-finished","success":true}', "vesicle-mcp-probe")).toThrow("did not report");
 });
