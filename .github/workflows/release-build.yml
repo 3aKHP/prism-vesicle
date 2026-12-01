@@ -169,6 +169,8 @@ jobs:
             target/debug/vesicle-mcp-probe.exe
             target/debug/vesicle-terminal-probe
             target/debug/vesicle-terminal-probe.exe
+            target/debug/vesicle-provider-probe
+            target/debug/vesicle-provider-probe.exe
           if-no-files-found: error
           retention-days: ${{ inputs.retention_days }}
 
