@@ -28,7 +28,17 @@ fn port(arg: &OsString) -> Result<u16, &'static str> {
 
 async fn dispatch(args: &[OsString]) -> Result<Value, &'static str> {
     match args {
-        [p] => Ok(json!(provider::first(port(p)?).await?)),
+        [p] => {
+            let reply = provider::first(port(p)?).await?;
+            if reply
+                .tool_calls
+                .iter()
+                .any(|call| call.name != "write_file")
+            {
+                return Err("probe.invalid_call");
+            }
+            Ok(json!(reply))
+        }
         [cmd, p, dir] if cmd == "start" => host::start(port(p)?, Path::new(dir)).await,
         [cmd, dir, id, decision] if cmd == "decide" => {
             let allow = match decision.to_str() {
