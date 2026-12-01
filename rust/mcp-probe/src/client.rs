@@ -49,12 +49,14 @@ pub async fn connect(
     era: Era,
     live: bool,
 ) -> Result<Connection, &'static str> {
-    open(url, headers, era, live).await.map_err(public_error)
+    open(url, headers, era, live, false)
+        .await
+        .map_err(public_error)
 }
 
 pub async fn autodetect(url: &str) -> Result<Connection, &'static str> {
     let headers = BTreeMap::new();
-    match open(url, &headers, Era::Modern, false).await {
+    match open(url, &headers, Era::Modern, false, true).await {
         Err(ConnectError::UnsupportedDiscover) => connect(url, &headers, Era::Legacy, false).await,
         other => other.map_err(public_error),
     }
@@ -65,6 +67,7 @@ async fn open(
     headers: &BTreeMap<String, String>,
     era: Era,
     live: bool,
+    check_discovery: bool,
 ) -> Result<Connection, ConnectError> {
     use ConnectError::Invalid;
     let parsed = reqwest::Url::parse(url).map_err(|_| Invalid("probe.invalid_url"))?;
@@ -113,7 +116,13 @@ async fn open(
         .max_sse_event_size(512 * 1024)
         .reinit_on_expired_session(false);
     transport.retry_config = Arc::new(NeverRetry::default());
-    let transport = StreamableHttpClientTransport::with_client(http, transport);
+    let transport = StreamableHttpClientTransport::with_client(
+        crate::discovery::Client {
+            http,
+            check_discovery,
+        },
+        transport,
+    );
     let lifecycle = match era {
         Era::Legacy => ClientLifecycleMode::Initialize,
         Era::Modern => ClientLifecycleMode::Discover {
@@ -132,7 +141,7 @@ async fn open(
     .map_err(|_| Invalid("probe.connect_timeout"))?
     .map_err(|error| match error {
         ClientInitializeError::JsonRpcError(error)
-            if matches!(era, Era::Modern) && error.code == ErrorCode::METHOD_NOT_FOUND =>
+            if check_discovery && error.code == ErrorCode::METHOD_NOT_FOUND =>
         {
             ConnectError::UnsupportedDiscover
         }

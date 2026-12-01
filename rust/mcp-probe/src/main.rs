@@ -1,5 +1,6 @@
 //! Development-only MCP feasibility probe. It is not wired into the product.
 mod client;
+mod discovery;
 mod registry;
 mod scenarios;
 

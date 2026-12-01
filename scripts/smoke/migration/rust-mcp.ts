@@ -32,7 +32,7 @@ try {
   const byName = JSON.parse(observed.stdout);
   assert.deepEqual(Object.keys(byName).sort(), Object.values(names).sort());
   const result = { legacy: byName[names.legacy], modern: byName[names.modern] };
-  for (const failure of ["auth", "server", "rpc", "uncorrelated", "timeout"] as const) {
+  for (const failure of ["auth", "server", "rpc", "uncorrelated", "omitted-id", "null-id", "redirect-rpc", "server-rpc", "timeout"] as const) {
     const methods: string[] = [];
     const endpoint = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(request) {
       const body = await request.json();
@@ -43,9 +43,9 @@ try {
         start(controller) { controller.enqueue(": no result\n\n"); },
       }), { headers: { "Content-Type": "text/event-stream" } });
       return Response.json({ jsonrpc: "2.0",
-        id: failure === "uncorrelated" ? "wrong-id" : body.id,
+        id: failure === "uncorrelated" ? "wrong-id" : failure === "omitted-id" ? undefined : failure === "null-id" ? null : body.id,
         error: { code: failure === "rpc" ? -32603 : -32601, message: "synthetic error" },
-      });
+      }, { status: failure === "redirect-rpc" ? 302 : failure === "server-rpc" ? 503 : 200 });
     } });
     try {
       const rejected = await executeProbe(binary, command, registry(`http://127.0.0.1:${endpoint.port}/mcp`, urls.modern));
