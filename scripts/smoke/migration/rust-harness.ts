@@ -56,12 +56,15 @@ try {
           assert.deepEqual(JSON.parse(result), { ok: true, result: "Wrote workspace/note.txt" });
           assert.equal(await readFile(join(root, cases["tool-loop"].expected.file), "utf8"), cases["tool-loop"].expected.content);
         } else {
-          assert.deepEqual(JSON.parse(result), { decision: mode });
+          const expected = mode === "confirm" ? "Confirmed. Proceed to the next phase."
+            : "User rejected proceeding for now without specific feedback. Ask what should change or discuss the blocked decision before retrying.";
+          assert.deepEqual(JSON.parse(result), { ok: true, result: expected });
           assert.equal(existsSync(join(root, "workspace")), false);
         }
         assert.deepEqual(body.messages, [...input,
           { role: "assistant", content: proposal.content || null, tool_calls: [wireCall] },
           { role: "tool", tool_call_id: call.id, content: result },
+          ...(tool ? [] : [{ role: "user", content: `[gate:${cases.gate.expected.gate} resolved as ${mode}]` }]),
         ]);
         delta = { content: tool ? cases["tool-loop"].expected.reply : "Gate decision received." };
       }

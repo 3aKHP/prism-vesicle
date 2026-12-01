@@ -82,6 +82,7 @@ pub(super) async fn continue_after(
     call: &crate::completion::ToolCall,
     result: &str,
     harness: Option<&crate::harness::Harness>,
+    follow_up: Option<&str>,
 ) -> Result<Completion, &'static str> {
     let mut messages = system_messages(harness);
     messages.extend([
@@ -90,5 +91,8 @@ pub(super) async fn continue_after(
             "tool_calls":[{"id":call.id,"type":"function","function":{"name":call.name,"arguments":call.arguments}}]}),
         json!({"role":"tool","tool_call_id":call.id,"content":result}),
     ]);
+    if let Some(content) = follow_up {
+        messages.push(json!({"role":"user","content":content}));
+    }
     generate(port, &messages, harness).await
 }

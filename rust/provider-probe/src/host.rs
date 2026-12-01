@@ -19,7 +19,7 @@ struct Gate {
 
 enum Action {
     Write(Note),
-    Confirm,
+    Confirm(Gate),
 }
 
 impl Action {
@@ -39,7 +39,7 @@ impl Action {
                 {
                     return Err("host.undeclared_gate");
                 }
-                Ok(Self::Confirm)
+                Ok(Self::Confirm(gate))
             }
             _ => Err("host.unsupported_call"),
         }
@@ -49,8 +49,8 @@ impl Action {
         match (self, approved) {
             (Self::Write(_), true) => json!({"ok":true,"result":"Wrote workspace/note.txt"}),
             (Self::Write(_), false) => json!({"ok":false,"error":"Permission denied"}),
-            (Self::Confirm, true) => json!({"decision":"confirm"}),
-            (Self::Confirm, false) => json!({"decision":"reject"}),
+            (Self::Confirm(_), true) => json!({"ok":true,"result":"Confirmed. Proceed to the next phase."}),
+            (Self::Confirm(_), false) => json!({"ok":true,"result":"User rejected proceeding for now without specific feedback. Ask what should change or discuss the blocked decision before retrying."}),
         }
         .to_string()
     }
@@ -142,9 +142,8 @@ pub(super) fn decide(root: &Path, id: &str, vote: Vote) -> Result<Value, &'stati
     let engine = reload(harness.as_ref(), prompt)?;
     let action = Action::checked(call, engine.as_ref())?;
     let allowed = match (&action, vote) {
-        (Action::Write(_), Vote::Permission(value)) | (Action::Confirm, Vote::Workflow(value)) => {
-            value
-        }
+        (Action::Write(_), Vote::Permission(value))
+        | (Action::Confirm(_), Vote::Workflow(value)) => value,
         _ => return Err("host.decision_kind_mismatch"),
     };
     // Persist consumption before the first possible effect.
@@ -192,8 +191,23 @@ pub(super) async fn resume(port: u16, root: &Path) -> Result<Value, &'static str
         _ => return Err("host.invalid_journal"),
     }
     journal.append(&Event::Continuing)?;
-    let final_response =
-        provider::continue_after(port, prompt, content, call, result, engine.as_ref()).await?;
+    let follow_up = match &action {
+        Action::Confirm(gate) => {
+            let decision = if *allow { "confirm" } else { "reject" };
+            Some(format!("[gate:{} resolved as {decision}]", gate.gate))
+        }
+        Action::Write(_) => None,
+    };
+    let final_response = provider::continue_after(
+        port,
+        prompt,
+        content,
+        call,
+        result,
+        engine.as_ref(),
+        follow_up.as_deref(),
+    )
+    .await?;
     if !final_response.tool_calls.is_empty() {
         return Err("host.expected_final_text");
     }
