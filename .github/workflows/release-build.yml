@@ -152,6 +152,10 @@ jobs:
         if: steps.rust.outputs.enabled == 'true' && runner.os == 'Windows'
         timeout-minutes: 2
         run: python scripts/smoke/migration/rust-terminal-conpty.py
+      - name: Run the H1 decision packet with the native Windows provider executable
+        if: steps.rust.outputs.enabled == 'true' && runner.os == 'Windows'
+        timeout-minutes: 2
+        run: bun scripts/smoke/migration/rust-h1.ts target/debug/vesicle-provider-probe.exe --automated
       - name: Cancel a native Windows process tree
         if: steps.rust.outputs.enabled == 'true' && runner.os == 'Windows'
         timeout-minutes: 2
