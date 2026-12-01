@@ -55,10 +55,12 @@ try:
     assert termios.tcgetattr(slave) != original_mode, "Raw mode was never installed"
     os.write(master, b"\x1b[200~" + "混合输入👩‍🔬e\u0301".encode("utf-8") + b"\x1b[201~")
     read_until(lambda: has("混合输入") and has("~保留~"), 3)
+    before_resize = len(transcript)
     resize(64, 20)
-    read_until(lambda: has("确认") and has(b"\x1b[9m"), 3)
+    read_until(lambda: b"\x1b[20;1H" in transcript[before_resize:], 2)
+    read_until(lambda: has("确认") and has(b"\x1b[9m"), 2)
     os.write(master, b"\x1b")
-    time.sleep(0.6)
+    time.sleep(3.6)
     os.write(master, b"\x11")
     read_until(lambda: has(b"\x1b[?2004l") and has(b"\x1b[?1049l"), 5)
     assert child.wait(timeout=5) == 0

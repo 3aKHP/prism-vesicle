@@ -1,7 +1,7 @@
 //! Windows-native feasibility check using a Job Object and a real descendant.
 use std::{
     env,
-    fs::{self, File},
+    fs::{self, File, TryLockError},
     io,
     path::Path,
     process::{Command, Stdio},
@@ -9,7 +9,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use process_wrap::std::{CommandWrap, JobObject, KillOnDrop};
+use process_wrap::tokio::{CommandWrap, JobObject, KillOnDrop};
 
 fn fixture_error(detail: &'static str) -> io::Error {
     io::Error::other(detail)
@@ -45,6 +45,13 @@ pub fn parent(root: &Path) -> io::Result<()> {
 }
 
 pub fn run() -> io::Result<()> {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(run_job())
+}
+
+async fn run_job() -> io::Result<()> {
     let temp = tempfile::tempdir()?;
     let root = temp.path();
     File::create_new(root.join("descendant.lock"))?;
@@ -65,20 +72,37 @@ pub fn run() -> io::Result<()> {
         if child.try_wait()?.is_some() || started.elapsed() > Duration::from_secs(5) {
             return Err(fixture_error("descendant did not reach fixture barrier"));
         }
-        thread::sleep(Duration::from_millis(20));
+        tokio::time::sleep(Duration::from_millis(20)).await;
     }
     let lock = fixture_lock(root)?;
-    if lock.try_lock().is_ok() {
-        return Err(fixture_error(
-            "descendant must hold the lock before cancellation",
-        ));
+    match lock.try_lock() {
+        Ok(()) => {
+            return Err(fixture_error(
+                "descendant must hold the lock before cancellation",
+            ));
+        }
+        Err(TryLockError::WouldBlock) => (),
+        Err(TryLockError::Error(err)) => return Err(err),
     }
     child.start_kill()?;
-    if child.wait()?.success() {
+    let status = tokio::time::timeout(Duration::from_secs(5), child.wait())
+        .await
+        .map_err(|_| fixture_error("parent wait exceeded deadline"))??;
+    if status.success() {
         return Err(fixture_error("parent unexpectedly completed successfully"));
     }
-    lock.try_lock()
-        .map_err(|_| fixture_error("descendant survived job cancellation"))?;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        match lock.try_lock() {
+            Ok(()) => break,
+            Err(TryLockError::WouldBlock) if Instant::now() < deadline => (),
+            Err(TryLockError::WouldBlock) => {
+                return Err(fixture_error("descendant survived job cancellation"));
+            }
+            Err(TryLockError::Error(err)) => return Err(err),
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
     println!("Windows Job Object terminated parent and locked descendant.");
     Ok(())
 }

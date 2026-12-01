@@ -5,15 +5,14 @@ mod markdown;
 mod process_tree;
 
 use std::{
-    io::{self, Write},
+    io::{self, IsTerminal, Write},
     time::{Duration, Instant},
 };
 
+#[cfg(unix)]
+use crossterm::event::{DisableBracketedPaste, EnableBracketedPaste};
 use crossterm::{
-    event::{
-        self, DisableBracketedPaste, EnableBracketedPaste, Event, KeyCode, KeyEventKind,
-        KeyModifiers,
-    },
+    event::{self, Event, KeyCode, KeyEventKind, KeyModifiers},
     execute,
     terminal::{self, EnterAlternateScreen, LeaveAlternateScreen},
 };
@@ -31,20 +30,29 @@ struct TerminalMode;
 
 impl Drop for TerminalMode {
     fn drop(&mut self) {
-        let _ = execute!(
-            io::stdout(),
-            DisableBracketedPaste,
-            LeaveAlternateScreen,
-            crossterm::cursor::Show
-        );
+        #[cfg(unix)]
+        let _ = execute!(io::stdout(), DisableBracketedPaste);
+        let _ = execute!(io::stdout(), LeaveAlternateScreen, crossterm::cursor::Show);
         let _ = terminal::disable_raw_mode();
     }
 }
 
 fn run(locale: &Locale) -> io::Result<()> {
+    if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
+        return Err(io::Error::other("terminal streams required"));
+    }
+    #[cfg(unix)]
+    let interrupted = {
+        use std::sync::{Arc, atomic::AtomicBool};
+        let interrupted = Arc::new(AtomicBool::new(false));
+        signal_hook::flag::register(signal_hook::consts::SIGTERM, Arc::clone(&interrupted))?;
+        interrupted
+    };
     terminal::enable_raw_mode()?;
     let _mode = TerminalMode;
-    execute!(io::stdout(), EnterAlternateScreen, EnableBracketedPaste)?;
+    execute!(io::stdout(), EnterAlternateScreen)?;
+    #[cfg(unix)]
+    execute!(io::stdout(), EnableBracketedPaste)?;
     let mut terminal = Terminal::new(CrosstermBackend::new(io::stdout()))?;
     let mut draft = TextArea::default();
     draft.set_wrap_mode(WrapMode::WordOrGlyph);
@@ -58,12 +66,17 @@ fn run(locale: &Locale) -> io::Result<()> {
         "确认~~。\n\n",
         "终端可以同时继续输入。",
     ];
+    let arrival_ms = [0, 450, 900, 3500];
     let mut emitted = 0;
     let mut streaming = true;
     loop {
+        #[cfg(unix)]
+        if interrupted.load(std::sync::atomic::Ordering::Relaxed) {
+            break;
+        }
         if streaming
             && emitted < fragments.len()
-            && start.elapsed() >= Duration::from_millis(450 * emitted as u64)
+            && start.elapsed() >= Duration::from_millis(arrival_ms[emitted])
         {
             output.push_str(fragments[emitted]);
             emitted += 1;
@@ -103,7 +116,7 @@ fn run(locale: &Locale) -> io::Result<()> {
         match event::read()? {
             Event::Key(key) if key.kind != KeyEventKind::Release => {
                 match (key.code, key.modifiers) {
-                    (KeyCode::Char('q'), KeyModifiers::CONTROL) => break,
+                    (KeyCode::Char('q' | 'c'), KeyModifiers::CONTROL) => break,
                     (KeyCode::Esc, _) => streaming = false,
                     (KeyCode::PageUp, _) => scroll = scroll.saturating_sub(1),
                     (KeyCode::PageDown, _) => {

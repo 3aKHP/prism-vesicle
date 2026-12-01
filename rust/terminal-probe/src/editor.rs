@@ -31,23 +31,76 @@ fn move_cluster(draft: &mut TextArea, forward: bool) {
     }
 }
 
+fn snap_to_boundary(draft: &mut TextArea) {
+    let cursor = draft.cursor();
+    let exact = std::iter::once(0)
+        .chain(
+            draft.lines()[cursor.0]
+                .graphemes(true)
+                .scan(0, |offset, cluster| {
+                    *offset += cluster.chars().count();
+                    Some(*offset)
+                }),
+        )
+        .any(|column| column == cursor.1);
+    if !exact {
+        move_cluster(draft, true);
+    }
+}
+
+fn remaining_capacity(draft: &TextArea) -> usize {
+    let size: usize = draft
+        .lines()
+        .iter()
+        .map(|line| line.chars().count() + 1)
+        .sum();
+    16_000usize.saturating_sub(size)
+}
+
 pub fn key(draft: &mut TextArea, key: KeyEvent) {
     match (key.code, key.modifiers) {
-        (KeyCode::Left, KeyModifiers::NONE) => move_cluster(draft, false),
-        (KeyCode::Right, KeyModifiers::NONE) => move_cluster(draft, true),
+        (KeyCode::Left | KeyCode::Right, modifiers)
+            if matches!(modifiers, KeyModifiers::NONE | KeyModifiers::SHIFT) =>
+        {
+            if modifiers == KeyModifiers::SHIFT {
+                if !draft.is_selecting() {
+                    draft.start_selection();
+                }
+            } else {
+                draft.cancel_selection();
+            }
+            move_cluster(draft, key.code == KeyCode::Right);
+        }
         (KeyCode::Backspace | KeyCode::Delete, KeyModifiers::NONE) => {
-            draft.start_selection();
-            move_cluster(draft, key.code == KeyCode::Delete);
+            if draft
+                .selection_range()
+                .is_none_or(|(start, end)| start == end)
+            {
+                draft.start_selection();
+                move_cluster(draft, key.code == KeyCode::Delete);
+            }
             draft.cut();
             draft.cancel_selection();
         }
         (KeyCode::Char('z'), KeyModifiers::CONTROL) => {
             draft.undo();
         }
-        _ => {
+        (KeyCode::Up | KeyCode::Down | KeyCode::Home | KeyCode::End, _) => {
             draft.input(key);
         }
+        (KeyCode::Char(ch), modifiers)
+            if matches!(modifiers, KeyModifiers::NONE | KeyModifiers::SHIFT)
+                && !ch.is_control()
+                && remaining_capacity(draft) > 0 =>
+        {
+            draft.insert_char(ch);
+        }
+        (KeyCode::Enter, KeyModifiers::NONE) if remaining_capacity(draft) > 0 => {
+            draft.insert_newline();
+        }
+        _ => (),
     }
+    snap_to_boundary(draft);
 }
 
 pub fn paste(draft: &mut TextArea, input: &str) {
@@ -55,9 +108,10 @@ pub fn paste(draft: &mut TextArea, input: &str) {
     let clean: String = normalized
         .chars()
         .filter(|ch| !ch.is_control() || matches!(ch, '\n' | '\t'))
-        .take(16_000)
+        .take(remaining_capacity(draft))
         .collect();
     draft.insert_str(clean);
+    snap_to_boundary(draft);
 }
 
 #[cfg(test)]
@@ -84,6 +138,25 @@ mod tests {
             KeyEvent::new(KeyCode::Char('z'), KeyModifiers::CONTROL),
         );
         assert_eq!(draft.lines()[0], "");
+    }
+
+    #[test]
+    fn vertical_events_and_selection_do_not_split_combining_clusters() {
+        let mut draft = TextArea::from(["x", "e\u{301}中文"]);
+        let mut terminal = Terminal::new(TestBackend::new(80, 8)).unwrap();
+        terminal
+            .draw(|frame| frame.render_widget(&draft, Rect::new(0, 0, 80, 8)))
+            .unwrap();
+        key(&mut draft, KeyCode::Right.into());
+        key(&mut draft, KeyCode::Down.into());
+        key(&mut draft, KeyCode::Backspace.into());
+        assert_eq!(draft.lines()[1], "中文");
+        key(
+            &mut draft,
+            KeyEvent::new(KeyCode::Right, KeyModifiers::SHIFT),
+        );
+        key(&mut draft, KeyCode::Backspace.into());
+        assert_eq!(draft.lines()[1], "文");
     }
 
     #[test]
