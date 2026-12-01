@@ -16,6 +16,8 @@ The [Rust provider stream probe](./docs/dev/RUST_DEVELOPMENT.md#provider-stream-
 
 The [bounded live ETL lane](./docs/dev/RUST_DEVELOPMENT.md#bounded-real-provider-acceptance) exercises the same Rust host against the configured direct DeepSeek Chat Completions profile.
 
+A [Rust terminal editor probe](./docs/dev/RUST_DEVELOPMENT.md#terminal-editor-probe) exercises a native CJK draft, wrapping, clipboard input and cancellable Markdown output with English and Simplified Chinese labels.
+
 ## Version & Capabilities
 
 Repository package version: **1.1.1**; the Unreleased section of the changelog records changes after that baseline. The `State` column tracks the current development contract rather than the latest public artifact: `released` = enabled by default and intended for the next accepted candidate; `experimental` = shipped for explicit opt-in while real-provider acceptance remains incomplete, or while a passing gate awaits graduation into a released candidate; `deferred` = not included (see [Known Limits & Deferred Work](#known-limits--deferred-work)). See [`CHANGELOG.md`](./CHANGELOG.md) and the public GitHub Release for the exact contents of each published version.

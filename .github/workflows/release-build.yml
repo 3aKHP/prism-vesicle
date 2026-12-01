@@ -143,6 +143,31 @@ jobs:
         if: steps.rust.outputs.enabled == 'true'
         timeout-minutes: 2
         run: bun scripts/smoke/migration/rust-recovery.ts
+      - name: Build and start the native Rust terminal probe
+        if: steps.rust.outputs.enabled == 'true'
+        timeout-minutes: 3
+        run: cargo run --locked -p vesicle-terminal-probe -- --version
+      - name: Exercise Rust editor input and terminal teardown under a Linux PTY
+        if: steps.rust.outputs.enabled == 'true' && runner.os == 'Linux'
+        timeout-minutes: 2
+        run: python3 scripts/smoke/migration/rust-terminal-pty.py
+      - name: Install the Windows ConPTY smoke driver
+        if: steps.rust.outputs.enabled == 'true' && runner.os == 'Windows'
+        timeout-minutes: 2
+        run: >-
+          python -m pip install --only-binary=:all: --no-deps pywinpty==3.1.2 pyte==0.8.2 wcwidth==0.2.13
+      - name: Exercise native Windows console input and exit
+        if: steps.rust.outputs.enabled == 'true' && runner.os == 'Windows'
+        timeout-minutes: 2
+        run: python scripts/smoke/migration/rust-terminal-conpty.py
+      - name: Run the H1 decision packet with the native Windows provider executable
+        if: steps.rust.outputs.enabled == 'true' && runner.os == 'Windows'
+        timeout-minutes: 2
+        run: bun scripts/smoke/migration/rust-h1.ts target/debug/vesicle-provider-probe.exe --automated
+      - name: Cancel a native Windows process tree
+        if: steps.rust.outputs.enabled == 'true' && runner.os == 'Windows'
+        timeout-minutes: 2
+        run: cargo run --locked -p vesicle-terminal-probe -- --windows-process-probe
       - name: Probe legacy and modern MCP over loopback HTTP
         if: steps.rust.outputs.enabled == 'true'
         timeout-minutes: 3
@@ -158,6 +183,10 @@ jobs:
             target/debug/vesicle-rust-dev.exe
             target/debug/vesicle-mcp-probe
             target/debug/vesicle-mcp-probe.exe
+            target/debug/vesicle-terminal-probe
+            target/debug/vesicle-terminal-probe.exe
+            target/debug/vesicle-provider-probe
+            target/debug/vesicle-provider-probe.exe
           if-no-files-found: error
           retention-days: ${{ inputs.retention_days }}
 

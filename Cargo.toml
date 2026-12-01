@@ -1,5 +1,5 @@
 [workspace]
-members = ["rust/cli", "rust/session", "rust/attachments", "rust/mcp-probe", "rust/provider-probe"]
+members = ["rust/cli", "rust/session", "rust/attachments", "rust/mcp-probe", "rust/provider-probe", "rust/terminal-probe"]
 resolver = "3"
 
 [workspace.package]
@@ -24,4 +24,11 @@ serde-saphyr = "=2.2.0"
 tokio-tungstenite = { version = "=0.29.0", default-features = false, features = ["connect"] }
 futures-util = { version = "=0.3.34", features = ["sink"] }
 sse-stream = "=0.2.6"
+
+ratatui = { version = "=0.30.2", default-features = false, features = ["crossterm_0_29"] }
+ratatui-textarea = "=0.9.5"
+crossterm = "=0.29.0"
+pulldown-cmark = { version = "=0.13.6", default-features = false }
+unicode-segmentation = "=1.13.3"
+process-wrap = { version = "=10.0.1", default-features = false, features = ["tokio1", "job-object", "kill-on-drop"] }
 tempfile = "=3.27.0"

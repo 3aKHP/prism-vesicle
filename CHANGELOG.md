@@ -8,6 +8,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ### Added
 
+- **Rust terminal editor probe.** A native terminal fixture exercises a CJK draft with wrapping, paste, undo and a cancellable Markdown stream. It includes sample English and Simplified Chinese host labels.
+
 - **Rust candidate recovery fixture.** The development CLI verifies an old candidate graph, file backups and attachment integrity, then stages and activates a single artifact on a separate copy. The smoke tests retry after interruption and compare the original tree byte-for-byte.
 
 - **Rust provider stream probe.** A loopback Chat Completions fixture checks text and fragmented function calls against the TypeScript adapter. Interrupted streams produce no tool proposal. The loopback WebSocket lane also checks terminal reconciliation and cancellation before a call can be approved. A headless fixture binds a decision to the proposed call, writes an approved note and resumes from the journaled tool result in a separate process. An explicit acceptance lane runs the same Rust host with a bounded configured DeepSeek Chat Completions model. The ETL mode loads the bundled profile and prompt sections and distinguishes a declared workflow gate from write permission.
