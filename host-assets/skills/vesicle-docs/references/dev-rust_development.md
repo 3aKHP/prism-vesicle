@@ -77,6 +77,11 @@ A retry after an interrupted write decision or an uncertain provider continuatio
 
 Use `allow` or `deny` for the write permission. Use `confirm` or `reject` for a declared workflow stop gate. The headless probe settles one proposal per fixture and includes the matching tool result on a text-only continuation request. Run `bun scripts/smoke/migration/rust-harness.ts` to check these paths and rejection of undeclared gates.
 
+
+### WebSocket terminal boundary
+
+Run `bun scripts/smoke/migration/rust-websocket.ts` to drive a Responses-shaped loopback WebSocket using pinned [tokio-tungstenite 0.29.0](https://docs.rs/tokio-tungstenite/0.29.0/tokio_tungstenite/). The Rust `start-ws PORT NEW_PROJECT` fixture receives a single indexed function call. It checks the assembled arguments, completed item and terminal response as one attempt. Only an agreeing terminal response creates an actionable proposal. The native smoke checks disconnects during arguments and after item completion, terminal mismatch, process cancellation during a partial response, and approval of a terminally committed write. The fixture records its own start kind and has a single-round scope.
+
 ## Terminal Editor Probe
 
 Run `cargo run --locked -p vesicle-terminal-probe -- zh-CN` in a terminal. The prototype renders a fixed Markdown stream and a multiline draft in one 80-column-compatible alternate screen. It keeps lone tildes literal and strikes doubled delimiter pairs, handles bracketed paste on Unix, and serializes drawing and input handling in one terminal event loop. Esc stops further output, PageUp/PageDown scroll the transcript, Ctrl+Z undoes a draft edit. Ctrl+S restores normal terminal mode and preserves the draft until Enter reopens it. Ctrl+Q restores terminal mode on exit.
@@ -84,7 +89,6 @@ Run `cargo run --locked -p vesicle-terminal-probe -- zh-CN` in a terminal. The p
 The experiment pins [Ratatui 0.30.2](https://docs.rs/ratatui/0.30.2/ratatui/), [ratatui-textarea 0.9.5](https://docs.rs/ratatui-textarea/0.9.5/ratatui_textarea/), [Crossterm 0.29.0](https://docs.rs/crossterm/0.29.0/crossterm/), and [pulldown-cmark 0.13.6](https://docs.rs/pulldown-cmark/0.13.6/pulldown_cmark/). The editor uses visual-row navigation from the wrapping widget and handles deletion and lateral movement at Unicode grapheme boundaries. The host labels use typed keys with parameters, number-sensitive English forms, Simplified Chinese labels, and English fallback. The localized diagnostic is a host message and the transcript sample stays as authored.
 
 The Linux PTY smoke checks a native 80-column launch, Unicode bracketed paste while output streams, resizing, cancellation and recovery of the original terminal modes. Rust tests check wrapped-row movement at two widths, whole-grapheme deletion and undo, strict tilde rendering and locale fallback. Windows uses the same compile and unit lane plus native executable launch. The ConPTY smoke uses [pywinpty 3.1.2](https://github.com/andfoy/pywinpty/tree/v3.1.2) to send a key, undo it and exit through the editor loop. Human observation of Chinese IME and rendering stays in the S1 boundary package. Crossterm 0.29 has no Windows bracketed-paste event lane. The upstream editor counts some joined emoji too wide at wrapping boundaries, which remains an editor selection risk.
-
 
 The H1 decision packet runs the provider executable against a local fixture. Run `bun scripts/smoke/migration/rust-h1.ts PATH_TO_PROVIDER_PROBE` to exercise the permission decision and workflow gate across process restarts. CI drives those decisions with `--automated`. The Windows operator's Chinese input method and terminal observations remain in the human observation lane.
 
