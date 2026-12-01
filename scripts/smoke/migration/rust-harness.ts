@@ -10,7 +10,7 @@ import { buildProbe, executeProbe } from "./rust-probe-command";
 const executable = await buildProbe("vesicle-provider-probe");
 const sandbox = await mkdtemp(join(tmpdir(), "vesicle-rust-harness-"));
 const promptPaths = manifest.promptBindings.etl;
-const system = (await Promise.all(promptPaths.map(path => readFile(path, "utf8")))).join("\n\n");
+const system = (await Promise.all(promptPaths.map(async path => (await readFile(path, "utf8")).trim()))).join("\n\n");
 const manifestSha256 = new Bun.CryptoHasher("sha256").update(await Bun.file("harness-manifest.json").bytes()).digest("hex");
 
 async function run(args: string[], expectedError?: string) {

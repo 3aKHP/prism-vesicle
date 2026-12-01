@@ -101,7 +101,7 @@ fn load(manifest_bytes: &[u8], sources: &[(&str, &[u8])]) -> Result<Harness, &'s
     let system_prompt = profile
         .system_prompt
         .iter()
-        .map(|path| asset(&manifest, sources, path))
+        .map(|path| asset(&manifest, sources, path).map(str::trim))
         .collect::<Result<Vec<_>, _>>()?
         .join("\n\n");
     Ok(Harness {

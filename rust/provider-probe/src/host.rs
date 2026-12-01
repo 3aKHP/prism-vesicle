@@ -1,7 +1,7 @@
 use crate::core::tools::{Note, checked_note};
 use crate::{
     PROMPT,
-    completion::ToolCall,
+    completion::{Completion, Message, ToolCall, ToolDefinition},
     harness::{self, Harness, Identity},
     journal::{Event, Journal},
     provider,
@@ -9,6 +9,45 @@ use crate::{
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::path::Path;
+
+fn initial_messages<'a>(prompt: &'a str, engine: Option<&'a Harness>) -> Vec<Message<'a>> {
+    let mut messages = Vec::new();
+    if let Some(engine) = engine {
+        messages.push(Message::System(&engine.system_prompt));
+    }
+    messages.push(Message::User(prompt));
+    messages
+}
+
+fn tool_surface(engine: Option<&Harness>) -> Vec<ToolDefinition> {
+    let mut tools = Vec::new();
+    if engine.is_none_or(|engine| engine.write_file) {
+        tools.push(ToolDefinition {
+            name: "write_file",
+            schema: json!({"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"}},"required":["path","content"]}),
+        });
+    }
+    if let Some(engine) = engine.filter(|engine| !engine.stop_gates.is_empty()) {
+        tools.push(ToolDefinition {
+            name: "request_confirmation",
+            schema: json!({"type":"object","properties":{"gate":{"type":"string","enum":engine.stop_gates},"summary":{"type":"string"}},"required":["gate","summary"],"additionalProperties":false}),
+        });
+    }
+    tools
+}
+
+pub(super) async fn sample(port: u16) -> Result<Completion, &'static str> {
+    let reply =
+        provider::generate(port, &initial_messages(PROMPT, None), &tool_surface(None)).await?;
+    if reply
+        .tool_calls
+        .iter()
+        .any(|call| call.name != "write_file")
+    {
+        return Err("probe.invalid_call");
+    }
+    Ok(reply)
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -116,7 +155,12 @@ pub(super) async fn start(
             },
         };
         journal.append(&event)?;
-        provider::start(port, prompt, engine.as_ref()).await?
+        provider::generate(
+            port,
+            &initial_messages(prompt, engine.as_ref()),
+            &tool_surface(engine.as_ref()),
+        )
+        .await?
     };
     let [call]: [ToolCall; 1] = response
         .tool_calls
@@ -207,16 +251,17 @@ pub(super) async fn resume(port: u16, root: &Path) -> Result<Value, &'static str
         }
         Action::Write(_) => None,
     };
-    let final_response = provider::continue_after(
-        port,
-        prompt,
-        content,
-        call,
-        result,
-        engine.as_ref(),
-        follow_up.as_deref(),
-    )
-    .await?;
+    let mut messages = initial_messages(prompt, engine.as_ref());
+    messages.push(Message::AssistantCall { content, call });
+    messages.push(Message::Tool {
+        id,
+        content: result,
+    });
+    if let Some(follow_up) = follow_up.as_deref() {
+        messages.push(Message::User(follow_up));
+    }
+    let final_response =
+        provider::generate(port, &messages, &tool_surface(engine.as_ref())).await?;
     if !final_response.tool_calls.is_empty() {
         return Err("host.expected_final_text");
     }
