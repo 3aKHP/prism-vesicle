@@ -1620,12 +1620,14 @@ dependencies = [
 name = "vesicle-mcp-probe"
 version = "2.0.0-dev.1"
 dependencies = [
+ "futures-util",
  "reqwest",
  "rmcp",
  "rustls",
  "serde",
  "serde_json",
  "sha2",
+ "sse-stream",
  "tokio",
 ]
 

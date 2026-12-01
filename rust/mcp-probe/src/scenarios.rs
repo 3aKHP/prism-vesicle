@@ -78,15 +78,23 @@ pub async fn fixtures(legacy_url: &str, modern_url: &str) -> Result<Value, &'sta
             return Err(error);
         }
     };
-    // Both connections stay alive while independently routed calls execute.
-    let result: Result<Value, &'static str> =
-        async { Ok(json!({"legacy": fixture(&legacy).await?, "modern": fixture(&modern).await?})) }
-            .await;
-    let legacy_closed = client::close(legacy).await;
-    let modern_closed = client::close(modern).await;
-    let result: Value = result?;
-    legacy_closed?;
-    modern_closed?;
+    use_pair([("legacy", legacy), ("modern", modern)]).await
+}
+
+pub async fn use_pair(connections: [(&str, Connection); 2]) -> Result<Value, &'static str> {
+    let [(left_name, left), (right_name, right)] = connections;
+    let result: Result<Value, &'static str> = async {
+        let mut results = serde_json::Map::new();
+        results.insert(left_name.into(), fixture(&left).await?);
+        results.insert(right_name.into(), fixture(&right).await?);
+        Ok(Value::Object(results))
+    }
+    .await;
+    let left_closed = client::close(left).await;
+    let right_closed = client::close(right).await;
+    let result = result?;
+    left_closed?;
+    right_closed?;
     Ok(result)
 }
 
