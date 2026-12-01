@@ -29,6 +29,8 @@
 
 ### 修复
 
+- **依赖审计修复。** 更新 cross-spawn、glob 和 minimatch 的锁定版本，修复 Windows 命令转义和 glob 模式处理问题。
+
 - **修正基线文档。** 会话契约明确首条系统记录保存组合后的身份提示词正文，命令手册补全包括自动会话标题在内的两项用户设置。运行时行为不变。
 
 - **修复依赖安全审计发现。** 将 MCP client 升级到 2.3.0，并锁定已修复的 glob、minimatch、brace-expansion、Zod 和 Seroval 传递依赖。MCP HTTP 重定向现在仅允许同源或同一主机默认端口间的 HTTP 到 HTTPS 升级，避免将自定义认证头和请求体发送到重定向后的第三方来源；原来依赖跨源重定向的部署应直接配置最终服务器 URL。legacy 和 modern 协商继续受支持。

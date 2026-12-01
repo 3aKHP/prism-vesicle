@@ -27,6 +27,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ### Fixed
 
+- **Dependency audit fixes.** Updated the locked cross-spawn, glob and minimatch versions to address the Windows command-escaping advisory and glob pattern handling defects.
+
 - **Correct baseline documentation.** Session documentation now states that the initial system record retains the composed identity prompt, and the command manual documents both supported user settings, including automatic session titles. Runtime behavior is unchanged.
 
 - **Patch dependency audit findings.** Update the MCP client to 2.3.0 and pin patched transitive glob, minimatch, brace-expansion, Zod and Seroval releases. MCP HTTP redirects now permit only the same origin or a same-host HTTP-to-HTTPS upgrade between default ports, preventing custom authentication headers and request bodies from reaching a redirected third-party origin; configure the final server URL when a deployment previously redirected across origins. Both legacy and modern negotiation remain supported.
