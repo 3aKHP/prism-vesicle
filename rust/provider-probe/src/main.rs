@@ -1,10 +1,12 @@
 //! Development-only loopback provider and headless tool-loop probe.
+mod completion;
 mod core {
     pub(crate) mod tools;
 }
 mod host;
 mod journal;
 mod provider;
+mod sse;
 mod stream;
 
 use serde_json::{Value, json};

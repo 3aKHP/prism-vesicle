@@ -1,9 +1,9 @@
 use crate::core::tools::checked_note;
 use crate::{
     PROMPT,
+    completion::ToolCall,
     journal::{Event, Journal},
     provider,
-    stream::ToolCall,
 };
 use serde_json::{Value, json};
 use std::path::Path;

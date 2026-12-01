@@ -1,4 +1,4 @@
-use crate::stream::{self, Completion};
+use crate::{completion::Completion, stream};
 use serde_json::{Value, json};
 use std::time::Duration;
 
@@ -51,7 +51,7 @@ pub(super) async fn continue_after(
     port: u16,
     prompt: &str,
     content: &str,
-    call: &crate::stream::ToolCall,
+    call: &crate::completion::ToolCall,
     result: &str,
 ) -> Result<Completion, &'static str> {
     let messages = [

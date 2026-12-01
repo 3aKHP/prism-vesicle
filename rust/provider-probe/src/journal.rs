@@ -5,7 +5,7 @@ use std::{
     path::Path,
 };
 
-use crate::stream::ToolCall;
+use crate::completion::ToolCall;
 
 // Private fixture journal, deliberately distinguishable from a Vesicle session.
 #[derive(Serialize, Deserialize)]
@@ -41,16 +41,21 @@ fn plain_path(path: &Path, directory: bool) -> Result<(), &'static str> {
     }
 }
 
+#[cfg(unix)]
+fn create_private_directory(path: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
+    fs::DirBuilder::new().mode(0o700).create(path)
+}
+
+#[cfg(not(unix))]
+fn create_private_directory(path: &Path) -> std::io::Result<()> {
+    fs::create_dir(path)
+}
+
 impl Journal {
     pub fn open(root: &Path, fresh: bool) -> Result<Self, &'static str> {
         if fresh {
-            let mut dir = fs::DirBuilder::new();
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::DirBuilderExt;
-                dir.mode(0o700);
-            }
-            dir.create(root).map_err(|_| "host.new_project_required")?;
+            create_private_directory(root).map_err(|_| "host.new_project_required")?;
         }
         plain_path(root, true)?;
         let lock_path = root.join("probe.lock");
