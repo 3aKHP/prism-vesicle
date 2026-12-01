@@ -23,8 +23,11 @@ async function main() {
   const reportDir = resolve(primary.slice("worktree ".length), "dev/reports/rust-pivot/S1/provider-live");
   const config = await loadConfigForSelection({ provider: "deepseek", model: "deepseek-v4-flash" });
   assert.equal(config.provider, "openai-chat-compatible");
-  assert(config.apiKey);
-  const binary = await buildProbe("vesicle-provider-probe");
+  assert(config.apiKey && config.apiKeyLabel);
+  const label = config.apiKeyLabel.toUpperCase();
+  const childEnv = Object.fromEntries(Object.entries(process.env).filter(([key, value]) =>
+    key.toUpperCase() !== label && value !== config.apiKey));
+  const binary = await buildProbe("vesicle-provider-probe", childEnv);
   const binarySha256 = hash(await Bun.file(binary).bytes());
   const stdin = JSON.stringify({ baseUrl: config.baseUrl, model: config.model, apiKey: config.apiKey });
 
@@ -33,7 +36,7 @@ async function main() {
   // repeat without a new, recorded authorization.
   const budget = await open(join(reportDir, "reservation.json"), "wx");
   try {
-    await budget.writeFile(JSON.stringify({ sourceSha, binarySha256, reservedGenerations: 2, maximumOutputTokensPerGeneration: 256, totalDeadlineSeconds: 25 }) + "\n");
+    await budget.writeFile(JSON.stringify({ sourceSha, binarySha256, reservedGenerations: 2, maximumOutputTokensPerGeneration: 256, deadlineSecondsPerGeneration: 25 }) + "\n");
     await budget.sync();
   } finally { await budget.close(); }
 
@@ -42,7 +45,7 @@ async function main() {
   const journal = join(project, "probe-session.jsonl");
   const results: Array<{ step: string | undefined; exit: number; error?: string }> = [];
   async function step(args: string[], sendCredentials = false) {
-    const result = await executeProbe(binary, args, sendCredentials ? stdin : undefined);
+    const result = await executeProbe(binary, args, sendCredentials ? stdin : undefined, childEnv);
     let code: string | undefined;
     if (result.exit !== 0 || result.timedOut) {
       try {
@@ -78,12 +81,15 @@ async function main() {
     assert.equal(await readFile(journal, "utf8"), final);
     completed = true;
   } finally {
-    await writeFile(join(reportDir, "result.json"), JSON.stringify({
-      sourceSha, binarySha256, status: completed ? "passed" : "failed", results,
-      artifactSha256: completed ? hash(expected.content) : null,
-      checked: completed ? ["exact fixture arguments", "artifact bytes", "paired durable result", "append-only continuation", "completed replay"] : [],
-    }, null, 2) + "\n", { flag: "wx" });
-    await rm(sandbox, { recursive: true, force: true });
+    try {
+      await writeFile(join(reportDir, "result.json"), JSON.stringify({
+        sourceSha, binarySha256, status: completed ? "passed" : "failed", results,
+        artifactSha256: completed ? hash(expected.content) : null,
+        checked: completed ? ["exact fixture arguments", "artifact bytes", "paired durable result", "append-only continuation", "completed replay"] : [],
+      }, null, 2) + "\n", { flag: "wx" });
+    } finally {
+      await rm(sandbox, { recursive: true, force: true });
+    }
   }
   console.log("Bounded Rust ETL provider acceptance passed.");
 }

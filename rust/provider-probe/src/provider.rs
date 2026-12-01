@@ -35,6 +35,7 @@ pub(super) async fn generate(
     target: &Target,
     messages: &[Message<'_>],
     tools: &[ToolDefinition],
+    forced_tool: Option<&str>,
 ) -> Result<Completion, &'static str> {
     rustls::crypto::ring::default_provider()
         .install_default()
@@ -55,6 +56,9 @@ pub(super) async fn generate(
     let mut request = json!({"model":"oracle-model","messages":messages,"stream":true});
     if !tools.is_empty() {
         request["tools"] = json!(tools);
+    }
+    if let Some(name) = forced_tool {
+        request["tool_choice"] = json!({"type":"function","function":{"name":name}});
     }
     let outgoing = match target {
         Target::Loopback(port) => {

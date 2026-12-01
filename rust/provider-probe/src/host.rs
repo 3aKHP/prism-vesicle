@@ -41,6 +41,7 @@ pub(super) async fn sample(port: u16) -> Result<Completion, &'static str> {
         &Target::Loopback(port),
         &initial_messages(PROMPT, None),
         &tool_surface(None),
+        None,
     )
     .await?;
     if reply
@@ -146,6 +147,18 @@ pub(super) async fn start(
     if !valid_prompt(prompt) {
         return Err("host.invalid_prompt");
     }
+    let tools = tool_surface(engine.as_ref());
+    let forced_tool = if matches!(target, Target::Live(_)) {
+        Some(
+            tools
+                .iter()
+                .find(|tool| tool.name == "write_file")
+                .ok_or("host.live_write_unavailable")?
+                .name,
+        )
+    } else {
+        None
+    };
     let mut journal = Journal::open(root, true)?;
     let response = {
         // The journal records the same identity used to construct this request.
@@ -163,7 +176,8 @@ pub(super) async fn start(
         provider::generate(
             &target,
             &initial_messages(prompt, engine.as_ref()),
-            &tool_surface(engine.as_ref()),
+            &tools,
+            forced_tool,
         )
         .await?
     };
@@ -277,7 +291,7 @@ pub(super) async fn resume(target: Target, root: &Path) -> Result<Value, &'stati
     if let Some(follow_up) = follow_up.as_deref() {
         messages.push(Message::User(follow_up));
     }
-    let final_response = provider::generate(&target, &messages, &[]).await?;
+    let final_response = provider::generate(&target, &messages, &[], None).await?;
     if !final_response.tool_calls.is_empty() {
         return Err("host.expected_final_text");
     }
