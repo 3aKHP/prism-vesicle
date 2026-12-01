@@ -14,6 +14,7 @@ pub struct CandidatePlan {
     pub source_leaf: String,
     pub target_leaf: String,
     pub source_digest: String,
+    pub source_mode: u32,
     pub target_digest: String,
     pub target_mode: u32,
 }
@@ -36,13 +37,14 @@ pub fn plan_candidate_recovery(input: &str, target: &str) -> Result<CandidatePla
     }
     let source_branch = checked_branch(&records, fork, source)?;
     let target_branch = checked_branch(&records, fork, target)?;
-    if source_branch.call_record == target_branch.call_record {
+    if source_branch.first_content == target_branch.first_content {
         return Err(invalid());
     }
     Ok(CandidatePlan {
         source_leaf: source.into(),
         target_leaf: target.into(),
         source_digest: source_branch.digest,
+        source_mode: source_branch.mode,
         target_digest: target_branch.digest,
         target_mode: target_branch.mode,
         records,
@@ -50,7 +52,7 @@ pub fn plan_candidate_recovery(input: &str, target: &str) -> Result<CandidatePla
 }
 
 struct CandidateBranch {
-    call_record: String,
+    first_content: String,
     digest: String,
     mode: u32,
 }
@@ -94,6 +96,11 @@ fn checked_branch(
     let user_index = branch
         .iter()
         .rposition(|record| record["role"] == "user")
+        .ok_or_else(invalid)?;
+    let first_content = branch[user_index + 1..]
+        .iter()
+        .find(|record| record["role"] != "system")
+        .and_then(|record| record["uuid"].as_str())
         .ok_or_else(invalid)?;
     if caller["role"] != "assistant" || !(*call_index > user_index && result_index > call_index) {
         return Err(invalid());
@@ -186,11 +193,12 @@ fn checked_branch(
         .as_u64()
         .and_then(|mode| u32::try_from(mode).ok())
         .ok_or_else(invalid)?;
-    if mode & !0o777 != 0o100000 {
+    // Recovery reopens the artifact to verify retries and committed state.
+    if mode & !0o777 != 0o100000 || mode & 0o400 == 0 {
         return Err(invalid());
     }
     Ok(CandidateBranch {
-        call_record: caller["uuid"].as_str().ok_or_else(invalid)?.into(),
+        first_content: first_content.into(),
         digest: digest.into(),
         mode: mode & 0o777,
     })
@@ -210,6 +218,7 @@ mod tests {
         let plan = plan_candidate_recovery(OLD_SESSION, BETA).unwrap();
         assert_eq!(plan.source_leaf, "142a72a6-dd6a-4977-ae99-ea96aa7789e1");
         assert_eq!(plan.target_leaf, BETA);
+        assert_eq!(plan.source_mode, 0o644);
         assert_eq!(plan.target_mode, 0o644);
         assert_eq!(
             plan.source_digest,
@@ -222,6 +231,48 @@ mod tests {
         assert_eq!(
             crate::inspect(OLD_SESSION, None).unwrap_err().code,
             "session.unsupported_kind"
+        );
+    }
+
+    #[test]
+    fn refuses_two_writes_below_the_same_candidate_root() {
+        let mut records: Vec<Value> = serde_json::from_str(&format!(
+            "[{}]",
+            OLD_SESSION.trim().lines().collect::<Vec<_>>().join(",")
+        ))
+        .unwrap();
+        let fork = records
+            .iter()
+            .find(|record| record["role"] == "user")
+            .unwrap()["uuid"]
+            .clone();
+        let shared_uuid = "1f990a67-50b1-4ab3-839e-fac0e9936e7b";
+        let mut shared = records
+            .iter()
+            .find(|record| record["uuid"] == BETA)
+            .unwrap()
+            .clone();
+        shared["uuid"] = shared_uuid.into();
+        shared["parentUuid"] = fork.clone();
+        let first_child = records
+            .iter()
+            .position(|record| record["parentUuid"] == fork)
+            .unwrap();
+        for child in records
+            .iter_mut()
+            .filter(|record| record["parentUuid"] == fork)
+        {
+            child["parentUuid"] = shared_uuid.into();
+        }
+        records.insert(first_child, shared);
+        let input = records
+            .into_iter()
+            .map(|record| record.to_string())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert_eq!(
+            plan_candidate_recovery(&input, BETA).unwrap_err().code,
+            "recovery.invalid_candidate"
         );
     }
 

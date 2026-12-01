@@ -90,10 +90,33 @@ fn create_synced(path: &Path, bytes: &[u8], mode: Option<u32>) -> Result<(), Ins
     Ok(())
 }
 
-fn matches_or_missing(path: &Path, bytes: &[u8], limit: usize) -> Result<bool, InspectError> {
+fn mode_matches(info: &Metadata, expected: u32) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        info.permissions().mode() & 0o7777 == expected
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (info, expected);
+        true
+    }
+}
+
+fn matches_or_missing(
+    path: &Path,
+    bytes: &[u8],
+    limit: usize,
+    mode: Option<u32>,
+) -> Result<bool, InspectError> {
     match fs::symlink_metadata(path) {
         Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
-        Ok(info) if !is_redirected(&info) && info.is_file() && bounded(path, limit)? == bytes => {
+        Ok(info)
+            if !is_redirected(&info)
+                && info.is_file()
+                && mode.is_none_or(|expected| mode_matches(&info, expected))
+                && bounded(path, limit)? == bytes =>
+        {
             Ok(true)
         }
         _ => Err(error("recovery.existing_state_conflict")),
@@ -145,7 +168,11 @@ pub(super) fn restore(
     let before = checked_backup(&source, &plan.source_digest)?;
     let after = checked_backup(&source, &plan.target_digest)?;
     let source_file = path(&source, &["workspace", ARTIFACT], false)?;
-    if bounded(&source_file, ARTIFACT_LIMIT)? != before {
+    let source_info = fs::symlink_metadata(&source_file)
+        .map_err(|_| error("recovery.source_artifact_mismatch"))?;
+    if !mode_matches(&source_info, plan.source_mode)
+        || bounded(&source_file, ARTIFACT_LIMIT)? != before
+    {
         return Err(error("recovery.source_artifact_mismatch"));
     }
 
@@ -174,30 +201,34 @@ pub(super) fn restore(
         "previousLeaf":plan.source_leaf,"activeLeaf":plan.target_leaf,"artifactSha256":plan.target_digest
     }).to_string() + "\n";
     let marker = report.as_bytes();
+    let current_info =
+        fs::symlink_metadata(&destination).map_err(|_| error("recovery.path_missing"))?;
     let current = bounded(&destination, ARTIFACT_LIMIT)?;
-    if matches_or_missing(&committed, marker, 4096)? {
+    let is_before = current == before && mode_matches(&current_info, plan.source_mode);
+    let is_after = current == after && mode_matches(&current_info, plan.target_mode);
+    if matches_or_missing(&committed, marker, 4096, None)? {
         if stage_only {
             return Err(error("recovery.already_committed"));
         }
-        if current != after {
+        if !is_after {
             return Err(error("recovery.artifact_changed"));
         }
         return Ok(report);
     }
-    let was_pending = matches_or_missing(&pending, marker, 4096)?;
-    if current != before && !(was_pending && current == after) {
+    let was_pending = matches_or_missing(&pending, marker, 4096, None)?;
+    if !(is_before || was_pending && is_after) {
         return Err(error("recovery.artifact_changed"));
     }
     if !was_pending {
         create_synced(&pending, marker, None)?;
     }
-    if current != after && !matches_or_missing(&stage, &after, ARTIFACT_LIMIT)? {
+    if !is_after && !matches_or_missing(&stage, &after, ARTIFACT_LIMIT, Some(plan.target_mode))? {
         create_synced(&stage, &after, Some(plan.target_mode))?;
     }
     if stage_only {
         return Err(error("recovery.interrupted_after_stage"));
     }
-    if current != after {
+    if !is_after {
         fs::rename(&stage, &destination).map_err(|_| error("recovery.activate_failed"))?;
     }
     fs::rename(&pending, &committed).map_err(|_| error("recovery.commit_failed"))?;
