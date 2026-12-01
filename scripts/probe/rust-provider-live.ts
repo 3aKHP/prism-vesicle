@@ -6,6 +6,7 @@ import { loadConfigForSelection } from "../../src/config/providers";
 import { buildProbe, executeProbe } from "../smoke/migration/rust-probe-command";
 
 const hash = (data: string | Uint8Array) => new Bun.CryptoHasher("sha256").update(data).digest("hex");
+let reserved = false;
 const expected = { path: "workspace/note.txt", content: "alpha\n" };
 
 async function main() {
@@ -34,7 +35,13 @@ async function main() {
   await mkdir(reportDir, { recursive: true });
   // Two reservations are consumed together. A stale or partial file blocks any
   // repeat without a new, recorded authorization.
-  const budget = await open(join(reportDir, "reservation.json"), "wx");
+  const budget = await open(join(reportDir, "reservation.json"), "wx").catch((error: unknown) => {
+    if (typeof error === "object" && error && "code" in error && error.code === "EEXIST") {
+      reserved = true;
+    }
+    throw error;
+  });
+  reserved = true;
   try {
     await budget.writeFile(JSON.stringify({ sourceSha, binarySha256, reservedGenerations: 2, maximumOutputTokensPerGeneration: 256, deadlineSecondsPerGeneration: 25 }) + "\n");
     await budget.sync();
@@ -95,6 +102,8 @@ async function main() {
 }
 
 main().catch(() => {
-  console.error("Bounded Rust ETL provider acceptance stopped. See its sanitized evidence. The reservation remains consumed.");
+  console.error(reserved
+    ? "Bounded Rust ETL provider acceptance stopped. See its sanitized evidence. The reservation remains consumed."
+    : "Bounded Rust ETL provider acceptance unavailable before reservation.");
   process.exitCode = 1;
 });
