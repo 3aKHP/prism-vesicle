@@ -97,14 +97,18 @@ fn checked_branch(
         .iter()
         .rposition(|record| record["role"] == "user")
         .ok_or_else(invalid)?;
-    let first_content = branch[user_index + 1..]
-        .iter()
-        .find(|record| record["role"] != "system")
-        .and_then(|record| record["uuid"].as_str())
-        .ok_or_else(invalid)?;
-    if caller["role"] != "assistant" || !(*call_index > user_index && result_index > call_index) {
+    // This fixture's candidate root is the direct assistant child of a
+    // bootstrap snapshot. Deeper system chains may be hidden by the TS
+    // candidate traversal when a snapshot also has direct content children.
+    if caller["role"] != "assistant"
+        || *call_index != user_index + 2
+        || branch[user_index + 1]["role"] != "system"
+        || branch[user_index + 1]["metadata"]["kind"] != "file-history-snapshot"
+        || result_index <= call_index
+    {
         return Err(invalid());
     }
+    let first_content = caller["uuid"].as_str().ok_or_else(invalid)?;
     let [call] = caller["metadata"]["toolCalls"]
         .as_array()
         .ok_or_else(invalid)?
@@ -236,11 +240,10 @@ mod tests {
 
     #[test]
     fn refuses_two_writes_below_the_same_candidate_root() {
-        let mut records: Vec<Value> = serde_json::from_str(&format!(
-            "[{}]",
-            OLD_SESSION.trim().lines().collect::<Vec<_>>().join(",")
-        ))
-        .unwrap();
+        let mut records: Vec<Value> = OLD_SESSION
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
         let fork = records
             .iter()
             .find(|record| record["role"] == "user")
@@ -270,6 +273,19 @@ mod tests {
             .map(|record| record.to_string())
             .collect::<Vec<_>>()
             .join("\n");
+        assert_eq!(
+            plan_candidate_recovery(&input, BETA).unwrap_err().code,
+            "recovery.invalid_candidate"
+        );
+    }
+
+    #[test]
+    fn refuses_branch_hidden_below_another_candidates_snapshot() {
+        let input = OLD_SESSION.replace(
+            "\"uuid\": \"d580bff1-27ef-4adb-a89e-f5e9053d90fb\", \"parentUuid\": \"9a31a400-4bb9-4769-a090-8707855e23b1\"",
+            "\"uuid\": \"d580bff1-27ef-4adb-a89e-f5e9053d90fb\", \"parentUuid\": \"ec22eecd-0dac-44e2-a018-80856c3dcf19\"",
+        );
+        assert_ne!(input, OLD_SESSION);
         assert_eq!(
             plan_candidate_recovery(&input, BETA).unwrap_err().code,
             "recovery.invalid_candidate"
