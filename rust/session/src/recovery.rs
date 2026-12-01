@@ -29,6 +29,9 @@ pub fn plan_candidate_recovery(input: &str, target: &str) -> Result<CandidatePla
     }
     let fork = marker["forkPointUuid"].as_str().ok_or_else(invalid)?;
     let source = marker["selectedLeafUuid"].as_str().ok_or_else(invalid)?;
+    if source == target {
+        return Err(InspectError::new("recovery.already_active"));
+    }
     let source_digest = checked_branch(&records, fork, source)?;
     let target_digest = checked_branch(&records, fork, target)?;
     Ok(CandidatePlan {
@@ -58,25 +61,43 @@ fn checked_branch(records: &[Value], fork: &str, leaf: &str) -> Result<String, I
     // File bytes still come only from the independently verified backup.
     let calls: Vec<_> = branch
         .iter()
-        .filter_map(|record| record["metadata"].get("toolCalls"))
+        .enumerate()
+        .filter(|(_, record)| record["metadata"].get("toolCalls").is_some())
         .collect();
     let results: Vec<_> = branch
         .iter()
-        .filter(|record| record["role"] == "tool")
+        .enumerate()
+        .filter(|(_, record)| record["role"] == "tool")
         .collect();
-    let [calls] = calls.as_slice() else {
+    let [(call_index, caller)] = calls.as_slice() else {
         return Err(invalid());
     };
-    let [result] = results.as_slice() else {
+    let [(result_index, result)] = results.as_slice() else {
         return Err(invalid());
     };
-    let [call] = calls.as_array().ok_or_else(invalid)?.as_slice() else {
+    let user_index = branch
+        .iter()
+        .rposition(|record| record["role"] == "user")
+        .ok_or_else(invalid)?;
+    if caller["role"] != "assistant" || !(*call_index > user_index && result_index > call_index) {
+        return Err(invalid());
+    }
+    let [call] = caller["metadata"]["toolCalls"]
+        .as_array()
+        .ok_or_else(invalid)?
+        .as_slice()
+    else {
         return Err(invalid());
     };
     let id = call["id"]
         .as_str()
         .filter(|value| !value.is_empty())
         .ok_or_else(invalid)?;
+    let arguments = call["arguments"].as_str().ok_or_else(invalid)?;
+    let arguments = crate::json::parse(arguments, 0).map_err(|_| invalid())?;
+    if arguments["path"] != "workspace/candidate.txt" || !arguments["content"].is_string() {
+        return Err(invalid());
+    }
     let result = &result["metadata"];
     let file_event = &result["fileEvent"];
     if call["name"] != "write_file"
@@ -88,13 +109,19 @@ fn checked_branch(records: &[Value], fork: &str, leaf: &str) -> Result<String, I
     {
         return Err(invalid());
     }
-    let bundle = records
+    let bundle_record = records
         .iter()
         .rev()
-        .map(|record| &record["metadata"])
-        .find(|meta| meta["kind"] == "candidate-file-state" && meta["leafUuid"] == leaf)
+        .find(|record| {
+            record["metadata"]["kind"] == "candidate-file-state"
+                && record["metadata"]["leafUuid"] == leaf
+        })
         .ok_or_else(invalid)?;
-    if bundle["version"] != 2 || bundle["forkPointUuid"] != fork {
+    let bundle = &bundle_record["metadata"];
+    if bundle_record["parentUuid"] != leaf
+        || bundle["version"] != 2
+        || bundle["forkPointUuid"] != fork
+    {
         return Err(invalid());
     }
     let files = bundle["files"].as_object().ok_or_else(invalid)?;
@@ -109,9 +136,12 @@ fn checked_branch(records: &[Value], fork: &str, leaf: &str) -> Result<String, I
         ("novels", "absent"),
     ];
     if files.len() != paths.len()
-        || paths
-            .iter()
-            .any(|(path, kind)| files.get(*path).is_none_or(|entry| entry["kind"] != *kind))
+        || paths.iter().any(|(path, kind)| {
+            files.get(*path).is_none_or(|entry| {
+                entry["kind"] != *kind
+                    || (*kind != "file" && !entry.get("backup").is_some_and(Value::is_null))
+            })
+        })
     {
         return Err(invalid());
     }

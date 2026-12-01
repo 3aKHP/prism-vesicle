@@ -66,10 +66,19 @@ fn digest(bytes: &[u8]) -> String {
 }
 
 fn create_synced(path: &Path, bytes: &[u8]) -> Result<(), InspectError> {
-    let mut file = File::create_new(path).map_err(|_| error("recovery.create_failed"))?;
+    let parent = path
+        .parent()
+        .ok_or_else(|| error("recovery.invalid_root"))?;
+    let mut file = tempfile::Builder::new()
+        .prefix(".candidate-recovery-work-")
+        .tempfile_in(parent)
+        .map_err(|_| error("recovery.create_failed"))?;
     file.write_all(bytes)
-        .and_then(|_| file.sync_all())
-        .map_err(|_| error("recovery.write_failed"))
+        .and_then(|_| file.as_file().sync_all())
+        .map_err(|_| error("recovery.write_failed"))?;
+    file.persist_noclobber(path)
+        .map_err(|_| error("recovery.publish_failed"))?;
+    Ok(())
 }
 
 fn matches_or_missing(path: &Path, bytes: &[u8], limit: usize) -> Result<bool, InspectError> {
@@ -158,6 +167,9 @@ pub(super) fn restore(
     let marker = report.as_bytes();
     let current = bounded(&destination, ARTIFACT_LIMIT)?;
     if matches_or_missing(&committed, marker, 4096)? {
+        if stage_only {
+            return Err(error("recovery.already_committed"));
+        }
         if current != after {
             return Err(error("recovery.artifact_changed"));
         }
@@ -170,13 +182,13 @@ pub(super) fn restore(
     if !was_pending {
         create_synced(&pending, marker)?;
     }
+    if current != after && !matches_or_missing(&stage, &after, ARTIFACT_LIMIT)? {
+        create_synced(&stage, &after)?;
+    }
+    if stage_only {
+        return Err(error("recovery.interrupted_after_stage"));
+    }
     if current != after {
-        if !matches_or_missing(&stage, &after, ARTIFACT_LIMIT)? {
-            create_synced(&stage, &after)?;
-        }
-        if stage_only {
-            return Err(error("recovery.interrupted_after_stage"));
-        }
         fs::rename(&stage, &destination).map_err(|_| error("recovery.activate_failed"))?;
     }
     fs::rename(&pending, &committed).map_err(|_| error("recovery.commit_failed"))?;

@@ -35,6 +35,7 @@ try {
   // TS file history and PNG are preserved byte-for-byte in the final check.
   const source = join(sandbox, "source"), copy = join(sandbox, "copy"), damaged = join(sandbox, "damaged");
   const applied = join(sandbox, "applied");
+  const midWrite = join(sandbox, "mid-write");
   await cp(join(corpus, "candidate-file-history/project"), source, { recursive: true });
   const attachment = join(corpus, "attachment/project");
   await cp(join(attachment, ".vesicle/attachments"), join(source, ".vesicle/attachments"), { recursive: true });
@@ -47,7 +48,23 @@ try {
   await cp(source, copy, { recursive: true });
   await cp(source, damaged, { recursive: true });
   await cp(source, applied, { recursive: true });
+  await cp(source, midWrite, { recursive: true });
   const sourceBefore = await treeManifest(source);
+  if (process.platform === "linux") {
+    const failure = Bun.spawn(["python3", "-c", [
+      "import os, resource, signal, sys",
+      "resource.setrlimit(resource.RLIMIT_FSIZE, (20, 20))",
+      "signal.signal(signal.SIGXFSZ, signal.SIG_DFL)",
+      "os.execv(sys.argv[1], sys.argv[1:])",
+    ].join("\n"), binary, "restore-candidate", source, midWrite, beta], { stdout: "ignore", stderr: "ignore" });
+    assert.notEqual(await failure.exited, 0);
+    assert.equal(await Bun.file(join(midWrite, ".vesicle/candidate-recovery.pending")).exists(), false);
+    assert.equal(await readFile(join(midWrite, note), "utf8"), "alpha\n");
+    assert.equal((await restore(source, midWrite)).activeLeaf, beta);
+    console.log("Linux write-size failure during pending marker: passed.");
+  } else {
+    console.log("Linux file-size resource limit lane: skipped on this platform.");
+  }
   await restore(source, source, "recovery.separate_copy_required");
   await writeFile(join(damaged, images[0].path), "broken");
   const damagedBefore = await treeManifest(damaged);
@@ -66,6 +83,8 @@ try {
   await restore(source, applied, "recovery.interrupted_after_stage", true);
   // Reproduce termination after the artifact rename and before commit.
   await rename(join(applied, "workspace/.candidate-recovery.stage"), join(applied, note));
+  assert.equal(await Bun.file(join(applied, selection)).exists(), false);
+  await restore(source, applied, "recovery.interrupted_after_stage", true);
   assert.equal(await Bun.file(join(applied, selection)).exists(), false);
   assert.deepEqual(await restore(source, applied), result);
   assert.equal(await readFile(join(applied, note), "utf8"), "beta\n");
