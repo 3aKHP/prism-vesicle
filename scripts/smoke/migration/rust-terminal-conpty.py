@@ -27,6 +27,10 @@ try:
     observe("1 grapheme ")
     child.write("\x1a")  # Ctrl+Z restores the original draft.
     observe("0 graphemes")
+    child.write("\x13")
+    observe("Editor paused.")
+    child.write("\r")
+    observe("Transcript")
     child.write("\x11")  # Ctrl+Q takes the editor's cleanup path.
     expires = time.monotonic() + 8
     while child.isalive():

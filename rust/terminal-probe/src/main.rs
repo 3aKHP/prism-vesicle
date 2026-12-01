@@ -28,6 +28,17 @@ use unicode_segmentation::UnicodeSegmentation;
 
 struct TerminalMode;
 
+impl TerminalMode {
+    fn enter() -> io::Result<Self> {
+        terminal::enable_raw_mode()?;
+        let mode = Self;
+        execute!(io::stdout(), EnterAlternateScreen)?;
+        #[cfg(unix)]
+        execute!(io::stdout(), EnableBracketedPaste)?;
+        Ok(mode)
+    }
+}
+
 impl Drop for TerminalMode {
     fn drop(&mut self) {
         #[cfg(unix)]
@@ -54,11 +65,7 @@ fn run(locale: &Locale) -> io::Result<()> {
         }
         interrupted
     };
-    terminal::enable_raw_mode()?;
-    let _mode = TerminalMode;
-    execute!(io::stdout(), EnterAlternateScreen)?;
-    #[cfg(unix)]
-    execute!(io::stdout(), EnableBracketedPaste)?;
+    let mut mode = TerminalMode::enter()?;
     let mut terminal = Terminal::new(CrosstermBackend::new(io::stdout()))?;
     let mut draft = TextArea::default();
     draft.set_wrap_mode(WrapMode::WordOrGlyph);
@@ -122,6 +129,16 @@ fn run(locale: &Locale) -> io::Result<()> {
         match event::read()? {
             Event::Key(key) if key.kind != KeyEventKind::Release => {
                 match (key.code, key.modifiers) {
+                    (KeyCode::Char('s'), KeyModifiers::CONTROL) => {
+                        drop(mode);
+                        writeln!(io::stdout(), "{}", locale.text(Key::Paused))?;
+                        let mut line = String::new();
+                        if io::stdin().read_line(&mut line)? == 0 {
+                            return Ok(());
+                        }
+                        mode = TerminalMode::enter()?;
+                        terminal = Terminal::new(CrosstermBackend::new(io::stdout()))?;
+                    }
                     (KeyCode::Char('q' | 'c'), KeyModifiers::CONTROL) => break,
                     (KeyCode::Esc, _) => streaming = false,
                     (KeyCode::PageUp, _) => scroll = scroll.saturating_sub(1),

@@ -16,13 +16,13 @@ impl Locale {
         match (self, key) {
             (Self::Chinese, Key::Draft) => "草稿".into(),
             (Self::Chinese, Key::Transcript) => "对话".into(),
-            (Self::Chinese, Key::Controls) => {
-                "Esc 停止输出 · Ctrl+Q 退出 · PageUp/PageDown 滚动".into()
-            }
+            (Self::Chinese, Key::Controls) => "Esc 停止输出 · Ctrl+S 暂停 · Ctrl+Q 退出".into(),
+            (Self::Chinese, Key::Paused) => "编辑器已暂停。按 Enter 返回草稿。".into(),
             (Self::Chinese, Key::Graphemes(count)) => format!("{count} 个字素"),
             (_, Key::Draft) => "Draft".into(),
             (_, Key::Transcript) => "Transcript".into(),
-            (_, Key::Controls) => "Esc stop output · Ctrl+Q quit · PageUp/PageDown scroll".into(),
+            (_, Key::Controls) => "Esc stop output · Ctrl+S pause · Ctrl+Q quit".into(),
+            (_, Key::Paused) => "Editor paused. Press Enter to return to the draft.".into(),
             (_, Key::Graphemes(1)) => "1 grapheme".into(),
             (_, Key::Graphemes(count)) => format!("{count} graphemes"),
             (_, Key::TerminalError) => "The terminal probe could not complete.".into(),
@@ -34,6 +34,7 @@ pub enum Key {
     Draft,
     Transcript,
     Controls,
+    Paused,
     Graphemes(usize),
     // Missing zh-CN track for this key exercises per-key fallback.
     TerminalError,

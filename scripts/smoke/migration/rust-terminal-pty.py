@@ -64,6 +64,14 @@ try:
     read_until(lambda: has("确认") and has(b"\x1b[9m"), 2)
     os.write(master, b"\x1b")
     time.sleep(3.6)
+    os.write(master, b"\x13")
+    read_until(lambda: has("编辑器已暂停"), 2)
+    assert termios.tcgetattr(slave) == original_mode
+    resume_at = len(transcript)
+    os.write(master, b"\r")
+    read_until(lambda: b"\x1b[?1049h" in transcript[resume_at:]
+               and "混合输入".encode("utf-8") in re.sub(rb"\x1b\[[0-?]*[ -/]*[@-~]", b"", transcript[resume_at:]), 2)
+    assert termios.tcgetattr(slave) != original_mode
     os.write(master, b"\x11")
     read_until(lambda: has(b"\x1b[?2004l") and has(b"\x1b[?1049l"), 5)
     assert child.wait(timeout=5) == 0
