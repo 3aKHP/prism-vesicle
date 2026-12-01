@@ -139,6 +139,14 @@ jobs:
         if: steps.rust.outputs.enabled == 'true' && runner.os == 'Linux'
         timeout-minutes: 2
         run: python3 scripts/smoke/migration/rust-terminal-pty.py
+      - name: Install the Windows ConPTY smoke driver
+        if: steps.rust.outputs.enabled == 'true' && runner.os == 'Windows'
+        timeout-minutes: 2
+        run: python -m pip install --only-binary=:all: --no-deps pywinpty==3.1.2
+      - name: Exercise native Windows console input and exit
+        if: steps.rust.outputs.enabled == 'true' && runner.os == 'Windows'
+        timeout-minutes: 2
+        run: python scripts/smoke/migration/rust-terminal-conpty.py
       - name: Cancel a native Windows process tree
         if: steps.rust.outputs.enabled == 'true' && runner.os == 'Windows'
         timeout-minutes: 2
