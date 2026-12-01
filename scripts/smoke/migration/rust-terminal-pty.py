@@ -41,16 +41,19 @@ def has(value):
         return value.encode("utf-8") in visible
     return value in transcript
 
-try:
-    resize(80, 24)
-    original_mode = termios.tcgetattr(slave)
-    child = subprocess.Popen(
+def spawn(standard_output=slave):
+    return subprocess.Popen(
         ["target/debug/vesicle-terminal-probe", "zh-CN"],
-        stdin=slave, stdout=slave, stderr=slave,
+        stdin=slave, stdout=standard_output, stderr=slave,
         env={**os.environ, "TERM": "xterm-256color"},
         start_new_session=True,
         preexec_fn=lambda: fcntl.ioctl(slave, termios.TIOCSCTTY, 0),
     )
+
+try:
+    resize(80, 24)
+    original_mode = termios.tcgetattr(slave)
+    child = spawn()
     read_until(lambda: has(b"\x1b[?2004h") and has("中文输出开始"), 5)
     assert termios.tcgetattr(slave) != original_mode, "Raw mode was never installed"
     os.write(master, b"\x1b[200~" + "混合输入👩‍🔬e\u0301".encode("utf-8") + b"\x1b[201~")
@@ -67,6 +70,19 @@ try:
     assert termios.tcgetattr(slave) == original_mode
     assert not has("终端可以"), "Cancelled transcript continued streaming"
     print("80-column alternate screen, concurrent CJK paste and streamed Markdown, resize, cancel and terminal restoration: passed.")
+    transcript.clear()
+    child = spawn()
+    read_until(lambda: has(b"\x1b[?2004h"), 5)
+    child.send_signal(signal.SIGTERM)
+    read_until(lambda: has(b"\x1b[?1049l"), 5)
+    assert child.wait(timeout=5) == 0
+    assert termios.tcgetattr(slave) == original_mode
+
+    child = spawn(subprocess.PIPE)
+    stdout, _ = child.communicate(timeout=5)
+    assert child.returncode != 0 and not stdout
+    assert termios.tcgetattr(slave) == original_mode
+    print("SIGTERM restores the terminal and redirected stdout leaves it untouched: passed.")
 finally:
     if child and child.poll() is None:
         child.kill()
