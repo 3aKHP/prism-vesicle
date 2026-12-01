@@ -1,4 +1,5 @@
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 
 use crate::{
     InspectError, MAX_INPUT_BYTES,
@@ -14,6 +15,7 @@ pub struct CandidatePlan {
     pub target_leaf: String,
     pub source_digest: String,
     pub target_digest: String,
+    pub target_mode: u32,
 }
 
 pub fn plan_candidate_recovery(input: &str, target: &str) -> Result<CandidatePlan, InspectError> {
@@ -32,18 +34,23 @@ pub fn plan_candidate_recovery(input: &str, target: &str) -> Result<CandidatePla
     if source == target {
         return Err(InspectError::new("recovery.already_active"));
     }
-    let source_digest = checked_branch(&records, fork, source)?;
-    let target_digest = checked_branch(&records, fork, target)?;
+    let (source_digest, _) = checked_branch(&records, fork, source)?;
+    let (target_digest, target_mode) = checked_branch(&records, fork, target)?;
     Ok(CandidatePlan {
         source_leaf: source.into(),
         target_leaf: target.into(),
         source_digest,
         target_digest,
+        target_mode,
         records,
     })
 }
 
-fn checked_branch(records: &[Value], fork: &str, leaf: &str) -> Result<String, InspectError> {
+fn checked_branch(
+    records: &[Value],
+    fork: &str,
+    leaf: &str,
+) -> Result<(String, u32), InspectError> {
     let invalid = || InspectError::new("recovery.invalid_candidate");
     let branch = records::branch(records, Some(leaf)).map_err(|_| invalid())?;
     let last = branch.last().ok_or_else(invalid)?;
@@ -95,7 +102,8 @@ fn checked_branch(records: &[Value], fork: &str, leaf: &str) -> Result<String, I
         .ok_or_else(invalid)?;
     let arguments = call["arguments"].as_str().ok_or_else(invalid)?;
     let arguments = crate::json::parse(arguments, 0).map_err(|_| invalid())?;
-    if arguments["path"] != "workspace/candidate.txt" || !arguments["content"].is_string() {
+    let content = arguments["content"].as_str().ok_or_else(invalid)?;
+    if arguments["path"] != "workspace/candidate.txt" {
         return Err(invalid());
     }
     let result = &result["metadata"];
@@ -104,6 +112,8 @@ fn checked_branch(records: &[Value], fork: &str, leaf: &str) -> Result<String, I
         || result["name"] != call["name"]
         || result["toolCallId"] != id
         || result["ok"] != true
+        || file_event["kind"] != "file_operation"
+        || file_event["bytes"].as_u64() != Some(content.len() as u64)
         || file_event["operation"] != "write"
         || file_event["path"] != "workspace/candidate.txt"
     {
@@ -156,7 +166,21 @@ fn checked_branch(records: &[Value], fork: &str, leaf: &str) -> Result<String, I
     {
         return Err(invalid());
     }
-    Ok(digest.into())
+    let content_hash: String = Sha256::digest(content.as_bytes())
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    if digest != content_hash {
+        return Err(invalid());
+    }
+    let mode = files["workspace/candidate.txt"]["mode"]
+        .as_u64()
+        .and_then(|mode| u32::try_from(mode).ok())
+        .ok_or_else(invalid)?;
+    if mode & !0o777 != 0o100000 {
+        return Err(invalid());
+    }
+    Ok((digest.into(), mode & 0o777))
 }
 
 #[cfg(test)]
@@ -173,6 +197,7 @@ mod tests {
         let plan = plan_candidate_recovery(OLD_SESSION, BETA).unwrap();
         assert_eq!(plan.source_leaf, "142a72a6-dd6a-4977-ae99-ea96aa7789e1");
         assert_eq!(plan.target_leaf, BETA);
+        assert_eq!(plan.target_mode, 0o644);
         assert_eq!(
             plan.source_digest,
             "b6a98d9ce9a2d9149288fa3df42d377c3e42737afdcdaf714e33c0a100b51060"

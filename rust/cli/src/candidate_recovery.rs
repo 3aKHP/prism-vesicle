@@ -65,7 +65,7 @@ fn digest(bytes: &[u8]) -> String {
         .collect()
 }
 
-fn create_synced(path: &Path, bytes: &[u8]) -> Result<(), InspectError> {
+fn create_synced(path: &Path, bytes: &[u8], mode: Option<u32>) -> Result<(), InspectError> {
     let parent = path
         .parent()
         .ok_or_else(|| error("recovery.invalid_root"))?;
@@ -73,6 +73,15 @@ fn create_synced(path: &Path, bytes: &[u8]) -> Result<(), InspectError> {
         .prefix(".candidate-recovery-work-")
         .tempfile_in(parent)
         .map_err(|_| error("recovery.create_failed"))?;
+    #[cfg(unix)]
+    if let Some(mode) = mode {
+        use std::os::unix::fs::PermissionsExt;
+        file.as_file()
+            .set_permissions(fs::Permissions::from_mode(mode))
+            .map_err(|_| error("recovery.write_failed"))?;
+    }
+    #[cfg(not(unix))]
+    let _ = mode;
     file.write_all(bytes)
         .and_then(|_| file.as_file().sync_all())
         .map_err(|_| error("recovery.write_failed"))?;
@@ -180,10 +189,10 @@ pub(super) fn restore(
         return Err(error("recovery.artifact_changed"));
     }
     if !was_pending {
-        create_synced(&pending, marker)?;
+        create_synced(&pending, marker, None)?;
     }
     if current != after && !matches_or_missing(&stage, &after, ARTIFACT_LIMIT)? {
-        create_synced(&stage, &after)?;
+        create_synced(&stage, &after, Some(plan.target_mode))?;
     }
     if stage_only {
         return Err(error("recovery.interrupted_after_stage"));

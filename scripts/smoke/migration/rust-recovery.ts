@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { cp, mkdtemp, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { cp, mkdtemp, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { treeManifest } from "./harness";
@@ -79,6 +79,7 @@ try {
   assert.equal(result.previousLeaf, "142a72a6-dd6a-4977-ae99-ea96aa7789e1");
   assert.deepEqual(JSON.parse(await readFile(join(copy, selection), "utf8")), result);
   assert.equal(await readFile(join(copy, note), "utf8"), "beta\n");
+  if (process.platform !== "win32") assert.equal((await stat(join(copy, note))).mode & 0o777, 0o644);
   assert.equal(await readFile(join(copy, session), "utf8"), originalSession);
   await restore(source, applied, "recovery.interrupted_after_stage", true);
   // Reproduce termination after the artifact rename and before commit.
