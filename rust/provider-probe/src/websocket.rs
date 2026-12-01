@@ -60,7 +60,8 @@ async fn read(port: u16, prompt: &str) -> Result<Completion, &'static str> {
                 let _ = socket.flush().await;
                 break;
             }
-            Message::Ping(_) | Message::Pong(_) => (),
+            Message::Ping(_) => socket.flush().await.map_err(|_| "ws.send_failed")?,
+            Message::Pong(_) => (),
             _ => return Err("ws.invalid_frame"),
         }
     }
@@ -85,6 +86,9 @@ impl Round {
                     .as_str()
                     .filter(|id| !id.is_empty())
                     .ok_or(invalid)?;
+                if value["response"]["status"] != "in_progress" {
+                    return Err(invalid);
+                }
                 self.response = Some(id.into());
             }
             Some("response.output_item.added")
@@ -93,6 +97,7 @@ impl Round {
                 let item = &value["item"];
                 if value["output_index"] != 0
                     || item["type"] != "function_call"
+                    || item["status"] != "in_progress"
                     || item["arguments"] != ""
                     || item["id"].as_str().is_none_or(str::is_empty)
                     || !matches!(item["call_id"].as_str(), Some(id) if ToolCall::valid_id(id))
@@ -125,6 +130,7 @@ impl Round {
                 let initial = self.item.as_ref().ok_or(invalid)?;
                 let item = &value["item"];
                 if value["output_index"] != 0
+                    || item["status"] != "completed"
                     || item["arguments"] != self.arguments
                     || ["id", "type", "name", "call_id"]
                         .iter()
