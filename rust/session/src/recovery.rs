@@ -34,23 +34,32 @@ pub fn plan_candidate_recovery(input: &str, target: &str) -> Result<CandidatePla
     if source == target {
         return Err(InspectError::new("recovery.already_active"));
     }
-    let (source_digest, _) = checked_branch(&records, fork, source)?;
-    let (target_digest, target_mode) = checked_branch(&records, fork, target)?;
+    let source_branch = checked_branch(&records, fork, source)?;
+    let target_branch = checked_branch(&records, fork, target)?;
+    if source_branch.call_record == target_branch.call_record {
+        return Err(invalid());
+    }
     Ok(CandidatePlan {
         source_leaf: source.into(),
         target_leaf: target.into(),
-        source_digest,
-        target_digest,
-        target_mode,
+        source_digest: source_branch.digest,
+        target_digest: target_branch.digest,
+        target_mode: target_branch.mode,
         records,
     })
+}
+
+struct CandidateBranch {
+    call_record: String,
+    digest: String,
+    mode: u32,
 }
 
 fn checked_branch(
     records: &[Value],
     fork: &str,
     leaf: &str,
-) -> Result<(String, u32), InspectError> {
+) -> Result<CandidateBranch, InspectError> {
     let invalid = || InspectError::new("recovery.invalid_candidate");
     let branch = records::branch(records, Some(leaf)).map_err(|_| invalid())?;
     let last = branch.last().ok_or_else(invalid)?;
@@ -180,7 +189,11 @@ fn checked_branch(
     if mode & !0o777 != 0o100000 {
         return Err(invalid());
     }
-    Ok((digest.into(), mode & 0o777))
+    Ok(CandidateBranch {
+        call_record: caller["uuid"].as_str().ok_or_else(invalid)?.into(),
+        digest: digest.into(),
+        mode: mode & 0o777,
+    })
 }
 
 #[cfg(test)]
