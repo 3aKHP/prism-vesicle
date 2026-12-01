@@ -1,4 +1,5 @@
 //! Development-only loopback provider and headless tool-loop probe.
+mod completion;
 mod core {
     pub(crate) mod tools;
 }
@@ -6,6 +7,7 @@ mod harness;
 mod host;
 mod journal;
 mod provider;
+mod sse;
 mod stream;
 
 use serde_json::{Value, json};
@@ -27,7 +29,17 @@ fn port(arg: &OsString) -> Result<u16, &'static str> {
 
 async fn dispatch(args: &[OsString]) -> Result<Value, &'static str> {
     match args {
-        [p] => Ok(json!(provider::first(port(p)?).await?)),
+        [p] => {
+            let reply = provider::first(port(p)?).await?;
+            if reply
+                .tool_calls
+                .iter()
+                .any(|call| call.name != "write_file")
+            {
+                return Err("probe.invalid_call");
+            }
+            Ok(json!(reply))
+        }
         [cmd, p, dir] if cmd == "start" => {
             host::start(port(p)?, Path::new(dir), PROMPT, None).await
         }

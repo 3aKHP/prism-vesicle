@@ -1,4 +1,4 @@
-use crate::stream::ToolCall;
+use crate::completion::ToolCall;
 use serde::Deserialize;
 use std::{
     fs::{self, File},
@@ -17,7 +17,7 @@ pub(crate) struct Note {
 
 pub(crate) fn checked_note(call: &ToolCall) -> Result<Note, &'static str> {
     let note: Note = serde_json::from_str(&call.arguments).map_err(|_| "host.invalid_arguments")?;
-    if call.name != "write_file" || call.id.is_empty() || note.path != NOTE_PATH {
+    if call.name != "write_file" || !ToolCall::valid_id(&call.id) || note.path != NOTE_PATH {
         return Err("host.unsupported_call");
     }
     Ok(note)

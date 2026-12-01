@@ -1,10 +1,10 @@
 use crate::core::tools::{Note, checked_note};
 use crate::{
     PROMPT,
+    completion::ToolCall,
     harness::{self, Harness, Identity},
     journal::{Event, Journal},
     provider,
-    stream::ToolCall,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -24,7 +24,7 @@ enum Action {
 
 impl Action {
     fn checked(call: &ToolCall, engine: Option<&Harness>) -> Result<Self, &'static str> {
-        if call.id.trim().is_empty() {
+        if !ToolCall::valid_id(&call.id) {
             return Err("host.unsupported_call");
         }
         match call.name.as_str() {

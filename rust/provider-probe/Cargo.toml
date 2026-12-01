@@ -7,9 +7,7 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
-sse-stream.workspace = true
-futures-util.workspace = true
-reqwest = { workspace = true, features = ["stream"] }
+reqwest.workspace = true
 rustls.workspace = true
 serde.workspace = true
 serde-saphyr.workspace = true

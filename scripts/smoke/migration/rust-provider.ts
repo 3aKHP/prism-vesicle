@@ -14,13 +14,20 @@ const finish = event({ tool_calls: [{ index: 0, function: { arguments: args.slic
 const text = "记下了。";
 const contentType = { "Content-Type": "text/event-stream; charset=utf-8" };
 
-type Scenario = { name: string; body: string; expected?: object; error?: string; keepOpen?: boolean };
+type Scenario = { name: string; body: string; expected?: object; error?: string; keepOpen?: boolean; splitBytes?: boolean };
 const scenarios: Scenario[] = [
   { name: "fragmented-call", keepOpen: true, body: start + finish + done, expected: { content: "", toolCalls: [{ id: call.id, name: call.name, arguments: args }], finishReason: "tool_calls" } },
   { name: "text", body: event({ content: text }, "stop") + done, expected: { content: text, toolCalls: [], finishReason: "stop" } },
+  { name: "extensions-and-terminal-tail", body: "x-extension: 1\n\ndata:\n\n" + event({ content: text }, "stop") + done + "x-extension: ignored\n\n", expected: { content: text, toolCalls: [], finishReason: "stop" } },
+  { name: "utf8-and-crlf-split", splitBytes: true, body: event({ content: text }, "stop") + done, expected: { content: text, toolCalls: [], finishReason: "stop" } },
   { name: "eof-after-finish", body: start + finish, error: "probe.missing_terminal" },
   { name: "eof-mid-call", body: start, error: "probe.missing_terminal" },
   { name: "invalid-arguments", body: start + event({}, "tool_calls") + done, error: "probe.invalid_call" },
+  ...["call\u0000id", "x".repeat(513)].map((id, index) => ({
+    name: index === 0 ? "embedded-nul-id" : "oversized-id",
+    body: event({ tool_calls: [{ index: 0, id, type: "function", function: { name: call.name, arguments: args } }] }, "tool_calls") + done,
+    error: "probe.invalid_call",
+  })),
   { name: "provider-error-after-call", body: start + finish + 'data: {"error":{"message":"synthetic failure"}}\n\n' + done, error: "probe.provider_error" },
   { name: "stream-limit", body: ":" + "x".repeat(256 * 1024) + "\n\n" + start + finish + done, error: "probe.invalid_stream" },
 ];
@@ -44,6 +51,17 @@ for (const scenario of scenarios) {
         start(controller) { controller.enqueue(encoder.encode(scenario.body)); },
       });
       return new Response(stream, { headers: contentType });
+    }
+    if (scenario.splitBytes) {
+      const bytes = new TextEncoder().encode(scenario.body);
+      let offset = 0;
+      return new Response(new ReadableStream({
+        async pull(controller) {
+          if (offset === bytes.length) { controller.close(); return; }
+          await Bun.sleep(1);
+          controller.enqueue(bytes.subarray(offset, ++offset));
+        },
+      }), { headers: contentType });
     }
     return new Response(scenario.body, { headers: contentType });
   } });

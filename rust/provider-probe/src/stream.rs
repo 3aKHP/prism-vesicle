@@ -1,25 +1,6 @@
-use futures_util::StreamExt;
-use serde::{Deserialize, Serialize};
+use crate::completion::{Completion, ToolCall};
+use serde::Deserialize;
 use serde_json::Value;
-use sse_stream::SseStream;
-
-const MAX_STREAM_BYTES: usize = 256 * 1024;
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-pub(super) struct Completion {
-    pub content: String,
-    pub tool_calls: Vec<ToolCall>,
-    finish_reason: Option<String>,
-}
-
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct ToolCall {
-    pub id: String,
-    pub name: String,
-    pub arguments: String,
-}
 
 #[derive(Deserialize)]
 struct Chunk {
@@ -123,18 +104,18 @@ impl Attempt {
             (true, Some("tool_calls")) => {
                 let id = self
                     .id
-                    .filter(|s| !s.is_empty())
+                    .filter(|id| ToolCall::valid_id(id))
                     .ok_or("probe.invalid_call")?;
-                if !matches!(
-                    self.name.as_deref(),
-                    Some("write_file" | "request_confirmation")
-                ) || !serde_json::from_str::<Value>(&self.arguments).is_ok_and(|v| v.is_object())
-                {
+                let name = self
+                    .name
+                    .filter(|name| !name.trim().is_empty())
+                    .ok_or("probe.invalid_call")?;
+                if !serde_json::from_str::<Value>(&self.arguments).is_ok_and(|v| v.is_object()) {
                     return Err("probe.invalid_call");
                 }
                 vec![ToolCall {
                     id,
-                    name: self.name.ok_or("probe.invalid_call")?,
+                    name,
                     arguments: self.arguments,
                 }]
             }
@@ -148,25 +129,19 @@ impl Attempt {
     }
 }
 
-pub(super) async fn read(response: reqwest::Response) -> Result<Completion, &'static str> {
-    let mut remaining = MAX_STREAM_BYTES;
-    let bytes = response.bytes_stream().map(move |chunk| {
-        let chunk = chunk.map_err(std::io::Error::other)?;
-        remaining = remaining
-            .checked_sub(chunk.len())
-            .ok_or_else(|| std::io::Error::other("stream limit"))?;
-        Ok::<_, std::io::Error>(chunk)
-    });
-    let mut events = SseStream::from_bytes_stream(bytes);
+pub(super) async fn read(mut response: reqwest::Response) -> Result<Completion, &'static str> {
     let mut attempt = Attempt::default();
-    while let Some(event) = events.next().await {
-        let Some(data) = event.map_err(|_| "probe.invalid_stream")?.data else {
-            continue;
-        };
-        if data == "[DONE]" {
+    let mut sse = crate::sse::Decoder::default();
+    while let Some(chunk) = response.chunk().await.map_err(|_| "probe.invalid_stream")? {
+        if sse.push(&chunk, |data| {
+            if data == "[DONE]" {
+                return Ok(true);
+            }
+            attempt.absorb(data)?;
+            Ok(false)
+        })? {
             return attempt.complete();
         }
-        attempt.absorb(&data)?;
     }
     Err("probe.missing_terminal")
 }
