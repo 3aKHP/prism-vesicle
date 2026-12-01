@@ -135,6 +135,10 @@ jobs:
         if: steps.rust.outputs.enabled == 'true'
         timeout-minutes: 3
         run: bun scripts/smoke/migration/rust-harness.ts
+      - name: Verify Rust WebSocket terminal commit and cancellation
+        if: steps.rust.outputs.enabled == 'true'
+        timeout-minutes: 3
+        run: bun scripts/smoke/migration/rust-websocket.ts
       - name: Probe legacy and modern MCP over loopback HTTP
         if: steps.rust.outputs.enabled == 'true'
         timeout-minutes: 3
