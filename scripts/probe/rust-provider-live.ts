@@ -11,23 +11,23 @@ const expected = { path: "workspace/note.txt", content: "alpha\n" };
 
 async function main() {
   assert.equal(process.argv.length, 2, "Run from the committed migration checkout.");
-  const status = Bun.spawnSync(["git", "status", "--porcelain"]);
-  assert.equal(status.exitCode, 0);
-  assert.equal(status.stdout.toString().trim(), "", "Commit the exact tested source first.");
-  const head = Bun.spawnSync(["git", "rev-parse", "HEAD"]);
-  assert.equal(head.exitCode, 0);
-  const sourceSha = head.stdout.toString().trim();
-  const worktrees = Bun.spawnSync(["git", "worktree", "list", "--porcelain", "-z"]);
-  assert.equal(worktrees.exitCode, 0);
-  const primary = worktrees.stdout.toString().split("\0")[0]!;
-  assert(primary.startsWith("worktree "));
-  const reportDir = resolve(primary.slice("worktree ".length), "dev/reports/rust-pivot/S1/provider-live");
   const config = await loadConfigForSelection({ provider: "deepseek", model: "deepseek-v4-flash" });
   assert.equal(config.provider, "openai-chat-compatible");
   assert(config.apiKey && config.apiKeyLabel);
   const label = config.apiKeyLabel.toUpperCase();
   const childEnv = Object.fromEntries(Object.entries(process.env).filter(([key, value]) =>
     key.toUpperCase() !== label && value !== config.apiKey));
+  const status = Bun.spawnSync(["git", "status", "--porcelain"], { env: childEnv });
+  assert.equal(status.exitCode, 0);
+  assert.equal(status.stdout.toString().trim(), "", "Commit the exact tested source first.");
+  const head = Bun.spawnSync(["git", "rev-parse", "HEAD"], { env: childEnv });
+  assert.equal(head.exitCode, 0);
+  const sourceSha = head.stdout.toString().trim();
+  const worktrees = Bun.spawnSync(["git", "worktree", "list", "--porcelain", "-z"], { env: childEnv });
+  assert.equal(worktrees.exitCode, 0);
+  const primary = worktrees.stdout.toString().split("\0")[0]!;
+  assert(primary.startsWith("worktree "));
+  const reportDir = resolve(primary.slice("worktree ".length), "dev/reports/rust-pivot/S1/provider-live");
   const binary = await buildProbe("vesicle-provider-probe", childEnv);
   const binarySha256 = hash(await Bun.file(binary).bytes());
   const stdin = JSON.stringify({ baseUrl: config.baseUrl, model: config.model, apiKey: config.apiKey });
