@@ -135,6 +135,10 @@ jobs:
         if: steps.rust.outputs.enabled == 'true'
         timeout-minutes: 3
         run: bun scripts/smoke/migration/rust-harness.ts
+      - name: Verify Rust WebSocket terminal commit and cancellation
+        if: steps.rust.outputs.enabled == 'true'
+        timeout-minutes: 3
+        run: bun scripts/smoke/migration/rust-websocket.ts
       - name: Recover a staged candidate from a copied legacy session
         if: steps.rust.outputs.enabled == 'true'
         timeout-minutes: 2

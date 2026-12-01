@@ -9,6 +9,7 @@ mod journal;
 mod provider;
 mod sse;
 mod stream;
+mod websocket;
 
 use serde_json::{Value, json};
 use std::{
@@ -19,7 +20,7 @@ use std::{
 };
 
 const PROMPT: &str = "Write the synthetic note, then report completion.";
-const USAGE: &str = "Usage: vesicle-provider-probe PORT | start PORT NEW_PROJECT | start-etl PORT NEW_PROJECT PROMPT | decide PROJECT CALL_ID allow|deny|confirm|reject | resume PORT PROJECT";
+const USAGE: &str = "Usage: vesicle-provider-probe PORT | start PORT NEW_PROJECT | start-etl PORT NEW_PROJECT PROMPT | decide PROJECT CALL_ID allow|deny|confirm|reject | resume PORT PROJECT | start-ws PORT NEW_PROJECT";
 fn port(arg: &OsString) -> Result<u16, &'static str> {
     arg.to_str()
         .and_then(|s| s.parse::<u16>().ok())
@@ -30,6 +31,7 @@ fn port(arg: &OsString) -> Result<u16, &'static str> {
 async fn dispatch(args: &[OsString]) -> Result<Value, &'static str> {
     match args {
         [p] => Ok(json!(host::sample(port(p)?).await?)),
+        [cmd, p, dir] if cmd == "start-ws" => host::start_ws(port(p)?, Path::new(dir)).await,
         [cmd, p, dir] if cmd == "start" => {
             host::start(port(p)?, Path::new(dir), PROMPT, None).await
         }
