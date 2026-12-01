@@ -4,13 +4,19 @@ import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import cases from "../../../tests/fixtures/migration/oracle/cases.json";
+import { composeSystemPrompt } from "../../../src/core/prompt/loader";
 import manifest from "../../../harness-manifest.json";
 import { buildProbe, executeProbe } from "./rust-probe-command";
 
 const executable = await buildProbe("vesicle-provider-probe");
 const sandbox = await mkdtemp(join(tmpdir(), "vesicle-rust-harness-"));
 const promptPaths = manifest.promptBindings.etl;
-const system = (await Promise.all(promptPaths.map(async path => (await readFile(path, "utf8")).trim()))).join("\n\n");
+const sections = await Promise.all(promptPaths.map(async path => ({
+  path,
+  text: await readFile(path, "utf8"),
+  source: "bundled" as const,
+})));
+const system = composeSystemPrompt({ sections });
 const manifestSha256 = new Bun.CryptoHasher("sha256").update(await Bun.file("harness-manifest.json").bytes()).digest("hex");
 
 async function run(args: string[], expectedError?: string) {
