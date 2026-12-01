@@ -76,3 +76,8 @@ A retry after an interrupted write decision or an uncertain provider continuatio
 `start-etl PORT NEW_PROJECT PROMPT` takes a UTF-8 prompt up to 8 KiB. It verifies the embedded ETL profile and linked prompt sections against their hashes in the bundled manifest. The profile is decoded with pinned [serde-saphyr 2.2.0](https://docs.rs/serde-saphyr/2.2.0/serde_saphyr/). The schema gates the probe to the bundled ETL subset. The profile admits `write_file` and supplies the allowed `request_confirmation` gate IDs. The journal stores the Harness ID, version, manifest hash and Engine ID for subsequent decisions and continuation.
 
 Use `allow` or `deny` for the write permission. Use `confirm` or `reject` for a declared workflow stop gate. The headless probe settles one proposal per fixture and includes the matching tool result on a text-only continuation request. Run `bun scripts/smoke/migration/rust-harness.ts` to check these paths and rejection of undeclared gates.
+
+
+### WebSocket terminal boundary
+
+Run `bun scripts/smoke/migration/rust-websocket.ts` to drive a Responses-shaped loopback WebSocket using pinned [tokio-tungstenite 0.29.0](https://docs.rs/tokio-tungstenite/0.29.0/tokio_tungstenite/). The Rust `start-ws PORT NEW_PROJECT` fixture receives a single indexed function call. It checks the assembled arguments, completed item and terminal response as one attempt. Only an agreeing terminal response creates an actionable proposal. The native smoke checks disconnects during arguments and after item completion, terminal mismatch, process cancellation during a partial response, and approval of a terminally committed write. The fixture records its own start kind and has a single-round scope.
