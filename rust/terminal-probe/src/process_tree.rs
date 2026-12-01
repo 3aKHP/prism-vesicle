@@ -85,9 +85,18 @@ async fn run_job() -> io::Result<()> {
         Err(TryLockError::Error(err)) => return Err(err),
     }
     child.start_kill()?;
-    let status = tokio::time::timeout(Duration::from_secs(5), child.wait())
-        .await
-        .map_err(|_| fixture_error("parent wait exceeded deadline"))??;
+    // try_wait performs a zero-time completion-port read. The wrapper's
+    // async wait can park a blocking task on the port past our deadline.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+        if Instant::now() >= deadline {
+            return Err(fixture_error("parent wait exceeded deadline"));
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
     if status.success() {
         return Err(fixture_error("parent unexpectedly completed successfully"));
     }
