@@ -123,6 +123,18 @@ jobs:
         if: steps.rust.outputs.enabled == 'true'
         timeout-minutes: 2
         run: bun scripts/smoke/migration/rust-attachments.ts
+      - name: Build and start the native Rust terminal probe
+        if: steps.rust.outputs.enabled == 'true'
+        timeout-minutes: 3
+        run: cargo run --locked -p vesicle-terminal-probe -- --version
+      - name: Exercise Rust editor input and terminal teardown under a Linux PTY
+        if: steps.rust.outputs.enabled == 'true' && runner.os == 'Linux'
+        timeout-minutes: 2
+        run: python3 scripts/smoke/migration/rust-terminal-pty.py
+      - name: Cancel a native Windows process tree
+        if: steps.rust.outputs.enabled == 'true' && runner.os == 'Windows'
+        timeout-minutes: 2
+        run: cargo run --locked -p vesicle-terminal-probe -- --windows-process-probe
       - name: Probe legacy and modern MCP over loopback HTTP
         if: steps.rust.outputs.enabled == 'true'
         timeout-minutes: 3
@@ -138,6 +150,8 @@ jobs:
             target/debug/vesicle-rust-dev.exe
             target/debug/vesicle-mcp-probe
             target/debug/vesicle-mcp-probe.exe
+            target/debug/vesicle-terminal-probe
+            target/debug/vesicle-terminal-probe.exe
           if-no-files-found: error
           retention-days: ${{ inputs.retention_days }}
 

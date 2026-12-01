@@ -1,0 +1,21 @@
+[package]
+name = "vesicle-terminal-probe"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+ratatui.workspace = true
+ratatui-textarea.workspace = true
+crossterm.workspace = true
+pulldown-cmark.workspace = true
+unicode-segmentation.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+process-wrap.workspace = true
+tempfile.workspace = true

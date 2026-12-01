@@ -1,5 +1,5 @@
 [workspace]
-members = ["rust/cli", "rust/session", "rust/attachments", "rust/mcp-probe"]
+members = ["rust/cli", "rust/session", "rust/attachments", "rust/mcp-probe", "rust/terminal-probe"]
 resolver = "3"
 
 [workspace.package]
@@ -20,3 +20,11 @@ rmcp = { version = "=3.9.0", default-features = false, features = ["client", "tr
 reqwest = { version = "=0.13.5", default-features = false, features = ["rustls-no-provider", "json"] }
 tokio = { version = "=1.54.1", features = ["rt", "macros", "time"] }
 rustls = { version = "=0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
+
+ratatui = { version = "=0.30.2", default-features = false, features = ["crossterm_0_29"] }
+ratatui-textarea = "=0.9.5"
+crossterm = "=0.29.0"
+pulldown-cmark = { version = "=0.13.6", default-features = false }
+unicode-segmentation = "=1.13.3"
+process-wrap = { version = "=10.0.1", default-features = false, features = ["std", "job-object", "kill-on-drop"] }
+tempfile = "=3.27.0"
