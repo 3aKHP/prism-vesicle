@@ -10,6 +10,7 @@ mod live;
 mod provider;
 mod sse;
 mod stream;
+mod websocket;
 
 use serde_json::{Value, json};
 use std::{
@@ -21,7 +22,7 @@ use std::{
 
 const PROMPT: &str = "Write the synthetic note, then report completion.";
 const LIVE_PROMPT: &str = "For this synthetic acceptance fixture, call write_file exactly once with path workspace/note.txt and content alpha followed by one newline. Wait for the tool result before reporting completion. After it succeeds, respond with exactly: Note written.";
-const USAGE: &str = "Usage: vesicle-provider-probe PORT | start PORT NEW_PROJECT | start-etl PORT NEW_PROJECT PROMPT | decide PROJECT CALL_ID allow|deny|confirm|reject | resume PORT PROJECT | start-etl-live NEW_PROJECT | resume-live PROJECT (live configuration on stdin)";
+const USAGE: &str = "Usage: vesicle-provider-probe PORT | start PORT NEW_PROJECT | start-etl PORT NEW_PROJECT PROMPT | decide PROJECT CALL_ID allow|deny|confirm|reject | resume PORT PROJECT | start-ws PORT NEW_PROJECT | start-etl-live NEW_PROJECT | resume-live PROJECT (live configuration on stdin)";
 fn port(arg: &OsString) -> Result<u16, &'static str> {
     arg.to_str()
         .and_then(|s| s.parse::<u16>().ok())
@@ -32,6 +33,7 @@ fn port(arg: &OsString) -> Result<u16, &'static str> {
 async fn dispatch(args: &[OsString]) -> Result<Value, &'static str> {
     match args {
         [p] => Ok(json!(host::sample(port(p)?).await?)),
+        [cmd, p, dir] if cmd == "start-ws" => host::start_ws(port(p)?, Path::new(dir)).await,
         [cmd, p, dir] if cmd == "start" => {
             host::start(
                 provider::Target::Loopback(port(p)?),

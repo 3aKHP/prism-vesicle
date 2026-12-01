@@ -78,6 +78,10 @@ A retry after an interrupted write decision or an uncertain provider continuatio
 Use `allow` or `deny` for the write permission. Use `confirm` or `reject` for a declared workflow stop gate. The headless probe settles one proposal per fixture and includes the matching tool result on a text-only continuation request. Run `bun scripts/smoke/migration/rust-harness.ts` to check these paths and rejection of undeclared gates.
 
 
+### WebSocket terminal boundary
+
+Run `bun scripts/smoke/migration/rust-websocket.ts` to drive a Responses-shaped loopback WebSocket using pinned [tokio-tungstenite 0.29.0](https://docs.rs/tokio-tungstenite/0.29.0/tokio_tungstenite/). The Rust `start-ws PORT NEW_PROJECT` fixture receives a single indexed function call. It checks the assembled arguments, completed item and terminal response as one attempt. Only an agreeing terminal response creates an actionable proposal. The native smoke checks disconnects during arguments and after item completion, terminal mismatch, process cancellation during a partial response, and approval of a terminally committed write. The fixture records its own start kind and has a single-round scope.
+
 ### Bounded real provider acceptance
 
 `bun --no-env-file scripts/probe/rust-provider-live.ts` selects the existing `deepseek` Chat Completions profile and `deepseek-v4-flash` from user configuration. The development launcher builds the pinned Rust binary. It clears inherited copies of the selected credential from child environments and passes the credentials on stdin and retains only the binary and source identities, exit results, and synthetic artifact hash. Rust owns the request, stream, tool decision and journal continuation. The direct HTTPS fixture accepts the official DeepSeek endpoint and disables redirects, retries and proxy use. The [DeepSeek thinking configuration](https://api-docs.deepseek.com/guides/thinking_mode/) selects non-thinking output for this lane.

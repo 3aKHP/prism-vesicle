@@ -138,6 +138,15 @@ fn valid_prompt(prompt: &str) -> bool {
     !prompt.trim().is_empty() && prompt.len() <= 8192
 }
 
+pub(super) async fn start_ws(port: u16, root: &Path) -> Result<Value, &'static str> {
+    let mut journal = Journal::open(root, true)?;
+    journal.append(&Event::StartWs {
+        prompt: PROMPT.into(),
+    })?;
+    let response = crate::websocket::attempt(port, PROMPT).await?;
+    store_proposal(journal, response, None)
+}
+
 pub(super) async fn start(
     target: Target,
     root: &Path,
@@ -181,11 +190,19 @@ pub(super) async fn start(
         )
         .await?
     };
+    store_proposal(journal, response, engine.as_ref())
+}
+
+fn store_proposal(
+    mut journal: Journal,
+    response: Completion,
+    engine: Option<&Harness>,
+) -> Result<Value, &'static str> {
     let [call]: [ToolCall; 1] = response
         .tool_calls
         .try_into()
         .map_err(|_| "host.expected_call")?;
-    Action::checked(&call, engine.as_ref())?;
+    Action::checked(&call, engine)?;
     let pending = json!({"status":"pending","call":call});
     journal.append(&Event::Proposal {
         content: response.content,
@@ -196,7 +213,7 @@ pub(super) async fn start(
 
 fn start_context(event: &Event) -> Result<(&str, Option<Harness>), &'static str> {
     match event {
-        Event::Start { prompt } => Ok((prompt, reload(None, prompt)?)),
+        Event::Start { prompt } | Event::StartWs { prompt } => Ok((prompt, reload(None, prompt)?)),
         Event::StartEtl {
             prompt, harness, ..
         } => Ok((prompt, reload(Some(harness), prompt)?)),
@@ -251,6 +268,9 @@ pub(super) async fn resume(target: Target, root: &Path) -> Result<Value, &'stati
     else {
         return Err("host.no_paired_result");
     };
+    if matches!(start, Event::StartWs { .. }) {
+        return Err("host.ws_resume_unavailable");
+    }
     let recorded = match start {
         Event::StartEtl {
             provider_fingerprint,

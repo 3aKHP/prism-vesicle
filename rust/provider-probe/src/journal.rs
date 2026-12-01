@@ -14,6 +14,9 @@ pub(super) enum Event {
     Start {
         prompt: String,
     },
+    StartWs {
+        prompt: String,
+    },
     StartEtl {
         prompt: String,
         harness: crate::harness::Identity,
