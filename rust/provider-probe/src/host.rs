@@ -4,7 +4,7 @@ use crate::{
     completion::{Completion, Message, ToolCall, ToolDefinition},
     harness::{self, Harness, Identity},
     journal::{Event, Journal},
-    provider,
+    provider::{self, Target},
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -37,8 +37,12 @@ fn tool_surface(engine: Option<&Harness>) -> Vec<ToolDefinition> {
 }
 
 pub(super) async fn sample(port: u16) -> Result<Completion, &'static str> {
-    let reply =
-        provider::generate(port, &initial_messages(PROMPT, None), &tool_surface(None)).await?;
+    let reply = provider::generate(
+        &Target::Loopback(port),
+        &initial_messages(PROMPT, None),
+        &tool_surface(None),
+    )
+    .await?;
     if reply
         .tool_calls
         .iter()
@@ -134,7 +138,7 @@ fn valid_prompt(prompt: &str) -> bool {
 }
 
 pub(super) async fn start(
-    port: u16,
+    target: Target,
     root: &Path,
     prompt: &str,
     engine: Option<Harness>,
@@ -149,6 +153,7 @@ pub(super) async fn start(
             Some(value) => Event::StartEtl {
                 prompt: prompt.into(),
                 harness: value.identity.clone(),
+                provider_fingerprint: target.fingerprint().map(str::to_owned),
             },
             None => Event::Start {
                 prompt: prompt.into(),
@@ -156,7 +161,7 @@ pub(super) async fn start(
         };
         journal.append(&event)?;
         provider::generate(
-            port,
+            &target,
             &initial_messages(prompt, engine.as_ref()),
             &tool_surface(engine.as_ref()),
         )
@@ -178,7 +183,9 @@ pub(super) async fn start(
 fn start_context(event: &Event) -> Result<(&str, Option<Harness>), &'static str> {
     match event {
         Event::Start { prompt } => Ok((prompt, reload(None, prompt)?)),
-        Event::StartEtl { prompt, harness } => Ok((prompt, reload(Some(harness), prompt)?)),
+        Event::StartEtl {
+            prompt, harness, ..
+        } => Ok((prompt, reload(Some(harness), prompt)?)),
         _ => Err("host.invalid_journal"),
     }
 }
@@ -214,7 +221,7 @@ pub(super) fn decide(root: &Path, id: &str, vote: Vote) -> Result<Value, &'stati
     Ok(json!({"status":"decided","id":id,"allowed":allowed}))
 }
 
-pub(super) async fn resume(port: u16, root: &Path) -> Result<Value, &'static str> {
+pub(super) async fn resume(target: Target, root: &Path) -> Result<Value, &'static str> {
     let mut journal = Journal::open(root, false)?;
     let events = journal.read()?;
     let [
@@ -230,6 +237,16 @@ pub(super) async fn resume(port: u16, root: &Path) -> Result<Value, &'static str
     else {
         return Err("host.no_paired_result");
     };
+    let recorded = match start {
+        Event::StartEtl {
+            provider_fingerprint,
+            ..
+        } => provider_fingerprint.as_deref(),
+        _ => None,
+    };
+    if recorded != target.fingerprint() {
+        return Err("host.provider_changed");
+    }
     let (prompt, engine) = start_context(start)?;
     let action = Action::checked(call, engine.as_ref())?;
     if id != &call.id || result_id != id || result != &action.result(*allow) {
@@ -260,7 +277,7 @@ pub(super) async fn resume(port: u16, root: &Path) -> Result<Value, &'static str
     if let Some(follow_up) = follow_up.as_deref() {
         messages.push(Message::User(follow_up));
     }
-    let final_response = provider::generate(port, &messages, &[]).await?;
+    let final_response = provider::generate(&target, &messages, &[]).await?;
     if !final_response.tool_calls.is_empty() {
         return Err("host.expected_final_text");
     }

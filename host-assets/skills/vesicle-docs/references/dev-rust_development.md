@@ -76,3 +76,10 @@ A retry after an interrupted write decision or an uncertain provider continuatio
 `start-etl PORT NEW_PROJECT PROMPT` takes a UTF-8 prompt up to 8 KiB. It verifies the embedded ETL profile and linked prompt sections against their hashes in the bundled manifest. The profile is decoded with pinned [serde-saphyr 2.2.0](https://docs.rs/serde-saphyr/2.2.0/serde_saphyr/). The schema gates the probe to the bundled ETL subset. The profile admits `write_file` and supplies the allowed `request_confirmation` gate IDs. The journal stores the Harness ID, version, manifest hash and Engine ID for subsequent decisions and continuation.
 
 Use `allow` or `deny` for the write permission. Use `confirm` or `reject` for a declared workflow stop gate. The headless probe settles one proposal per fixture and includes the matching tool result on a text-only continuation request. Run `bun scripts/smoke/migration/rust-harness.ts` to check these paths and rejection of undeclared gates.
+
+
+### Bounded real provider acceptance
+
+`bun scripts/probe/rust-provider-live.ts` selects the existing `deepseek` Chat Completions profile and `deepseek-v4-flash` from user configuration. The development launcher builds the pinned Rust binary. It passes the credentials on stdin and retains only the binary and source identities, exit results, and synthetic artifact hash. Rust owns the request, stream, tool decision and journal continuation. The direct HTTPS fixture accepts the official DeepSeek endpoint and disables redirects, retries and proxy use. The [DeepSeek thinking configuration](https://api-docs.deepseek.com/guides/thinking_mode/) selects non-thinking output for this lane.
+
+The launcher reserves two generations in the primary Git working tree before making its first request. Each generation has a 25-second timeout and a 256-token output limit. A run validates the exact synthetic write arguments before issuing approval and checks the written bytes before entering the second round. A final process rereads the completed reply from the journal. An incomplete or interrupted reservation remains recorded for review. The lane is run explicitly outside CI.

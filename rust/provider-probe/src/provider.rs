@@ -5,6 +5,20 @@ use crate::{
 use serde_json::{Value, json};
 use std::time::Duration;
 
+pub(super) enum Target {
+    Loopback(u16),
+    Live(crate::live::Provider),
+}
+
+impl Target {
+    pub fn fingerprint(&self) -> Option<&str> {
+        match self {
+            Self::Live(value) => Some(&value.fingerprint),
+            Self::Loopback(_) => None,
+        }
+    }
+}
+
 fn message(value: &Message<'_>) -> Value {
     match value {
         Message::System(content) => json!({"role":"system","content":content}),
@@ -18,7 +32,7 @@ fn message(value: &Message<'_>) -> Value {
 }
 
 pub(super) async fn generate(
-    port: u16,
+    target: &Target,
     messages: &[Message<'_>],
     tools: &[ToolDefinition],
 ) -> Result<Completion, &'static str> {
@@ -29,7 +43,11 @@ pub(super) async fn generate(
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
         .retry(reqwest::retry::never())
-        .timeout(Duration::from_secs(8))
+        .timeout(Duration::from_secs(if matches!(target, Target::Live(_)) {
+            25
+        } else {
+            8
+        }))
         .build()
         .map_err(|_| "probe.client_failed")?;
     let messages: Vec<_> = messages.iter().map(message).collect();
@@ -38,8 +56,25 @@ pub(super) async fn generate(
     if !tools.is_empty() {
         request["tools"] = json!(tools);
     }
-    let response = client
-        .post(format!("http://127.0.0.1:{port}/v1/chat/completions"))
+    let outgoing = match target {
+        Target::Loopback(port) => {
+            client.post(format!("http://127.0.0.1:{port}/v1/chat/completions"))
+        }
+        Target::Live(provider) => {
+            request["model"] = json!(provider.model);
+            request["max_tokens"] = json!(256);
+            request["thinking"] = json!({"type":"disabled"});
+            if request.get("tools").is_some() {
+                request["tool_choice"] =
+                    json!({"type":"function","function":{"name":"write_file"}});
+            }
+            client.post(provider.endpoint.clone()).header(
+                reqwest::header::AUTHORIZATION,
+                provider.authorization.clone(),
+            )
+        }
+    };
+    let response = outgoing
         .json(&request)
         .send()
         .await

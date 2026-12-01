@@ -17,6 +17,8 @@ pub(super) enum Event {
     StartEtl {
         prompt: String,
         harness: crate::harness::Identity,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        provider_fingerprint: Option<String>,
     },
     Proposal {
         content: String,
