@@ -41,3 +41,8 @@ patches/*.patch text eol=lf
 *.ttf filter=lfs diff=lfs merge=lfs -text
 *.woff filter=lfs diff=lfs merge=lfs -text
 *.woff2 filter=lfs diff=lfs merge=lfs -text
+
+# Recovery corpus manifests and content addresses are byte-exact.
+tests/fixtures/migration/corpus/**/project/.vesicle/file-history/** -text
+tests/fixtures/migration/corpus/**/project/workspace/** -text
+tests/fixtures/migration/corpus/**/project/.vesicle/sessions/** -text

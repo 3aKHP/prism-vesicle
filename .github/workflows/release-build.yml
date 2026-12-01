@@ -139,6 +139,10 @@ jobs:
         if: steps.rust.outputs.enabled == 'true'
         timeout-minutes: 3
         run: bun scripts/smoke/migration/rust-websocket.ts
+      - name: Recover a staged candidate from a copied legacy session
+        if: steps.rust.outputs.enabled == 'true'
+        timeout-minutes: 2
+        run: bun scripts/smoke/migration/rust-recovery.ts
       - name: Probe legacy and modern MCP over loopback HTTP
         if: steps.rust.outputs.enabled == 'true'
         timeout-minutes: 3

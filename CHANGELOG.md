@@ -8,6 +8,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ### Added
 
+- **Rust candidate recovery fixture.** The development CLI verifies an old candidate graph, file backups and attachment integrity, then stages and activates a single artifact on a separate copy. The smoke tests retry after interruption and compare the original tree byte-for-byte.
+
 - **Rust provider stream probe.** A loopback Chat Completions fixture checks text and fragmented function calls against the TypeScript adapter. Interrupted streams produce no tool proposal. The loopback WebSocket lane also checks terminal reconciliation and cancellation before a call can be approved. A headless fixture binds a decision to the proposed call, writes an approved note and resumes from the journaled tool result in a separate process. An explicit acceptance lane runs the same Rust host with a bounded configured DeepSeek Chat Completions model. The ETL mode loads the bundled profile and prompt sections and distinguishes a declared workflow gate from write permission.
 
 - **Rust dual-era MCP development probe.** A pinned official SDK exercises simultaneous legacy and modern loopback connections, wire metadata, tool/protocol errors, cancellation followed by further requests, and rejection of redirects/replays on Linux and native Windows. An explicit live lane reuses configured authentication for bounded read-only acceptance and records only sanitized evidence. The named loopback Registry selects both protocol eras independently and falls back only on a correlated method-not-found response. The probe remains separate from the product runtime.

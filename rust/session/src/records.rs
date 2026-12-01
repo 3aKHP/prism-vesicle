@@ -4,7 +4,13 @@ use serde_json::{Value, json};
 
 use crate::{InspectError, provider_state};
 
-pub(super) fn parse(input: &str) -> Result<Vec<Value>, InspectError> {
+#[derive(Clone, Copy)]
+pub(super) enum Scope {
+    Inspect,
+    CandidateRecovery,
+}
+
+pub(super) fn parse(input: &str, scope: Scope) -> Result<Vec<Value>, InspectError> {
     let mut records = Vec::new();
     let mut ids = HashMap::new();
     let mut session_id = None;
@@ -13,11 +19,12 @@ pub(super) fn parse(input: &str) -> Result<Vec<Value>, InspectError> {
         if text.trim().is_empty() {
             continue;
         }
-        let record =
-            normalize(text, records.len(), &previous, &mut session_id).map_err(|mut error| {
+        let record = normalize(text, records.len(), &previous, &mut session_id, scope).map_err(
+            |mut error| {
                 error.line = Some(line + 1);
                 error
-            })?;
+            },
+        )?;
         let uuid = record["uuid"].as_str().expect("normalized UUID");
         if ids.contains_key(uuid) {
             return Err(InspectError {
@@ -54,6 +61,7 @@ fn normalize(
     index: usize,
     previous: &Value,
     session_id: &mut Option<String>,
+    scope: Scope,
 ) -> Result<Value, InspectError> {
     let mut value = crate::json::parse(text, 0)?;
     let record = value
@@ -96,32 +104,40 @@ fn normalize(
         Some(Value::String(parent)) if !parent.is_empty() => {}
         _ => return Err(InspectError::new("session.invalid_parent")),
     }
-    if record["role"] == "tool" {
+    let recovery = matches!(scope, Scope::CandidateRecovery);
+    if record["role"] == "tool" && !recovery {
         return Err(InspectError::new("session.unsupported_tool_history"));
     }
     if let Some(metadata) = record.get("metadata") {
         let metadata = metadata
             .as_object()
             .ok_or_else(|| InspectError::new("session.invalid_metadata"))?;
-        if metadata.contains_key("toolCalls") {
+        if metadata.contains_key("toolCalls") && !recovery {
             return Err(InspectError::new("session.unsupported_tool_history"));
         }
         if let Some(kind) = metadata.get("kind") {
-            if record["role"] != "system"
-                || !matches!(
+            let supported = matches!(
+                kind.as_str(),
+                Some(
+                    "candidate-selection"
+                        | "session-migration"
+                        | "skill-catalog"
+                        | "provider-switch"
+                        | "engine-switch"
+                        | "thinking-switch"
+                        | "reasoning-switch"
+                        | "permission-mode-switch"
+                )
+            ) || (recovery
+                && matches!(
                     kind.as_str(),
                     Some(
-                        "candidate-selection"
-                            | "session-migration"
-                            | "skill-catalog"
-                            | "provider-switch"
-                            | "engine-switch"
-                            | "thinking-switch"
-                            | "reasoning-switch"
-                            | "permission-mode-switch"
+                        "candidate-file-state"
+                            | "candidate-file-restored"
+                            | "file-history-snapshot"
                     )
-                )
-            {
+                ));
+            if record["role"] != "system" || !supported {
                 return Err(InspectError::new("session.unsupported_kind"));
             }
             if kind == "candidate-selection"

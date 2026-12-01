@@ -24,3 +24,4 @@ serde-saphyr = "=2.2.0"
 tokio-tungstenite = { version = "=0.29.0", default-features = false, features = ["connect"] }
 futures-util = { version = "=0.3.34", features = ["sink"] }
 sse-stream = "=0.2.6"
+tempfile = "=3.27.0"

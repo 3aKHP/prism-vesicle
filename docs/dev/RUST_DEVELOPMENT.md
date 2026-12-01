@@ -4,7 +4,7 @@ The experimental root Cargo workspace is separate from the supported TypeScript 
 
 ## Current Surface
 
-`rust/cli` dispatches `--help` / `-h`, `--version` / `-V`, `inspect-session FILE [--head UUID]`, and `verify-attachments PROJECT FILE [--head UUID]`. No arguments show help. Unsupported commands or extra arguments exit with code 2. Inspection errors exit 1, emit a JSON error code and optional source line on stderr, and emit no success document. Output-write failures also exit 1.
+`rust/cli` dispatches `--help` / `-h`, `--version` / `-V`, `inspect-session FILE [--head UUID]`, `verify-attachments PROJECT FILE [--head UUID]`, and the candidate recovery fixture described below. No arguments show help. Unsupported commands or extra arguments exit with code 2. Inspection errors exit 1, emit a JSON error code and optional source line on stderr, and emit no success document. Output-write failures also exit 1.
 
 The inspection command reads a regular UTF-8 JSONL file, bounded to 16 MiB. It accepts an explicit host path, including an absolute path; it is a developer command, not a model-visible path-guarded tool. It does not load host configuration, contact providers, write a session, restore files or run a TS backend. The pure `rust/session` library owns normalization, branch selection and persisted host-state projection; the CLI owns session-file I/O. `rust/attachments` owns bounded, read-only attachment verification. Future TUI consumers must call domain/host interfaces rather than own persistence or permissions.
 
@@ -26,6 +26,14 @@ Tool-result records and metadata containing tool calls fail explicitly, so unfin
 
 Verification allows at most 1024 references, 20 MiB per file and 100 MiB of unique verified bytes. Reads are bounded and duplicate references share one file check. Components beneath the explicitly selected project root reject symlinks and Windows reparse points (including junctions); canonical containment is checked as well. The selected root itself may be resolved from a user-supplied path. This is an inspection of a quiescent local store, **not** an atomic filesystem capability against concurrent directory replacement, a model-tool path guard, or permission to restore files. Future model-visible access must use the owning tool/path-guard boundary.
 
+## Candidate Recovery Fixture
+
+`vesicle-rust-dev restore-candidate SOURCE FIXTURE_COPY HEAD [--stage-only]` reads the TS `fixture.jsonl` transcript, checks the two candidate branches and their paired write calls, and verifies both attachment stores and the source backups. It supports the synthetic corpus format with one manifest-controlled artifact at `workspace/candidate.txt`. Supply a separate, quiescent copy of the complete source project. The tool refuses a linked or mismatched project component, damaged attachments, unknown manifest shapes and changed destination bytes.
+
+The probe locks the destination, syncs temporary files before publishing a pending record and the staged artifact, then replaces the destination note. It commits the selected leaf in `.vesicle/candidate-recovery.json`. The original transcript bytes are preserved in both trees. An interrupted invocation can retry the same target when the pending record and artifact match. `--stage-only` emits a failure before publication so the smoke can stop there and exercise a separate process retry. The smoke also exercises the state between the artifact rename and the final commit. This fixture covers one switch and process interruption. General in-place session continuation, concurrent non-probe editing and power-loss repair remain outside its scope. An interrupted write may leave a uniquely named scratch sibling in the fixture.
+
+Run `bun scripts/smoke/migration/rust-recovery.ts` after building `vesicle-rust-dev`. The lane combines the synthetic candidate file-history and attachment inputs and checks the original trees and both sides of the staged commit.
+
 ## Build And Verification
 
 Install [rustup](https://rust-lang.github.io/rustup/installation/index.html), then run from the repository root:
@@ -42,7 +50,7 @@ The verification script selects the pinned compiler explicitly and rejects track
 
 The session library uses [serde_json 1.0.154](https://docs.rs/serde_json/1.0.154/serde_json/) with `arbitrary_precision` to avoid rounding opaque JSON numbers. Containers are decoded through borrowed `raw_value` children so literal object keys cannot collide with serde's private numeric tag; nesting is bounded below 128 levels. The attachment verifier uses [RustCrypto sha2 0.11.1](https://docs.rs/sha2/0.11.1/sha2/) for streaming SHA-256. Direct versions are pinned in the workspace and transitive versions/checksums in `Cargo.lock`; the session inspector and attachment verifier introduce no TUI, network or provider SDK dependency.
 
-These checks establish a usable build, command-entry boundary and the documented read-only inspection subset. They do not establish provider streaming, history compatibility, candidate restoration, terminal editing, native Windows filesystem/process behavior, performance or release readiness. Those require their own implementations and observable acceptance evidence.
+These checks establish a usable build, command-entry boundary and the documented read-only inspection subset. They do not establish provider streaming, history compatibility, general candidate restoration, terminal editing, native Windows filesystem/process behavior, performance or release readiness. Those require their own implementations and observable acceptance evidence.
 
 ## MCP SDK Probe
 
