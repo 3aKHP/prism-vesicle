@@ -14,9 +14,12 @@ path = "src/main.rs"
 workspace = true
 
 [dependencies]
+serde.workspace = true
 serde_json.workspace = true
+serde-saphyr.workspace = true
 sha2.workspace = true
 tempfile.workspace = true
+tokio.workspace = true
 vesicle-session = { path = "../session" }
 vesicle-attachments = { path = "../attachments" }
 vesicle-config = { path = "../config" }

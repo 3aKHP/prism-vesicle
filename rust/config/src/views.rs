@@ -33,7 +33,7 @@ impl ConfigView {
         }
     }
 
-    pub(super) fn path(self) -> Result<String, ConfigError> {
+    pub fn path(self) -> Result<String, ConfigError> {
         Ok(match self {
             Self::Providers => provider_file()?,
             Self::Env => environment_file()?,
@@ -43,6 +43,10 @@ impl ConfigView {
             Self::Settings => user_file("settings.yaml", None)?,
             Self::Preferences => preferences_file()?,
         })
+    }
+
+    pub fn read(self) -> Result<Option<String>, ConfigError> {
+        self.read_at(Path::new(&self.path()?))
     }
 
     pub(super) fn read_at(self, path: &Path) -> Result<Option<String>, ConfigError> {

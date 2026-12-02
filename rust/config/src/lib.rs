@@ -1,3 +1,4 @@
+mod discovery;
 mod dotenv;
 mod editing;
 mod files;
@@ -10,8 +11,14 @@ mod source;
 mod validate;
 mod views;
 
+pub use discovery::{DiscoveryResult, discover_openai_models};
 pub use dotenv::{Dotenv, show_environment};
+
+pub fn diagnostic_origin(value: &str) -> String {
+    dotenv::proxy_description(value)
+}
 pub use editing::{EnvEdit, EnvEditResult, edit_environment};
+pub use flat::{PermissionSettings, permission_settings};
 pub use mcp::{McpRegistry, McpServer};
 pub use paths::user_directory;
 pub use providers::{ProviderConfig, ProviderModel, ProviderProfile, ProviderRegistry};
