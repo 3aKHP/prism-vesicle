@@ -231,7 +231,14 @@ pub(super) fn yaml_scalar(value: &str) -> String {
 }
 
 pub(super) fn set_flat_field(source: &str, key: &str, value: &str) -> String {
-    update_flat_field(source, key, value, without_comment)
+    let line = format!("{key}: {value}");
+    let fields = significant_lines(source);
+    match fields.iter().rfind(|field| {
+        field.indent == 0 && yaml_field(field.text).is_some_and(|(name, _)| name == key)
+    }) {
+        Some(field) => replace_line(source, field.number - 1, &line, without_comment),
+        None => insert_line(source, source.split_inclusive('\n').count(), &line),
+    }
 }
 
 fn update_flat_field(source: &str, key: &str, value: &str, strip: fn(&str) -> &str) -> String {

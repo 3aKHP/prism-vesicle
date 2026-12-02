@@ -403,7 +403,7 @@ try {
   assert.equal((await nativeEdit("add-model", "sample", "--json", JSON.stringify({ id: "id:foo" }))).exit, 0);
   assert.equal((await nativeEdit("remove-model", "sample", "id:foo")).exit, 0);
   await writeFile(provider, providerSource);
-  await writeFile(mcpPath, "enabled:   false # preserve note\r\nservers:\r\n  first:\r\n    url: http://127.0.0.1:1\r\nservers:\r\n  other:\r\n    url: http://127.0.0.1:1\r\n");
+  await writeFile(mcpPath, "enabled:   false # preserve note\r\nservers:\r\n  first:\r\n    enabled: true\r\n    url: http://127.0.0.1:1\r\nservers:\r\n  other:\r\n    url: http://127.0.0.1:1\r\n");
   assert.equal((await nativeEdit("remove-mcp", "other")).exit, 0);
   if (!windows) await chmod(mcpPath, 0o600);
   assert.equal((await nativeEdit("add-mcp", "--json", JSON.stringify({ id: "new", url: "http://127.0.0.1:1" }))).exit, 0);
