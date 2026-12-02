@@ -12,6 +12,8 @@ The Rust development CLI also exercises [candidate recovery on a separate legacy
 
 The native [`config path`](./docs/dev/RUST_DEVELOPMENT.md#configuration-directory) command resolves the user configuration directory with the same override precedence as TypeScript. It leaves configuration files and project state untouched.
 
+The native development CLI can also show a sanitized `.env` view and atomically edit its empty slots, proxy URL, and keys. These commands use the selected provider file's sibling `.env`. See [Rust configuration](./docs/dev/RUST_DEVELOPMENT.md#configuration-directory).
+
 A separate [Rust MCP SDK probe](./docs/dev/RUST_MCP_PROBE.md) exercises a named loopback Registry with bounded automatic legacy/modern negotiation, errors and cancellation, plus explicit authenticated read-only acceptance. It is not a product Registry integration or full MCP parity claim.
 
 The [Rust provider stream probe](./docs/dev/RUST_DEVELOPMENT.md#provider-stream-probe) makes a single synthetic Chat Completions request over loopback. Its Responses-shaped WebSocket fixture checks one terminally reconciled proposal. The Chat fixture reports a textual response or one proposed function call after the stream terminates and exits on an incomplete response. A [headless tool-loop fixture](./docs/dev/RUST_DEVELOPMENT.md#headless-tool-loop) adds a one-time allow/deny decision, create-only note publication and continuation across process restarts using its own append-only journal. The ETL mode verifies the bundled Engine profile and prompt sections, binds the Harness identity to the journal and exercises declared workflow gates.

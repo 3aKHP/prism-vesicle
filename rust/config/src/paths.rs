@@ -14,7 +14,7 @@ fn nonempty_env(key: &str) -> Result<Option<String>, &'static str> {
         .transpose()
 }
 
-pub(super) fn user_directory() -> Result<String, &'static str> {
+pub fn user_directory() -> Result<String, &'static str> {
     if let Some(provider) = nonempty_env("VESICLE_PROVIDERS_FILE")? {
         return Ok(dirname(&provider).to_owned());
     }
@@ -31,6 +31,10 @@ pub(super) fn user_directory() -> Result<String, &'static str> {
     let home = env::home_dir().ok_or("config.home_unavailable")?;
     let home = home.to_str().ok_or("config.non_unicode_path")?;
     Ok(default_directory(home, ".config/prism-vesicle"))
+}
+
+pub(super) fn environment_file() -> Result<String, &'static str> {
+    Ok(default_directory(&user_directory()?, ".env"))
 }
 
 // Only platform defaults are joined and normalized. Explicit directory
