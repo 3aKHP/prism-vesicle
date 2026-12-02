@@ -3,9 +3,10 @@ use std::io::{self, Write};
 use std::process::ExitCode;
 
 mod candidate_recovery;
+mod config_path;
 mod session_inspection;
 
-const HELP: &str = "vesicle-rust-dev — Rust development entry\n\nUsage: vesicle-rust-dev [--help | --version]\n       vesicle-rust-dev inspect-session FILE [--head UUID]\n       vesicle-rust-dev verify-attachments PROJECT FILE [--head UUID]\n\n       vesicle-rust-dev restore-candidate SOURCE FIXTURE_COPY HEAD [--stage-only]\n\nInspection is read-only. Restore applies to a separate candidate fixture copy.\nThis prototype has no interactive or provider runtime yet.\nUse the existing vesicle command for supported workflows.\n";
+const HELP: &str = "vesicle-rust-dev — Rust development entry\n\nUsage: vesicle-rust-dev [--help | --version]\n       vesicle-rust-dev config path\n       vesicle-rust-dev inspect-session FILE [--head UUID]\n       vesicle-rust-dev verify-attachments PROJECT FILE [--head UUID]\n\n       vesicle-rust-dev restore-candidate SOURCE FIXTURE_COPY HEAD [--stage-only]\n\nInspection is read-only. Restore applies to a separate candidate fixture copy.\nThis prototype has no interactive or provider runtime yet.\nUse the existing vesicle command for supported workflows.\n";
 const VERSION: &str = concat!("vesicle-rust-dev ", env!("CARGO_PKG_VERSION"), "\n");
 
 fn main() -> ExitCode {
@@ -14,6 +15,15 @@ fn main() -> ExitCode {
         [] => Ok(HELP.to_owned()),
         [arg] if arg == "--help" || arg == "-h" => Ok(HELP.to_owned()),
         [arg] if arg == "--version" || arg == "-V" => Ok(VERSION.to_owned()),
+        [command, action] if command == "config" && action == "path" => {
+            config_path::user_directory()
+                .map(|directory| format!("{directory}\n"))
+                .map_err(|code| vesicle_session::InspectError { code, line: None })
+        }
+        [command, ..] if command == "config" => {
+            let _ = writeln!(io::stderr(), "Usage: vesicle-rust-dev config path");
+            return ExitCode::FAILURE;
+        }
         [command, path] if command == "inspect-session" => session_inspection::read(path, None),
         [command, path, flag, head]
             if command == "inspect-session"

@@ -8,6 +8,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ### Added
 
+- **Rust configuration path.** The development CLI can resolve the user configuration directory using Vesicle's existing host override precedence without reading configuration or secret files.
+
 - **Rust terminal editor probe.** A native terminal fixture exercises a CJK draft with wrapping, paste, undo and a cancellable Markdown stream. It includes sample English and Simplified Chinese host labels.
 
 - **Rust candidate recovery fixture.** The development CLI verifies an old candidate graph, file backups and attachment integrity, then stages and activates a single artifact on a separate copy. The smoke tests retry after interruption and compare the original tree byte-for-byte.

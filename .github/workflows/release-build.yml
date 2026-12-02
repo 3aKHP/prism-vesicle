@@ -115,6 +115,10 @@ jobs:
         if: steps.rust.outputs.enabled == 'true'
         timeout-minutes: 15
         run: bun scripts/check/rust-workspace.ts --install-toolchain
+      - name: Compare Rust configuration directory resolution with TS
+        if: steps.rust.outputs.enabled == 'true'
+        timeout-minutes: 2
+        run: bun scripts/smoke/migration/rust-config.ts
       - name: Compare read-only Rust session inspection with TS records
         if: steps.rust.outputs.enabled == 'true'
         timeout-minutes: 2
