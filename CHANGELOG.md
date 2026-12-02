@@ -8,6 +8,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ### Added
 
+- **Rust provider configuration reader.** The development runtime validates provider registry fields, profile combinations and model budgets. Native `config show` also reads the six named configuration files at their existing user or project paths.
+
 - **Rust Harness inventory verification.** The development CLI checks bundled and extracted Harness manifest shapes, referenced assets, the exact file inventory and SHA-256 values. It rejects redirected entries and reports pack identity.
 
 - **Rust environment configuration.** The development CLI adds `config show env`, `config env-set-empty`, `config env-set-proxy` and `config env-remove` for the user-level `.env`. Edits retain unrelated lines and line endings, and a staged write must succeed before it can replace the original file.

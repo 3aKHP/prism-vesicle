@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, readdir, rename, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve, sep } from "node:path";
 import { treeManifest } from "./harness";
@@ -184,9 +184,60 @@ try {
     await writeFile(file, nativeContent);
   }
   assert.equal(await readFile(join(cwd, ".env"), "utf8"), 'VESICLE_PROVIDERS_FILE="' + canary + '/providers.yaml"\n');
+  const permissionsPath = join(sandbox, "custom-permissions.yaml");
+  const qualityPath = join(sandbox, "custom-quality.yaml");
+  const preferencesDirectory = join(cwd, ".vesicle");
+  await mkdir(preferencesDirectory);
+  const viewEnv = {
+    ...providerEnv, VESICLE_PERMISSIONS_FILE: permissionsPath, VESICLE_QUALITY_FILE: qualityPath,
+  };
+  for (const [target, path] of [
+    ["providers", provider],
+    ["mcp", join(providerParent, "mcp.yaml")],
+    ["permissions", permissionsPath],
+    ["quality", qualityPath],
+    ["settings", join(providerParent, "settings.yaml")],
+    ["preferences", join(preferencesDirectory, "preferences.yaml")],
+  ]) {
+    const args = ["show", target!];
+    const [nativeMissing, tsMissing] = await Promise.all([
+      capture([binary, "config", ...args], cwd, viewEnv), capture([...tsConfig, ...args], cwd, viewEnv),
+    ]);
+    assert.deepEqual(nativeMissing, tsMissing, target);
+    assert.match(nativeMissing.stdout, /not configured/);
+    const raw = '# retain comment\r\nsample: "用户配置"\r\n';
+    await writeFile(path!, raw);
+    const [native, ref] = await Promise.all([
+      capture([binary, "config", ...args], cwd, viewEnv), capture([...tsConfig, ...args], cwd, viewEnv),
+    ]);
+    assert.deepEqual(native, ref, target);
+    assert.equal(native.exit, 0);
+    assert.equal(await readFile(path!, "utf8"), raw);
+  }
+  const savedPreferences = join(cwd, "saved-preferences");
+  await rename(preferencesDirectory, savedPreferences);
+  await writeFile(join(providerParent, "preferences.yaml"), "synthetic-external-private-data");
+  await symlink(providerParent, preferencesDirectory, windows ? "junction" : "dir");
+  const linked = await runNative("show", "preferences");
+  assert.equal(linked.exit, 1);
+  assert.equal(linked.stdout, "");
+  assert.equal(JSON.parse(linked.stderr).error, "config.preferences_redirected");
+  assert(!linked.stderr.includes("synthetic-external-private-data"));
+  await rm(preferencesDirectory, { recursive: true });
+  await rename(savedPreferences, preferencesDirectory);
+  if (process.platform === "linux") {
+    await chmod(preferencesDirectory, 0o111);
+    try {
+      const lookupOnly = await runNative("show", "preferences");
+      assert.equal(lookupOnly.exit, 0, lookupOnly.stderr);
+      assert.match(lookupOnly.stdout, /retain comment/);
+    } finally {
+      await chmod(preferencesDirectory, 0o755);
+    }
+  }
   console.log(JSON.stringify({
     matched: cases.map(([scenario]) => scenario), invalidArgumentsRejected: true, fixtureUnchanged: true,
-    sanitizedEnvironment: "passed", secretSlotEdits: "passed",
+    sanitizedEnvironment: "passed", secretSlotEdits: "passed", configViews: "passed",
     injectedWriteFailure: process.platform === "linux" ? "passed" : "unavailable",
   }));
 } finally {

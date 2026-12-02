@@ -16,6 +16,8 @@ The native [`config path`](./docs/dev/RUST_DEVELOPMENT.md#configuration-director
 
 The native development CLI can also show a sanitized `.env` view and atomically edit its empty slots, proxy URL, and keys. These commands use the selected provider file's sibling `.env`. See [Rust configuration](./docs/dev/RUST_DEVELOPMENT.md#configuration-directory).
 
+`config show` also covers the provider registry, permissions, MCP, quality, user settings and project preferences. The Rust configuration crate parses provider profiles, validates model constraints and resolves credentials from the user environment separately from the registry.
+
 A separate [Rust MCP SDK probe](./docs/dev/RUST_MCP_PROBE.md) exercises a named loopback Registry with bounded automatic legacy/modern negotiation, errors and cancellation, plus explicit authenticated read-only acceptance. It is not a product Registry integration or full MCP parity claim.
 
 The [Rust provider stream probe](./docs/dev/RUST_DEVELOPMENT.md#provider-stream-probe) makes a single synthetic Chat Completions request over loopback. Its Responses-shaped WebSocket fixture checks one terminally reconciled proposal. The Chat fixture reports a textual response or one proposed function call after the stream terminates and exits on an incomplete response. A [headless tool-loop fixture](./docs/dev/RUST_DEVELOPMENT.md#headless-tool-loop) adds a one-time allow/deny decision, create-only note publication and continuation across process restarts using its own append-only journal. The ETL mode verifies the bundled Engine profile and prompt sections, binds the Harness identity to the journal and exercises declared workflow gates.
