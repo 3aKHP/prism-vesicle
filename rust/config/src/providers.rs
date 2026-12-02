@@ -7,7 +7,7 @@ use crate::{
     source::{entries, significant_lines},
 };
 
-mod model;
+pub(super) mod model;
 pub use model::ProviderModel;
 use model::read_models;
 

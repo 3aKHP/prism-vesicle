@@ -5,13 +5,16 @@ use url::Url;
 
 use crate::{
     ConfigError, ConfigView, ProviderRegistry,
-    dotenv::{config_space, unquote, valid_key},
+    dotenv::{config_space, valid_key},
     flat,
     paths::{environment_file, provider_file},
+    providers::model::read_model,
     source::{Entry, Line, entries, significant_lines},
 };
 
-use super::{after_owner, insert_block, remove_owner, transaction::EditTransaction, yaml_scalar};
+use super::{
+    after_owned_notes, insert_block, remove_owner, transaction::EditTransaction, yaml_scalar,
+};
 
 type Object = Map<String, Value>;
 const INVALID: &str = "config.invalid_entry";
@@ -66,7 +69,7 @@ pub fn add_provider(input: &str) -> Result<Value, ConfigError> {
             .or_else(|| model.get("id").and_then(Value::as_str))
             .ok_or(INVALID)?;
         nonempty(id)?;
-        block.push(format!("      - {}", yaml_scalar(id)));
+        block.push(format!("      - {}", bare_model(id)));
     }
     let edit = open()?;
     let original = original(&edit)?;
@@ -76,7 +79,7 @@ pub fn add_provider(input: &str) -> Result<Value, ConfigError> {
     }
     let lines = significant_lines(original);
     let providers = section(&lines, "providers:")?;
-    let candidate = insert_block(original, after_owner(&providers), &block);
+    let candidate = insert_block(original, after_owned_notes(original, &providers), &block);
     ProviderRegistry::parse(&candidate)?;
     let old_env = edit.environment()?;
     let existing = old_env.file_value(key).is_some();
@@ -109,7 +112,11 @@ pub fn add_model(provider: &str, input: &str) -> Result<Value, ConfigError> {
     }
     let block = model_block(&source, id)?;
     edit_models(provider, id, "add-model", false, |original, models| {
-        Ok(insert_block(original, after_owner(models), &block))
+        Ok(insert_block(
+            original,
+            after_owned_notes(original, models),
+            &block,
+        ))
     })
 }
 
@@ -117,13 +124,7 @@ pub fn remove_model(provider: &str, id: &str) -> Result<Value, ConfigError> {
     edit_models(provider, id, "remove-model", true, |original, models| {
         let model = entries(models.body, 6)?
             .into_iter()
-            .find(|item| {
-                item.line.text.strip_prefix("- ").is_some_and(|value| {
-                    let value = value.trim_matches(config_space);
-                    let id_value = value.strip_prefix("id:").unwrap_or(value);
-                    unquote(id_value.trim_matches(config_space)) == id
-                })
-            })
+            .find(|item| read_model(item).is_ok_and(|model| model.id == id))
             .ok_or("config.unknown_model")?;
         Ok(remove_owner(original, &model))
     })
@@ -200,7 +201,7 @@ fn edit_models(
 
 fn model_block(source: &Object, id: &str) -> Result<Vec<String>, ConfigError> {
     if source.len() == 1 {
-        return Ok(vec![format!("      - {}", yaml_scalar(id))]);
+        return Ok(vec![format!("      - {}", bare_model(id))]);
     }
     known(
         source,
@@ -227,6 +228,17 @@ fn model_block(source: &Object, id: &str) -> Result<Vec<String>, ConfigError> {
         emit_model_scalar(&mut block, 8, "webSearchDefault", value, true)?;
     }
     Ok(block)
+}
+
+fn bare_model(id: &str) -> String {
+    if id
+        .split_once(':')
+        .is_some_and(|(key, _)| key.trim_matches(config_space) == "id")
+    {
+        Value::String(id.to_owned()).to_string()
+    } else {
+        yaml_scalar(id)
+    }
 }
 
 fn emit_model_scalar(

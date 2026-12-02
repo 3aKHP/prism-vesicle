@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::{
     ConfigError,
     dotenv::{config_space, unquote},
-    source::{Line, entries, field, number},
+    source::{Entry, Line, entries, field, number},
 };
 
 #[derive(Default)]
@@ -39,34 +39,39 @@ pub(super) fn read_models(lines: &[Line<'_>]) -> Result<Vec<ProviderModel>, Conf
     let mut models = Vec::new();
     let mut ids = BTreeSet::new();
     for item in entries(lines, 6)? {
-        let head = item
-            .line
-            .text
-            .strip_prefix("- ")
-            .map(|text| text.trim_matches(config_space))
-            .ok_or_else(|| item.error("config.invalid_model_entry"))?;
-        let mut model = ProviderModel::default();
-        if head
-            .split_once(':')
-            .is_some_and(|(key, _)| key.trim_matches(config_space) == "id")
-        {
-            model.id = field(head)
-                .ok_or_else(|| item.error("config.model_id_missing"))?
-                .1;
-            read_model_fields(&mut model, item.body)?;
-            validate_budget(&model)?;
-        } else {
-            if !item.body.is_empty() {
-                return Err(item.error("config.invalid_model_entry"));
-            }
-            model.id = unquote(head);
-        }
+        let model = read_model(&item)?;
         if !ids.insert(model.id.clone()) {
             return Err(item.error("config.duplicate_model"));
         }
         models.push(model);
     }
     Ok(models)
+}
+
+pub(crate) fn read_model(item: &Entry<'_>) -> Result<ProviderModel, ConfigError> {
+    let head = item
+        .line
+        .text
+        .strip_prefix("- ")
+        .map(|text| text.trim_matches(config_space))
+        .ok_or_else(|| item.error("config.invalid_model_entry"))?;
+    let mut model = ProviderModel::default();
+    if head
+        .split_once(':')
+        .is_some_and(|(key, _)| key.trim_matches(config_space) == "id")
+    {
+        model.id = field(head)
+            .ok_or_else(|| item.error("config.model_id_missing"))?
+            .1;
+        read_model_fields(&mut model, item.body)?;
+        validate_budget(&model)?;
+    } else {
+        if !item.body.is_empty() {
+            return Err(item.error("config.invalid_model_entry"));
+        }
+        model.id = unquote(head);
+    }
+    Ok(model)
 }
 
 fn read_model_fields(model: &mut ProviderModel, lines: &[Line<'_>]) -> Result<(), ConfigError> {

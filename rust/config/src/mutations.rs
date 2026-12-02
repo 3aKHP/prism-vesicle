@@ -1,4 +1,4 @@
-use std::{fs, io, path::Path};
+use std::path::Path;
 
 use serde::Serialize;
 use url::Url;
@@ -6,8 +6,9 @@ use url::Url;
 use crate::{
     ConfigError, ConfigView, ProviderRegistry,
     dotenv::{config_space, valid_key, without_comment},
-    files::{lock_directory, parent, publish_text},
+    files::{lock_directory, parent, publish_text, read_for_edit, remove_text},
     flat,
+    project_preferences::pin_write_directory,
     source::{Entry, entries, significant_lines, yaml_field},
 };
 
@@ -52,11 +53,17 @@ pub fn set_config<'a>(
         return Err("config.invalid_value".into());
     }
     let path = view.path()?;
-    let target = Path::new(&path);
+    let pinned = matches!(view, ConfigView::Preferences)
+        .then(|| pin_write_directory(Path::new(&path)))
+        .transpose()?;
+    let resolved = pinned.as_ref().map_or_else(
+        || Path::new(&path).to_owned(),
+        |held| held.path.join("preferences.yaml"),
+    );
+    let target = resolved.as_path();
     let directory = parent(target)?;
-    guard_project_directory(view, directory)?;
     let _lock = lock_directory(directory)?;
-    let original = view.read_at(target)?;
+    let original = read_for_edit(target)?;
     let candidate = match view {
         ConfigView::Providers => edit_provider(
             original.as_deref().ok_or("config.providers_missing")?,
@@ -84,15 +91,19 @@ pub fn set_config<'a>(
             } else {
                 value.to_owned()
             };
-            let mut candidate = set_flat_field(source, key, &value);
+            let strip = if matches!(view, ConfigView::Preferences) {
+                without_comment
+            } else {
+                flat::strip_after_space
+            };
+            let mut candidate = update_flat_field(source, key, &value, strip);
             if matches!(view, ConfigView::Quality) {
-                candidate = set_flat_field(&candidate, "version", "2");
+                candidate = update_flat_field(&candidate, "version", "2", strip);
             }
             validate_flat(view, &candidate)?;
             candidate
         }
     };
-    guard_project_directory(view, directory)?;
     publish_text(target, directory, original.as_deref(), &candidate, false)?;
     Ok(SetResult {
         ok: true,
@@ -116,10 +127,17 @@ pub fn unset_config<'a>(file: &'a str, key: &'a str) -> Result<UnsetResult<'a>, 
     if let Some(original) = view.read_at(target)? {
         validate_flat(view, &original)?;
         if owns_value(view, &original, key) {
+            let pinned = matches!(view, ConfigView::Preferences)
+                .then(|| pin_write_directory(target))
+                .transpose()?;
+            let resolved = pinned.as_ref().map_or_else(
+                || target.to_owned(),
+                |held| held.path.join("preferences.yaml"),
+            );
+            let target = resolved.as_path();
             let directory = parent(target)?;
-            guard_project_directory(view, directory)?;
             let _lock = lock_directory(directory)?;
-            if let Some(current) = view.read_at(target)? {
+            if let Some(current) = read_for_edit(target)? {
                 validate_flat(view, &current)?;
                 if owns_value(view, &current, key) {
                     let updated = remove_flat_field(&current, key);
@@ -127,11 +145,7 @@ pub fn unset_config<'a>(file: &'a str, key: &'a str) -> Result<UnsetResult<'a>, 
                         validate_flat(view, &updated)?;
                         publish_text(target, directory, Some(&current), &updated, false)?;
                     } else {
-                        guard_project_directory(view, directory)?;
-                        if view.read_at(target)?.as_deref() != Some(&current) {
-                            return Err("config.changed".into());
-                        }
-                        fs::remove_file(target).map_err(|_| "config.publish_failed")?;
+                        remove_text(target, &current)?;
                     }
                     removed = true;
                 }
@@ -217,13 +231,17 @@ pub(super) fn yaml_scalar(value: &str) -> String {
 }
 
 pub(super) fn set_flat_field(source: &str, key: &str, value: &str) -> String {
+    update_flat_field(source, key, value, without_comment)
+}
+
+fn update_flat_field(source: &str, key: &str, value: &str, strip: fn(&str) -> &str) -> String {
     let line = format!("{key}: {value}");
     let fields = significant_lines(source);
     if let Some(field) = fields
         .iter()
         .rfind(|field| yaml_field(field.text).is_some_and(|(name, _)| name == key))
     {
-        replace_line(source, field.number - 1, &line)
+        replace_line(source, field.number - 1, &line, strip)
     } else {
         insert_line(source, source.split_inclusive('\n').count(), &line)
     }
@@ -256,26 +274,6 @@ fn has_remaining_content(source: &str) -> bool {
         let line = line.trim_matches(config_space);
         !line.is_empty() && yaml_field(line).is_none_or(|(key, _)| key != "version")
     })
-}
-
-fn guard_project_directory(view: ConfigView, directory: &Path) -> Result<(), ConfigError> {
-    if !matches!(view, ConfigView::Preferences) {
-        return Ok(());
-    }
-    match fs::symlink_metadata(directory) {
-        Ok(info) if info.is_dir() && !info.file_type().is_symlink() => {
-            #[cfg(windows)]
-            {
-                use std::os::windows::fs::MetadataExt;
-                if info.file_attributes() & 0x400 != 0 {
-                    return Err("config.preferences_redirected".into());
-                }
-            }
-            Ok(())
-        }
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-        _ => Err("config.preferences_redirected".into()),
-    }
 }
 
 fn edit_provider(source: &str, key: &str, value: &str) -> Result<String, ConfigError> {
@@ -387,13 +385,47 @@ fn provider_field(
         .iter()
         .find(|item| yaml_field(item.line.text).is_some_and(|(name, _)| name == key))
     {
-        return Ok(replace_line(source, item.line.number - 1, &line));
+        return Ok(replace_line(
+            source,
+            item.line.number - 1,
+            &line,
+            without_comment,
+        ));
     }
     let before_models = children
         .iter()
         .find(|item| item.line.text == "models:")
         .map(|item| item.line.number - 1);
-    let boundary = before_models.unwrap_or_else(|| after_owner(&owner));
+    let boundary = before_models.map_or_else(
+        || after_owned_notes(source, &owner),
+        |index| {
+            let comments = source
+                .split_inclusive('\n')
+                .take(index)
+                .map(|line| line.trim_end_matches(['\r', '\n']))
+                .collect::<Vec<_>>();
+            let before = comments
+                .iter()
+                .rev()
+                .take_while(|line| {
+                    line.strip_prefix("    ")
+                        .is_some_and(|text| text.starts_with('#'))
+                })
+                .count();
+            let start = index - before;
+            if comments[start..].iter().any(|line| {
+                line.trim()
+                    .trim_start_matches('#')
+                    .trim_start()
+                    .strip_prefix(key)
+                    .is_some_and(|tail| tail.starts_with(':'))
+            }) {
+                index
+            } else {
+                start
+            }
+        },
+    );
     Ok(insert_line(source, boundary, &line))
 }
 
@@ -404,7 +436,19 @@ pub(super) fn after_owner(owner: &Entry<'_>) -> usize {
         .map_or(owner.line.number, |line| line.number)
 }
 
-fn replace_line(source: &str, index: usize, line: &str) -> String {
+pub(super) fn after_owned_notes(source: &str, owner: &Entry<'_>) -> usize {
+    let end = after_owner(owner);
+    source
+        .split_inclusive('\n')
+        .enumerate()
+        .skip(end)
+        .take_while(|(_, line)| without_comment(line).trim_matches(config_space).is_empty())
+        .filter(|(_, line)| !line.trim_matches(config_space).is_empty())
+        .last()
+        .map_or(end, |(index, _)| index + 1)
+}
+
+fn replace_line(source: &str, index: usize, line: &str, strip: fn(&str) -> &str) -> String {
     let mut lines: Vec<_> = source.split_inclusive('\n').map(str::to_owned).collect();
     let original = &lines[index];
     let ending = match (original.ends_with("\r\n"), original.ends_with('\n')) {
@@ -418,7 +462,7 @@ fn replace_line(source: &str, index: usize, line: &str) -> String {
         ""
     };
     let raw = original.trim_end_matches(['\r', '\n']);
-    let meaningful = without_comment(raw);
+    let meaningful = strip(raw);
     let comment = if meaningful.len() == raw.len() {
         ""
     } else {

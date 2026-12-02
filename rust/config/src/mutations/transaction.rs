@@ -5,7 +5,7 @@ use std::{
 
 use crate::{
     ConfigError, Dotenv,
-    files::{lock_directory, parent, publish_staged, read_text, remove_text, stage_text},
+    files::{lock_directory, parent, publish_staged, read_for_edit, remove_text, stage_text},
 };
 
 pub(super) struct EditTarget {
@@ -27,7 +27,7 @@ impl EditTarget {
     }
 
     fn stage(&self, candidate: &str, secret: bool) -> Result<tempfile::NamedTempFile, ConfigError> {
-        stage_text(&self.directory, candidate, secret)
+        stage_text(Path::new(&self.path), &self.directory, candidate, secret)
     }
 
     fn publish(&self, staged: tempfile::NamedTempFile) -> Result<(), ConfigError> {
@@ -57,8 +57,8 @@ impl EditTransaction {
             .iter()
             .map(|directory| lock_directory(directory))
             .collect::<Result<_, _>>()?;
-        config.original = read_text(Path::new(&config.path))?;
-        environment.original = read_text(Path::new(&environment.path))?;
+        config.original = read_for_edit(Path::new(&config.path))?;
+        environment.original = read_for_edit(Path::new(&environment.path))?;
         Ok(Self {
             config,
             environment,
@@ -105,7 +105,7 @@ impl EditTransaction {
             .source()
             .map(|source| self.environment.stage(source, true))
             .transpose()?;
-        if read_text(Path::new(&self.config.path))?.as_deref() != self.config.source() {
+        if read_for_edit(Path::new(&self.config.path))?.as_deref() != self.config.source() {
             return Err("config.changed".into());
         }
         self.environment.publish(env_stage)?;

@@ -81,7 +81,7 @@ pub fn add_mcp(input: &str) -> Result<Value, ConfigError> {
         .filter(|key| env.effective_value(key).is_none())
         .collect();
     let next_env = (!created.is_empty()).then(|| edit.with_slots(&created));
-    let candidate = append_server(original, &block)?;
+    let candidate = append_server(original, &block, registry.enabled)?;
     let effective = Dotenv::parse(
         next_env
             .as_deref()
@@ -124,11 +124,20 @@ pub fn remove_mcp(id: &str) -> Result<Value, ConfigError> {
         )
     } else {
         let lines = significant_lines(original);
-        let servers = section(&lines, "servers:")?;
-        let server = entries(servers.body, 2)?
+        let mut found = None;
+        for servers in entries(&lines, 0)?
             .into_iter()
-            .find(|server| server.header().ok() == Some(id))
-            .ok_or("config.unknown_mcp_server")?;
+            .filter(|entry| entry.line.text == "servers:")
+        {
+            if let Some(server) = entries(servers.body, 2)?
+                .into_iter()
+                .find(|server| server.header().ok() == Some(id))
+            {
+                found = Some(server);
+                break;
+            }
+        }
+        let server = found.ok_or("config.unknown_mcp_server")?;
         let candidate = remove_owner(original, &server);
         McpRegistry::parse(&candidate, &env)?;
         edit.publish(&candidate, None)?;
@@ -146,7 +155,7 @@ fn open() -> Result<EditTransaction, ConfigError> {
     EditTransaction::open(mcp_file()?, environment_file()?)
 }
 
-fn append_server(original: &str, block: &[String]) -> Result<String, ConfigError> {
+fn append_server(original: &str, block: &[String], enabled: bool) -> Result<String, ConfigError> {
     let mut source = if significant_lines(original).is_empty() {
         insert_block(
             original,
@@ -156,8 +165,7 @@ fn append_server(original: &str, block: &[String]) -> Result<String, ConfigError
     } else {
         original.to_owned()
     };
-    let lines = significant_lines(&source);
-    if section(&lines, "enabled: false").is_ok() {
+    if !enabled {
         source = set_flat_field(&source, "enabled", "true");
     }
     let lines = significant_lines(&source);

@@ -299,7 +299,7 @@ fn read_fields(source: &str, unique: bool, yaml_quotes: bool) -> Result<Fields<'
     Ok(fields)
 }
 
-fn strip_after_space(line: &str) -> &str {
+pub(super) fn strip_after_space(line: &str) -> &str {
     let mut previous_space = false;
     for (index, ch) in line.char_indices() {
         if ch == '#' && previous_space {

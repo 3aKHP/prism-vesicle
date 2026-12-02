@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { chmod, mkdir, mkdtemp, readFile, readdir, rename, rm, symlink, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, readdir, rename, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve, sep } from "node:path";
 import { treeManifest } from "./harness";
@@ -393,7 +393,35 @@ try {
   const afterEdits = await nativeEdit("validate");
   assert.equal(afterEdits.exit, 0, afterEdits.stdout);
   assert(!(afterEdits.stdout + afterEdits.stderr).includes("fake-value-do-not-print"));
+  await writeFile(settings, "version: 1\neditor: nano#profile # keep comment\n");
+  assert.equal((await nativeEdit("set", "settings", "editor", "vim")).exit, 0);
+  assert.equal(await readFile(settings, "utf8"), "version: 1\neditor: vim # keep comment\n");
+  await writeFile(provider, providerSource.replace("      - test-model", "      - test-model\r\n      - id: victim\r\n        id: innocent\r\n      - victim"));
+  assert.equal((await nativeEdit("remove-model", "sample", "victim")).exit, 0);
+  assert.match(await readFile(provider, "utf8"), /- id: victim\r\n        id: innocent\r\n/);
+  assert(!/^      - victim\r?$/m.test(await readFile(provider, "utf8")));
+  assert.equal((await nativeEdit("add-model", "sample", "--json", JSON.stringify({ id: "id:foo" }))).exit, 0);
+  assert.equal((await nativeEdit("remove-model", "sample", "id:foo")).exit, 0);
+  await writeFile(provider, providerSource);
+  await writeFile(mcpPath, "enabled:   false # preserve note\r\nservers:\r\n  first:\r\n    url: http://127.0.0.1:1\r\nservers:\r\n  other:\r\n    url: http://127.0.0.1:1\r\n");
+  assert.equal((await nativeEdit("remove-mcp", "other")).exit, 0);
+  if (!windows) await chmod(mcpPath, 0o600);
+  assert.equal((await nativeEdit("add-mcp", "--json", JSON.stringify({ id: "new", url: "http://127.0.0.1:1" }))).exit, 0);
+  assert.match(await readFile(mcpPath, "utf8"), /enabled: true # preserve note\r\n/);
+  if (!windows) assert.equal((await stat(mcpPath)).mode & 0o777, 0o600);
+  const lockPath = join(providerParent, ".vesicle-config.lock");
+  const badTarget = await capture([binary, "config", "add-mcp", "--json", JSON.stringify({ id: "blocked", url: "http://127.0.0.1:1" })], cwd, { ...viewEnv, VESICLE_MCP_FILE: lockPath });
+  assert.equal(JSON.parse(badTarget.stderr).error, "config.invalid_write_target");
+  assert.equal(await readFile(lockPath, "utf8"), "");
   if (process.platform === "linux") {
+    const projectLock = join(preferencesDirectory, ".vesicle-config.lock");
+    await rm(projectLock);
+    const outsideLock = join(sandbox, "must-not-be-created");
+    await symlink(outsideLock, projectLock);
+    const redirectedLock = await nativeEdit("set", "preferences", "theme", "dark");
+    assert.equal(JSON.parse(redirectedLock.stderr).error, "config.lock_failed");
+    assert.equal(await Bun.file(outsideLock).exists(), false);
+    await rm(projectLock);
     const before = await treeManifest(sandbox);
     const limit = [
       "import os, resource, signal, sys", "signal.signal(signal.SIGXFSZ, signal.SIG_IGN)",
