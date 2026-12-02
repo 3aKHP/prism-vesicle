@@ -10,6 +10,8 @@
 
 ### 新增
 
+- **Rust 环境配置。** 开发 CLI 新增 `config show env`、`config env-set-empty`、`config env-set-proxy` 和 `config env-remove`，操作用户级 `.env`。编辑保留无关行及其换行格式，暂存写入成功后才替换原文件。
+
 - **Rust 配置路径。** 开发 CLI 按 Vesicle 现有宿主覆盖优先级解析用户配置目录，无需读取配置文件或密钥文件。
 
 - **Rust 终端编辑探针。** 原生终端测试覆盖 CJK 草稿换行、粘贴、撤销和可取消的 Markdown 输出，并包含简体中文与英文界面标签。

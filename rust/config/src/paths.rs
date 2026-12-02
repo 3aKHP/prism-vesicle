@@ -14,7 +14,7 @@ fn nonempty_env(key: &str) -> Result<Option<String>, &'static str> {
         .transpose()
 }
 
-pub(super) fn user_directory() -> Result<String, &'static str> {
+pub fn user_directory() -> Result<String, &'static str> {
     if let Some(provider) = nonempty_env("VESICLE_PROVIDERS_FILE")? {
         return Ok(dirname(&provider).to_owned());
     }
@@ -31,6 +31,21 @@ pub(super) fn user_directory() -> Result<String, &'static str> {
     let home = env::home_dir().ok_or("config.home_unavailable")?;
     let home = home.to_str().ok_or("config.non_unicode_path")?;
     Ok(default_directory(home, ".config/prism-vesicle"))
+}
+
+pub fn provider_file() -> Result<String, &'static str> {
+    match nonempty_env("VESICLE_PROVIDERS_FILE")? {
+        Some(path) => Ok(path),
+        None => Ok(default_directory(&user_directory()?, "providers.yaml")),
+    }
+}
+
+pub(super) fn environment_file() -> Result<String, &'static str> {
+    Ok(provider_sibling(&provider_file()?, ".env"))
+}
+
+fn provider_sibling(provider: &str, name: &str) -> String {
+    default_directory(dirname(provider), name)
 }
 
 // Only platform defaults are joined and normalized. Explicit directory
@@ -87,6 +102,18 @@ fn dirname(path: &str) -> &str {
 #[cfg(not(windows))]
 fn root_length(path: &[u8]) -> usize {
     usize::from(path.first().copied().is_some_and(is_separator))
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dotenv_follows_provider_path_for_drive_relative_override() {
+        let provider = default_directory(r"X:config\..", "providers.yaml");
+        assert_eq!(provider, r"X:providers.yaml");
+        assert_eq!(provider_sibling(&provider, ".env"), r"X:\.env");
+    }
 }
 
 #[cfg(windows)]

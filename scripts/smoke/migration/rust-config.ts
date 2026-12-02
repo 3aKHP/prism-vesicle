@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve, sep } from "node:path";
 import { treeManifest } from "./harness";
@@ -64,7 +64,8 @@ try {
     ["unc-platform-default", { APPDATA: "//server//share/config" }, "\\\\server\\share\\config\\prism-vesicle"],
     ["drive-relative-platform-default", { APPDATA: "C:config\\.." }, "C:prism-vesicle"],
   );
-  const baseline = [process.execPath, "--no-install", "--no-env-file", ts, "config", "path"];
+  const tsConfig = [process.execPath, "--no-install", "--no-env-file", ts, "config"];
+  const baseline = [...tsConfig, "path"];
   for (const [scenario, overrides, directory] of cases) {
     const fixture = { ...env, ...overrides };
     const [reference, native] = await Promise.all([
@@ -82,7 +83,112 @@ try {
     assert.notEqual(result.stderr, "");
   }
   assert.deepEqual(await treeManifest(sandbox), before, "config inspection changed the fixture tree");
-  console.log(JSON.stringify({ matched: cases.map(([scenario]) => scenario), invalidArgumentsRejected: true, fixtureUnchanged: true }));
+  const file = join(providerParent, ".env");
+  const providerEnv = { ...env, ...directoryOverrides, VESICLE_PROVIDERS_FILE: provider };
+  const runNative = (...args: string[]) => capture([binary, "config", ...args], cwd, providerEnv);
+  const runReference = (...args: string[]) => capture([...tsConfig, ...args], cwd, providerEnv);
+  await mkdir(providerParent);
+  const nativeMissing = await runNative("show", "env");
+  assert.deepEqual(nativeMissing, await runReference("show", "env"));
+  assert.match(nativeMissing.stdout, /not configured/);
+
+  const view = [
+    "# ordinary comment",
+    "# OLD_KEY=commented-secret",
+    "SYNTHETIC_API_KEY=active-secret",
+    "legacy-bare-secret",
+    'EMPTY=""',
+    "VESICLE_PROVIDER_PROXY=http://fake-user:fake-password@proxy.example.test:8888/",
+    "",
+  ].join("\n");
+  await writeFile(file, view);
+  const nativeView = await runNative("show", "env");
+  assert.deepEqual(nativeView, await runReference("show", "env"));
+  assert.equal(nativeView.exit, 0, nativeView.stderr);
+  for (const canary of ["commented-secret", "active-secret", "legacy-bare-secret", "fake-password", "fake-user"]) {
+    assert(!nativeView.stdout.includes(canary) && !nativeView.stderr.includes(canary));
+  }
+  assert.match(nativeView.stdout, /SYNTHETIC_API_KEY=<set>/);
+  assert.match(nativeView.stdout, /EMPTY=<empty>/);
+  assert.equal(await readFile(file, "utf8"), view);
+
+  await writeFile(file, "VESICLE_PROVIDER_PROXY=synthetic-private-token:rest\n");
+  const invalidProxy = await runNative("show", "env");
+  assert.equal(invalidProxy.exit, 0);
+  assert.match(invalidProxy.stdout, /VESICLE_PROVIDER_PROXY=<invalid-url>/);
+  assert(!invalidProxy.stdout.includes("synthetic-private-token"));
+
+  await writeFile(file, "\uFEFFBOM_KEY=bom-fixture\r\n# retained\r\n");
+  const bomView = await runNative("show", "env");
+  assert.deepEqual(bomView, await runReference("show", "env"));
+  assert.match(bomView.stdout, /BOM_KEY=<set>/);
+  const noOpBefore = await treeManifest(providerParent);
+  assert.equal((await runNative("env-remove", "ABSENT_KEY")).exit, 0);
+  assert.deepEqual(await treeManifest(providerParent), noOpBefore);
+  const removeBomKey = await runNative("env-remove", "BOM_KEY");
+  assert.equal(removeBomKey.exit, 0, removeBomKey.stderr);
+  assert.equal(JSON.parse(removeBomKey.stdout).restartRequired, true);
+  assert.equal(await readFile(file, "utf8"), "\uFEFF# retained\r\n");
+  const addBomKey = await runNative("env-set-empty", "BOM_SLOT");
+  assert.equal(addBomKey.exit, 0, addBomKey.stderr);
+  assert.equal(await readFile(file, "utf8"), '\uFEFF# retained\r\nBOM_SLOT=""\r\n');
+
+  const original = "# existing note\r\nEXISTING=pretend-value\r\nexport REMOVE_ME=former-value\r\n";
+  await writeFile(file, original);
+  for (const [args, expected] of [
+    [["env-set-empty", "EXISTING"], "config.env_value_exists"],
+    [["env-set-proxy", "http://fake-user:fake-password@proxy.example.test"], "config.proxy_credentials"],
+  ] as const) {
+    const failure = await runNative(...args);
+    assert.equal(failure.exit, 1);
+    assert.equal(failure.stdout, "");
+    assert.equal(JSON.parse(failure.stderr).error, expected);
+    assert.equal((await runReference(...args)).exit, 1);
+    assert.equal(await readFile(file, "utf8"), original);
+  }
+
+  if (process.platform === "linux") {
+    const script = [
+      "import os, resource, signal, sys",
+      "signal.signal(signal.SIGXFSZ, signal.SIG_IGN)",
+      "resource.setrlimit(resource.RLIMIT_FSIZE, (32, 32))",
+      "os.execv(sys.argv[1], sys.argv[1:])",
+    ].join("\n");
+    const failedWrite = await capture(["python3", "-c", script, binary, "config", "env-set-empty", "UNPUBLISHED"], cwd, providerEnv);
+    assert.equal(failedWrite.exit, 1);
+    assert.equal(failedWrite.stdout, "");
+    assert.equal(JSON.parse(failedWrite.stderr).error, "config.write_failed");
+    assert.equal(await readFile(file, "utf8"), original);
+    assert(!(await readdir(providerParent)).some(name => name.startsWith(".vesicle-config-staging-")));
+  }
+
+  for (const [args, assignment] of [
+    [["env-set-empty", "NEW_SLOT"], 'NEW_SLOT=""'],
+    [["env-set-proxy", "http://proxy.example.test:8888"], "VESICLE_PROVIDER_PROXY=http://proxy.example.test:8888"],
+    [["env-remove", "REMOVE_ME"], ""],
+  ] as const) {
+    const native = await runNative(...args);
+    assert.equal(native.exit, 0, native.stderr);
+    const nativeContent = await readFile(file, "utf8");
+    const expectedBefore = args[0] === "env-set-empty" ? original
+      : args[0] === "env-set-proxy" ? original + 'NEW_SLOT=""\r\n'
+      : original + 'NEW_SLOT=""\r\nVESICLE_PROVIDER_PROXY=http://proxy.example.test:8888\r\n';
+    await writeFile(file, expectedBefore);
+    const reference = await runReference(...args);
+    assert.equal(reference.exit, 0, reference.stderr);
+    assert.deepEqual(JSON.parse(native.stdout), JSON.parse(reference.stdout));
+    assert.equal(nativeContent.replaceAll("\r\n", "\n"), await readFile(file, "utf8"));
+    assert(nativeContent.startsWith("# existing note\r\nEXISTING=pretend-value\r\n"));
+    if (assignment) assert(nativeContent.includes(assignment + "\r\n"));
+    else assert(!nativeContent.includes("REMOVE_ME"));
+    await writeFile(file, nativeContent);
+  }
+  assert.equal(await readFile(join(cwd, ".env"), "utf8"), 'VESICLE_PROVIDERS_FILE="' + canary + '/providers.yaml"\n');
+  console.log(JSON.stringify({
+    matched: cases.map(([scenario]) => scenario), invalidArgumentsRejected: true, fixtureUnchanged: true,
+    sanitizedEnvironment: "passed", secretSlotEdits: "passed",
+    injectedWriteFailure: process.platform === "linux" ? "passed" : "unavailable",
+  }));
 } finally {
   await rm(sandbox, { recursive: true, force: true });
 }
