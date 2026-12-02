@@ -72,6 +72,7 @@ fn discover_models(provider: &str) -> Result<String, ConfigError> {
         selected.base_url,
         &key,
         proxy.as_deref(),
+        selected.profile.auth_method.as_deref(),
     ))?;
     serde_json::to_string_pretty(&models)
         .map(|json| format!("{json}\n"))

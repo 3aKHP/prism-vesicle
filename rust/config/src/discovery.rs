@@ -1,11 +1,11 @@
 use std::{collections::BTreeSet, time::Duration};
 
-use reqwest::{Client, Proxy, redirect::Policy};
+use reqwest::{Client, Proxy, header::HeaderValue, redirect::Policy};
 use serde::Serialize;
 use serde_json::Value;
 use url::Url;
 
-use crate::{ConfigError, dotenv::config_space};
+use crate::{ConfigError, dotenv::config_space, proxy};
 
 const RESPONSE_LIMIT: usize = 1_000_000;
 
@@ -21,6 +21,7 @@ pub async fn discover_openai_models(
     base_url: &str,
     key: &str,
     proxy: Option<&str>,
+    auth_method: Option<&str>,
 ) -> Result<DiscoveryResult, ConfigError> {
     if key.trim_matches(config_space).is_empty() {
         return Err("discovery.missing_key".into());
@@ -35,25 +36,34 @@ pub async fn discover_openai_models(
     let mut client = Client::builder()
         .timeout(Duration::from_secs(12))
         .redirect(Policy::none())
-        .retry(reqwest::retry::never());
-    if let Some(proxy) = proxy {
-        let parsed = Url::parse(proxy).map_err(|_| "discovery.invalid_proxy")?;
-        if !matches!(parsed.scheme(), "http" | "https") || parsed.host().is_none() {
-            return Err("discovery.invalid_proxy".into());
-        }
+        .retry(reqwest::retry::never())
+        .no_proxy();
+    let selected_proxy = match proxy {
+        Some(proxy) => Some(proxy::parse(proxy).ok_or("discovery.invalid_proxy")?),
+        None => proxy::inherited(&target)
+            .filter(|route| !route.bypassed)
+            .map(|route| route.url),
+    };
+    if let Some(parsed) = selected_proxy {
         client = client.proxy(Proxy::all(parsed).map_err(|_| "discovery.invalid_proxy")?);
     }
-    let mut response = client
+    let request = client
         .build()
         .map_err(|_| "discovery.client_failed")?
         .get(target.clone())
         .header("accept", "*/*")
         .header("content-type", "application/json")
-        .header("user-agent", "Prism-Vesicle")
-        .bearer_auth(key)
-        .send()
-        .await
-        .map_err(network_error)?;
+        .header("user-agent", "Prism-Vesicle");
+    let request = match auth_method.unwrap_or("bearer") {
+        "bearer" => request.bearer_auth(key),
+        method @ ("x-api-key" | "x-goog-api-key") => {
+            let mut value = HeaderValue::from_str(key).map_err(|_| "discovery.invalid_key")?;
+            value.set_sensitive(true);
+            request.header(method, value)
+        }
+        _ => return Err("discovery.unsupported_auth".into()),
+    };
+    let mut response = request.send().await.map_err(network_error)?;
     if !response.status().is_success() {
         return Err(match response.status().as_u16() {
             300..=399 => "discovery.redirect_refused",

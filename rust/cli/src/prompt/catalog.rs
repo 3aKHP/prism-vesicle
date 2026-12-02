@@ -85,7 +85,10 @@ pub(super) fn resolve(
     }
     installed(user, &mut entries);
     scan(&user.join("skills"), 3, &mut entries);
-    scan(&project.join(".agents/skills"), 4, &mut entries);
+    let agents = project.join(".agents");
+    if direct_directory(&agents) {
+        scan(&agents.join("skills"), 4, &mut entries);
+    }
     let user_disabled = disabled(&user.join("skills/.disabled"));
     let project_disabled = disabled(&project.join(".vesicle/disabled-skills"));
     entries.retain(|name, entry| match entry.scope {

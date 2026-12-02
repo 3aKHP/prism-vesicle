@@ -2,7 +2,7 @@ use std::{env, fmt::Write, path::Path};
 
 use vesicle_config::{
     ConfigError, ConfigView, Dotenv, McpRegistry, ProviderRegistry, diagnostic_origin,
-    permission_settings, user_directory, validate_configuration,
+    permission_settings, provider_proxy_diagnostic, user_directory, validate_configuration,
 };
 use vesicle_harness::{AssetStack, bundled_root, load_selection};
 use vesicle_session::InspectError;
@@ -117,14 +117,7 @@ fn provider(report: &mut String) {
                 .is_some_and(|value| !value.is_empty())
         )
     );
-    let proxy = env.explicit_provider_proxy();
-    let proxy = proxy
-        .as_deref()
-        .filter(|value| !value.trim().is_empty())
-        .map_or_else(
-            || "direct (no explicit Vesicle proxy)".to_owned(),
-            diagnostic_origin,
-        );
+    let proxy = provider_proxy_diagnostic(selection.base_url, &env);
     let _ = writeln!(report, "Provider proxy: {proxy}");
 }
 

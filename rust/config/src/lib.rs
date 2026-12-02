@@ -7,6 +7,7 @@ mod mcp;
 mod paths;
 mod project_preferences;
 mod providers;
+mod proxy;
 mod source;
 mod validate;
 mod views;
@@ -22,6 +23,7 @@ pub use flat::{PermissionSettings, permission_settings};
 pub use mcp::{McpRegistry, McpServer};
 pub use paths::user_directory;
 pub use providers::{ProviderConfig, ProviderModel, ProviderProfile, ProviderRegistry};
+pub use proxy::provider_proxy_diagnostic;
 pub use validate::{ValidationReport, validate_configuration};
 pub use views::{ConfigView, show_config};
 
