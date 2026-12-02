@@ -4,7 +4,7 @@ The experimental root Cargo workspace is separate from the supported TypeScript 
 
 ## Current Surface
 
-`rust/cli` dispatches `--help` / `-h`, `--version` / `-V`, `config path`, `assets verify-inventory`, `inspect-session FILE [--head UUID]`, `verify-attachments PROJECT FILE [--head UUID]`, and the candidate recovery fixture described below. No arguments show help. Invalid `config` arguments exit 1 with usage on stderr. Other unsupported commands or extra arguments exit 2. Inspection errors exit 1, emit a JSON error code and optional source line on stderr, and emit no success document. Output-write failures also exit 1.
+`rust/cli` dispatches `--help` / `-h`, `--version` / `-V`, configuration and environment commands, `assets verify-inventory`, `inspect-session FILE [--head UUID]`, `verify-attachments PROJECT FILE [--head UUID]`, and the candidate recovery fixture described below. No arguments show help. Invalid `config` arguments exit 1 with usage on stderr. Other unsupported commands or extra arguments exit 2. Configuration and inspection errors exit 1, emit a JSON error code and optional source line on stderr, and emit no success document. Output-write failures also exit 1.
 
 The inspection command reads a regular UTF-8 JSONL file, bounded to 16 MiB. It accepts an explicit host path, including an absolute path; it is a developer command, not a model-visible path-guarded tool. It does not load host configuration, contact providers, write a session, restore files or run a TS backend. The pure `rust/session` library owns normalization, branch selection and persisted host-state projection; the CLI owns session-file I/O. `rust/attachments` owns bounded, read-only attachment verification. Future TUI consumers must call domain/host interfaces rather than own persistence or permissions.
 
@@ -13,6 +13,10 @@ The inspection command reads a regular UTF-8 JSONL file, bounded to 16 MiB. It a
 `vesicle-rust-dev config path` prints one user configuration directory. It selects the parent of `VESICLE_PROVIDERS_FILE`, then `VESICLE_CONFIG_DIR`, then `VESICLE_HOST_CONFIG_DIR`, then the `prism-vesicle` directory under `APPDATA` or `XDG_CONFIG_HOME`, then `.config/prism-vesicle` under the host home directory. Empty overrides are ignored. Explicit directory values retain their spelling, and paths need not exist. The command resolves paths from host state without opening configuration or `.env` files. It reports an unavailable home or a non-Unicode path as an error.
 
 Build the development CLI and run `bun scripts/smoke/migration/rust-config.ts` to compare the native and TypeScript commands against isolated directory overrides and a project-local `.env` canary. Pass an optional TypeScript checkout path to use a fixed oracle. CI runs the comparison on Linux and native Windows.
+
+`config show env` reports empty and occupied slots, masks disabled assignments and malformed lines, and shows only the proxy scheme, host and port with a credential marker. `config env-set-empty KEY` refuses to overwrite a nonempty slot. `config env-set-proxy URL` accepts HTTP(S) proxy URLs without credentials. `config env-remove KEY` removes matching assignments and retains unrelated comments and malformed lines. All four commands use the user-level `.env` beside the provider registry. Reads require a UTF-8 regular file of at most 4 MiB.
+
+Rust writers in one configuration directory share an advisory lock. They sync a temporary sibling, check the original contents again, and publish the new file by atomic replacement. A newly created secret file has owner-only permissions on Unix. The native comparison exercises equivalent TypeScript results and CRLF preservation. The Linux lane also injects a size-limit failure during staging and verifies that the original remains byte-for-byte intact.
 
 ### Harness inventory
 
