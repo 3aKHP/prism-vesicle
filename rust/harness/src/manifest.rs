@@ -289,13 +289,13 @@ fn logical_path(path: &str) -> bool {
         && path.split('/').all(|part| !matches!(part, "" | "." | ".."))
 }
 
-fn identifier(value: &str) -> bool {
+pub(super) fn identifier(value: &str) -> bool {
     let mut bytes = value.bytes();
     bytes.next().is_some_and(|byte| byte.is_ascii_lowercase())
         && bytes.all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
 }
 
-fn version(value: &str) -> bool {
+pub(super) fn version(value: &str) -> bool {
     let (main, suffix) = value
         .split_once(['-', '+'])
         .map_or((value, None), |(main, suffix)| (main, Some(suffix)));
@@ -315,7 +315,7 @@ fn version(value: &str) -> bool {
         })
 }
 
-fn hash(value: &str) -> bool {
+pub(super) fn hash(value: &str) -> bool {
     value.len() == 64
         && value
             .bytes()

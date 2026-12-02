@@ -12,6 +12,8 @@ The Rust development CLI also exercises [candidate recovery on a separate legacy
 
 The native [`assets verify-inventory`](./docs/dev/RUST_DEVELOPMENT.md#harness-inventory) command checks the exact bundled or extracted Harness file inventory, manifest binding references, and SHA-256 values. It reports pack identity and inventory integrity.
 
+The [offline Harness commands](./docs/dev/RUST_DEVELOPMENT.md#offline-harness-lifecycle) verify profiles and contracts, install directory packs, switch or roll back the project lock, and resolve and materialize sparse asset overlays.
+
 The native [`config path`](./docs/dev/RUST_DEVELOPMENT.md#configuration-directory) command resolves the user configuration directory with the same override precedence as TypeScript. It leaves configuration files and project state untouched.
 
 The native development CLI can also show a sanitized `.env` view and atomically edit its empty slots, proxy URL, and keys. These commands use the selected provider file's sibling `.env`. See [Rust configuration](./docs/dev/RUST_DEVELOPMENT.md#configuration-directory).
