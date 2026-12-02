@@ -14,6 +14,8 @@ The native [`assets verify-inventory`](./docs/dev/RUST_DEVELOPMENT.md#harness-in
 
 The [offline Harness commands](./docs/dev/RUST_DEVELOPMENT.md#offline-harness-lifecycle) verify profiles and contracts, install directory packs, switch or roll back the project lock, and resolve and materialize sparse asset overlays.
 
+The Rust [diagnostic CLI](./docs/dev/RUST_DEVELOPMENT.md#cli-diagnostics) previews composed prompts and reports local configuration and credential presence. An explicit model-discovery command uses the configured OpenAI-compatible provider.
+
 The native [`config path`](./docs/dev/RUST_DEVELOPMENT.md#configuration-directory) command resolves the user configuration directory with the same override precedence as TypeScript. It leaves configuration files and project state untouched.
 
 The native development CLI can also show a sanitized `.env` view and atomically edit its empty slots, proxy URL, and keys. These commands use the selected provider file's sibling `.env`. See [Rust configuration](./docs/dev/RUST_DEVELOPMENT.md#configuration-directory).

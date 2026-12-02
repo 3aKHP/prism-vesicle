@@ -8,6 +8,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ### Added
 
+- **Rust CLI diagnostics.** The development CLI adds an offline `doctor`, local prompt composition and shape views, and bounded OpenAI-compatible model discovery.
+
 - **Rust configuration editing.** The development CLI adds `config set`, `config unset`, and structured provider, model, and MCP entry management. Edits preserve unrelated YAML and secret slots, and validate staged configuration before publication.
 
 - **Rust offline Harness lifecycle.** The development CLI verifies pack compatibility and static prompt accounting, installs an extracted pack locally, activates or rolls back the project lock, and materializes effective assets as sparse project or user overrides.

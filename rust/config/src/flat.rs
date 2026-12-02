@@ -21,6 +21,41 @@ pub(super) const SHELLS: [&str; 10] = [
 ];
 
 pub(super) fn permissions(source: &str) -> Result<String, ConfigError> {
+    let settings = read_permissions(source)?;
+    let availability = if settings.available {
+        String::new()
+    } else {
+        format!(" (runtime unavailable: {})", settings.shell_interpreter)
+    };
+    Ok(format!(
+        "defaultMode={}, shellExec={}, shellInterpreter={}{availability}",
+        settings.mode, settings.shell_exec, settings.shell_interpreter
+    ))
+}
+
+pub struct PermissionSettings {
+    pub mode: String,
+    pub shell_exec: bool,
+    pub shell_interpreter: String,
+    pub available: bool,
+    pub exists: bool,
+}
+
+pub fn permission_settings() -> Result<PermissionSettings, ConfigError> {
+    use crate::ConfigView::Permissions;
+    match Permissions.read_at(Path::new(&Permissions.path()?))? {
+        Some(source) => read_permissions(&source),
+        None => Ok(PermissionSettings {
+            mode: "MOMENTUM".into(),
+            shell_exec: false,
+            shell_interpreter: "auto".into(),
+            available: shell_available("auto"),
+            exists: false,
+        }),
+    }
+}
+
+fn read_permissions(source: &str) -> Result<PermissionSettings, ConfigError> {
     let fields = read_fields(source, false, false)?;
     known(
         &fields,
@@ -41,14 +76,13 @@ pub(super) fn permissions(source: &str) -> Result<String, ConfigError> {
     if !SHELLS.contains(&interpreter) {
         return Err("config.invalid_shell_interpreter".into());
     }
-    let availability = if shell_available(interpreter) {
-        String::new()
-    } else {
-        format!(" (runtime unavailable: {interpreter})")
-    };
-    Ok(format!(
-        "defaultMode={mode}, shellExec={shell}, shellInterpreter={interpreter}{availability}"
-    ))
+    Ok(PermissionSettings {
+        mode,
+        shell_exec: shell == "true",
+        shell_interpreter: interpreter.into(),
+        available: shell_available(interpreter),
+        exists: true,
+    })
 }
 
 fn on_path(name: &str) -> Option<PathBuf> {

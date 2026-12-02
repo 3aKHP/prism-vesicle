@@ -54,6 +54,20 @@ impl Dotenv {
             .map(Cow::Borrowed)
             .or_else(|| env::var(key).ok().map(Cow::Owned))
     }
+
+    pub fn explicit_provider_proxy(&self) -> Option<Cow<'_, str>> {
+        self.file_value(PROXY_KEY)
+            .map(|value| value.trim_matches(config_space))
+            .filter(|value| !value.is_empty())
+            .map(Cow::Borrowed)
+            .or_else(|| {
+                env::var(PROXY_KEY)
+                    .ok()
+                    .map(|value| value.trim_matches(config_space).to_owned())
+                    .filter(|value| !value.is_empty())
+                    .map(Cow::Owned)
+            })
+    }
 }
 
 pub(super) fn valid_key(key: &str) -> bool {

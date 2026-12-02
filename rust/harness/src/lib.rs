@@ -220,7 +220,7 @@ fn require_direct_entry(info: &Metadata) -> Result<(), &'static str> {
     Ok(())
 }
 
-fn read_regular(path: &Path, limit: usize) -> Result<Vec<u8>, &'static str> {
+pub fn read_regular(path: &Path, limit: usize) -> Result<Vec<u8>, &'static str> {
     let metadata = checked_metadata(path)?;
     if !metadata.is_file() {
         return Err("harness.regular_file_required");

@@ -38,6 +38,14 @@ The development reader expects a quiescent source tree and verifies a byte snaps
 
 Asset lookup checks the project override, user override, selected baseline and eligible host extensions in that order. `assets materialize assets/PATH` copies an effective logical file or subtree into a project override. `assets init` initializes the complete effective tree. Add `--global` to create a user override. Existing destinations are preserved. Build the CLI and run `bun scripts/smoke/migration/rust-harness-lifecycle.ts` to compare the offline lifecycle and lock identity with TypeScript and exercise sparse overrides and invalid packs.
 
+### CLI diagnostics
+
+`vesicle-rust-dev doctor` inspects local configuration, credential presence, shell availability, and the selected Harness and asset layers. URL diagnostics include only the origin and a credential marker. Doctor reports problems without opening provider or MCP connections. Use `config validate` for a machine-readable failure status.
+
+`prompt dump --engine ID` previews the composed system prompt for a new session. `prompt shape --engine ID` reports its sections, logical sources, lengths, static budget, and declared tool and workflow surface without displaying prompt or instruction bodies. Both use the selected Harness, sparse overlays, Persistent Instructions on disk, Skill routing metadata, and bounded project state. Preview allows up to 256 prompt sections and 4 MiB of section data. A redirected or unreadable Skill disable list withholds that scope's affected entries. Preview resolves local tool declarations. MCP-negotiated tool schemas and existing session state are separate runtime inputs.
+
+`config discover-models PROVIDER` explicitly sends one authenticated OpenAI-compatible model-list request using the selected user's provider configuration. It rejects redirects, limits the decoded response to one megabyte, and uses a twelve-second deadline. The command returns model IDs without writing the registry. After building the development CLI, run `bun scripts/smoke/migration/rust-cli-diagnostics.ts` for full prompt output comparisons, redacted doctor fields, and discovery against a synthetic loopback endpoint.
+
 ### Supported inspection subset
 
 The JSON result has `schemaVersion: 1`, `mode: "read-only-inspection"`, all normalized `records`, `activeBranch`, `hostPreferences`, additive `hostState`, and `attachmentsVerified: false`. Missing legacy UUIDs become `<sessionId>:legacy:<record-index>`; missing parents follow the preceding record. Candidate markers must point to a content leaf and name its nearest owning user turn. Explicit `--head` selects that record's ancestor chain; the default follows the physical tail. Host engine/provider/model/reasoning/permission preferences instead follow the full physical order, including records outside the selected branch. Reading a recorded permission mode never activates it.

@@ -83,6 +83,11 @@ impl<'a> AssetStack<'a> {
     }
 
     pub fn read(&self, logical: &str) -> Result<Asset<'_>, &'static str> {
+        self.read_bounded(logical, FILE_LIMIT)
+    }
+
+    pub fn read_bounded(&self, logical: &str, limit: usize) -> Result<Asset<'_>, &'static str> {
+        let limit = limit.min(FILE_LIMIT);
         let suffix = normalize(logical, false)?;
         for (root, source) in [
             (self.project, AssetSource::Project),
@@ -90,7 +95,7 @@ impl<'a> AssetStack<'a> {
         ] {
             if let Some(path) = layer_file(&root.join("assets"), &suffix)? {
                 return Ok(Asset {
-                    content: Cow::Owned(read_regular(&path, FILE_LIMIT)?),
+                    content: Cow::Owned(read_regular(&path, limit)?),
                     source,
                 });
             }
@@ -98,6 +103,9 @@ impl<'a> AssetStack<'a> {
         let pack = self.selection.pack.inventory();
         let logical = format!("assets/{suffix}");
         if let Some(bytes) = pack.asset(&logical) {
+            if bytes.len() > limit {
+                return Err("harness.inventory_limit");
+            }
             return Ok(Asset {
                 content: Cow::Borrowed(bytes),
                 source: self.baseline_source(),
@@ -111,7 +119,7 @@ impl<'a> AssetStack<'a> {
             && let Some(path) = layer_file(&self.host, &suffix)?
         {
             return Ok(Asset {
-                content: Cow::Owned(read_regular(&path, FILE_LIMIT)?),
+                content: Cow::Owned(read_regular(&path, limit)?),
                 source: AssetSource::Host,
             });
         }

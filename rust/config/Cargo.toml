@@ -10,6 +10,9 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+reqwest = { workspace = true, features = ["gzip"] }
+icu_collator = "=2.4.0"
+rustls.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true
