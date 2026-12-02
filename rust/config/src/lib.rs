@@ -2,6 +2,7 @@ mod dotenv;
 mod editing;
 mod files;
 mod paths;
+mod project_preferences;
 mod providers;
 mod source;
 mod views;
