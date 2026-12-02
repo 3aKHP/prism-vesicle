@@ -55,11 +55,16 @@ try {
     ["relative-provider", { ...directoryOverrides, VESICLE_PROVIDERS_FILE: "local/./custom.yaml" }, "local/."],
     ["filename-provider", { VESICLE_PROVIDERS_FILE: "custom.yaml" }, "."],
     ["normalized-platform-default", { APPDATA: appData + sep + "unused" + sep + ".." }, join(appData, "prism-vesicle")],
+    ["relative-platform-default", { APPDATA: ".." + sep + "unused" + sep + ".." }, join("..", "prism-vesicle")],
     windows
       ? ["unc-provider", { VESICLE_PROVIDERS_FILE: "\\\\server\\share\\custom.yaml" }, "\\\\server\\share\\"]
       : ["double-slash-provider", { VESICLE_PROVIDERS_FILE: "//custom.yaml" }, "//"],
   ];
-  const baseline = [process.execPath, "--no-env-file", ts, "config", "path"];
+  if (windows) cases.push(
+    ["unc-platform-default", { APPDATA: "//server//share/config" }, "\\\\server\\share\\config\\prism-vesicle"],
+    ["drive-relative-platform-default", { APPDATA: "C:config\\.." }, "C:prism-vesicle"],
+  );
+  const baseline = [process.execPath, "--no-install", "--no-env-file", ts, "config", "path"];
   for (const [scenario, overrides, directory] of cases) {
     const fixture = { ...env, ...overrides };
     const [reference, native] = await Promise.all([

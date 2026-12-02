@@ -1,5 +1,11 @@
 use std::env;
-use std::path::{Component, MAIN_SEPARATOR, Path, PathBuf};
+use std::path::MAIN_SEPARATOR;
+
+const SEPARATORS: &[char] = if cfg!(windows) { &['/', '\\'] } else { &['/'] };
+
+fn is_separator(byte: u8) -> bool {
+    SEPARATORS.contains(&char::from(byte))
+}
 
 fn nonempty_env(key: &str) -> Result<Option<String>, &'static str> {
     env::var_os(key)
@@ -19,40 +25,49 @@ pub(super) fn user_directory() -> Result<String, &'static str> {
     }
     for key in ["APPDATA", "XDG_CONFIG_HOME"] {
         if let Some(base) = nonempty_env(key)? {
-            return default_directory(&base, "prism-vesicle");
+            return Ok(default_directory(&base, "prism-vesicle"));
         }
     }
     let home = env::home_dir().ok_or("config.home_unavailable")?;
     let home = home.to_str().ok_or("config.non_unicode_path")?;
-    default_directory(home, ".config/prism-vesicle")
+    Ok(default_directory(home, ".config/prism-vesicle"))
 }
 
 // Only platform defaults are joined and normalized. Explicit directory
 // overrides are returned as given and need not exist.
-fn default_directory(base: &str, relative: &str) -> Result<String, &'static str> {
+fn default_directory(base: &str, relative: &str) -> String {
     let joined = format!("{base}{MAIN_SEPARATOR}{relative}");
-    let mut path = PathBuf::new();
-    for part in Path::new(&joined).components() {
+    let (root, tail) = joined.split_at(root_length(joined.as_bytes()));
+    let rooted = root.bytes().any(is_separator);
+    let mut parts = Vec::new();
+    for part in tail.split(SEPARATORS) {
         match part {
-            Component::CurDir => {}
-            Component::ParentDir
-                if matches!(path.components().next_back(), Some(Component::Normal(_))) =>
-            {
-                path.pop();
+            "" | "." => {}
+            ".." if parts.last().is_some_and(|&part| part != "..") => {
+                parts.pop();
             }
-            Component::ParentDir if path.has_root() => {}
-            _ => path.push(part.as_os_str()),
+            ".." if rooted => {}
+            _ => parts.push(part),
         }
     }
-    path.into_os_string()
-        .into_string()
-        .map_err(|_| "config.non_unicode_path")
+    let separator = MAIN_SEPARATOR.to_string();
+    let mut output = if cfg!(windows) && root.len() > 2 && is_separator(root.as_bytes()[0]) {
+        // Canonicalize both separators and repeated delimiters inside a UNC root.
+        let share = root
+            .split(SEPARATORS)
+            .filter(|part| !part.is_empty())
+            .collect::<Vec<_>>();
+        format!("\\\\{}{separator}", share.join(&separator))
+    } else {
+        root.replace(SEPARATORS, &separator)
+    };
+    output.push_str(&parts.join(&separator));
+    output
 }
 
 fn dirname(path: &str) -> &str {
-    let is_separator = |byte| byte == b'/' || cfg!(windows) && byte == b'\\';
     let bytes = path.as_bytes();
-    let root = root_length(bytes, is_separator);
+    let root = root_length(bytes);
     let end = bytes[root..].iter().rposition(|&byte| !is_separator(byte));
     if let Some(index) = end.and_then(|end| {
         bytes[root..root + end]
@@ -70,16 +85,16 @@ fn dirname(path: &str) -> &str {
 }
 
 #[cfg(not(windows))]
-fn root_length(path: &[u8], is_separator: impl Fn(u8) -> bool) -> usize {
+fn root_length(path: &[u8]) -> usize {
     usize::from(path.first().copied().is_some_and(is_separator))
 }
 
 #[cfg(windows)]
-fn root_length(path: &[u8], is_separator: impl Fn(u8) -> bool) -> usize {
+fn root_length(path: &[u8]) -> usize {
     let Some(&first) = path.first() else { return 0 };
     if is_separator(first) {
         // A complete UNC server and share form one root.
-        if path.get(1).copied().is_some_and(&is_separator)
+        if path.get(1).copied().is_some_and(is_separator)
             && let Some(server_end) = path[2..].iter().position(|&byte| is_separator(byte))
             && server_end != 0
             && let Some(share_start) = path[2 + server_end..]
