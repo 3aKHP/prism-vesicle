@@ -66,6 +66,12 @@ try {
   quality.qualityBindings.etl["undeclared-rule"] = "off";
   await writeFile(manifestPath, JSON.stringify(quality));
   await verify(packed, { error: "harness.invalid_quality_binding" });
+  const literalKey = structuredClone(manifest);
+  const moduleId = "$serde_json::private::Number";
+  literalKey.ruleModules.push({ id: moduleId, manifest: manifest.ruleModules[0].manifest });
+  literalKey.qualityBindings.etl = { [moduleId]: "off" };
+  await writeFile(manifestPath, JSON.stringify(literalKey));
+  assert.equal((await verify(packed)).assetCount, expected.assetCount);
   for (const nonSchema of [
     { ...manifest, sourceState: { clean: null } },
     { ...manifest, driver: Object.values(manifest.driver) },

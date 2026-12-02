@@ -155,27 +155,45 @@ pub(super) fn parse(source: &[u8]) -> Result<Manifest, &'static str> {
 }
 
 fn check_json_shapes(source: &[u8]) -> Check {
-    use serde_json::Value;
+    use serde_json::value::RawValue;
 
-    let input: Value = serde_json::from_slice(source).map_err(|_| "harness.invalid_manifest")?;
-    if !input.is_object()
-        || !input["schema"].is_string()
-        || !input["sourceState"].is_string()
-        || !input["driver"].is_object()
-        || !input["ruleModules"]
-            .as_array()
-            .is_some_and(|modules| modules.iter().all(Value::is_object))
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Shapes<'a> {
+        #[serde(borrow)]
+        schema: &'a RawValue,
+        #[serde(borrow)]
+        source_state: &'a RawValue,
+        #[serde(borrow)]
+        driver: &'a RawValue,
+        #[serde(borrow)]
+        rule_modules: Vec<&'a RawValue>,
+        #[serde(borrow)]
+        quality_bindings: UniqueMap<UniqueMap<&'a RawValue>>,
+        #[serde(borrow)]
+        agent_quality_bindings: UniqueMap<UniqueMap<&'a RawValue>>,
+    }
+
+    if !source.trim_ascii_start().starts_with(b"{") {
+        return Err("harness.invalid_manifest");
+    }
+    let shape: Shapes<'_> =
+        serde_json::from_slice(source).map_err(|_| "harness.invalid_manifest")?;
+    if !shape.schema.get().starts_with('"')
+        || !shape.source_state.get().starts_with('"')
+        || !shape.driver.get().starts_with('{')
+        || !shape
+            .rule_modules
+            .iter()
+            .all(|entry| entry.get().starts_with('{'))
     {
         return Err("harness.invalid_manifest");
     }
-    for field in ["qualityBindings", "agentQualityBindings"] {
-        if !input[field].as_object().is_some_and(|owners| {
-            owners.values().all(|modes| {
-                modes
-                    .as_object()
-                    .is_some_and(|entries| entries.values().all(Value::is_string))
-            })
-        }) {
+    for owners in [&shape.quality_bindings, &shape.agent_quality_bindings] {
+        if owners
+            .values()
+            .any(|bindings| bindings.values().any(|mode| !mode.get().starts_with('"')))
+        {
             return Err("harness.invalid_manifest");
         }
     }
