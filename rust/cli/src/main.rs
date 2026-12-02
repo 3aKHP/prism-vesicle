@@ -11,10 +11,11 @@ use vesicle_session::InspectError;
 
 mod candidate_recovery;
 mod harness_inventory;
+mod harness_lifecycle;
 mod session_inspection;
 
 const CONFIG_USAGE: &str = "Usage: vesicle-rust-dev config path | show <providers|env|permissions|mcp|quality|settings|preferences> | validate | env-set-empty KEY | env-set-proxy URL | env-remove KEY";
-const HELP: &str = "vesicle-rust-dev — Rust development entry\n\nUsage: vesicle-rust-dev [--help | --version]\n       vesicle-rust-dev config path\n       vesicle-rust-dev config show <providers|env|permissions|mcp|quality|settings|preferences>\n       vesicle-rust-dev config validate\n       vesicle-rust-dev config env-set-empty KEY | env-set-proxy URL | env-remove KEY\n       vesicle-rust-dev assets verify-inventory DIRECTORY [--bundled]\n       vesicle-rust-dev inspect-session FILE [--head UUID]\n       vesicle-rust-dev verify-attachments PROJECT FILE [--head UUID]\n\n       vesicle-rust-dev restore-candidate SOURCE FIXTURE_COPY HEAD [--stage-only]\n\nSession inspection is read-only. Restore applies to a separate candidate fixture copy.\nThis prototype has no interactive or provider runtime yet.\nUse the existing vesicle command for supported workflows.\n";
+const HELP: &str = "vesicle-rust-dev — Rust development entry\n\nUsage: vesicle-rust-dev [--help | --version]\n       vesicle-rust-dev config path\n       vesicle-rust-dev config show <providers|env|permissions|mcp|quality|settings|preferences>\n       vesicle-rust-dev config validate\n       vesicle-rust-dev config env-set-empty KEY | env-set-proxy URL | env-remove KEY\n       vesicle-rust-dev assets verify-inventory DIRECTORY [--bundled]\n       vesicle-rust-dev assets verify DIRECTORY | install DIRECTORY | use ID@VERSION\n       vesicle-rust-dev assets status | rollback | init [--global]\n       vesicle-rust-dev assets materialize assets/PATH [--global]\n       vesicle-rust-dev inspect-session FILE [--head UUID]\n       vesicle-rust-dev verify-attachments PROJECT FILE [--head UUID]\n\n       vesicle-rust-dev restore-candidate SOURCE FIXTURE_COPY HEAD [--stage-only]\n\nSession inspection is read-only. Restore applies to a separate candidate fixture copy.\nThis prototype has no interactive or provider runtime yet.\nUse the existing vesicle command for supported workflows.\n";
 const VERSION: &str = concat!("vesicle-rust-dev ", env!("CARGO_PKG_VERSION"), "\n");
 
 fn config(args: &[OsString]) -> Option<Result<String, ConfigError>> {
@@ -70,6 +71,37 @@ fn main() -> ExitCode {
             if command == "assets" && action == "verify-inventory" && flag == "--bundled" =>
         {
             harness_inventory::verify(root, true)
+        }
+        [command, action, source] if command == "assets" && action == "verify" => {
+            harness_lifecycle::verify(source)
+        }
+        [command, action, source] if command == "assets" && action == "install" => {
+            harness_lifecycle::install(source)
+        }
+        [command, action, reference] if command == "assets" && action == "use" => {
+            harness_lifecycle::activate(reference)
+        }
+        [command, action] if command == "assets" && action == "rollback" => {
+            harness_lifecycle::rollback()
+        }
+        [command, action] if command == "assets" && action == "status" => {
+            harness_lifecycle::status()
+        }
+        [command, action] if command == "assets" && action == "init" => {
+            harness_lifecycle::materialize(std::ffi::OsStr::new("assets"), false)
+        }
+        [command, action, flag]
+            if command == "assets" && action == "init" && flag == "--global" =>
+        {
+            harness_lifecycle::materialize(std::ffi::OsStr::new("assets"), true)
+        }
+        [command, action, path] if command == "assets" && action == "materialize" => {
+            harness_lifecycle::materialize(path, false)
+        }
+        [command, action, path, flag]
+            if command == "assets" && action == "materialize" && flag == "--global" =>
+        {
+            harness_lifecycle::materialize(path, true)
         }
         [command, path] if command == "inspect-session" => session_inspection::read(path, None),
         [command, path, flag, head]
