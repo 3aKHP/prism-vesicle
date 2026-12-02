@@ -8,6 +8,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ### Added
 
+- **Rust configuration editing.** The development CLI adds `config set`, `config unset`, and structured provider, model, and MCP entry management. Edits preserve unrelated YAML and secret slots, and validate staged configuration before publication.
+
 - **Rust configuration validation.** The development CLI reports a result for each of the seven configuration files, including MCP environment references and project preference schema checks.
 
 - **Rust provider configuration reader.** The development runtime validates provider registry fields, profile combinations and model budgets. Native `config show` also reads the six named configuration files at their existing user or project paths.

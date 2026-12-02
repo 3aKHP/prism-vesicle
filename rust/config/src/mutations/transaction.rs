@@ -1,0 +1,149 @@
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
+
+use crate::{
+    ConfigError, Dotenv,
+    files::{lock_directory, parent, publish_staged, read_text, remove_text, stage_text},
+};
+
+pub(super) struct EditTarget {
+    pub path: String,
+    original: Option<String>,
+    directory: PathBuf,
+}
+
+impl EditTarget {
+    pub fn source(&self) -> Option<&str> {
+        self.original.as_deref()
+    }
+
+    pub fn remove(&self) -> Result<(), ConfigError> {
+        remove_text(
+            Path::new(&self.path),
+            self.source().ok_or("config.changed")?,
+        )
+    }
+
+    fn stage(&self, candidate: &str, secret: bool) -> Result<tempfile::NamedTempFile, ConfigError> {
+        stage_text(&self.directory, candidate, secret)
+    }
+
+    fn publish(&self, staged: tempfile::NamedTempFile) -> Result<(), ConfigError> {
+        publish_staged(Path::new(&self.path), self.source(), staged)
+    }
+}
+
+pub(super) struct EditTransaction {
+    pub config: EditTarget,
+    pub environment: EditTarget,
+    _locks: Vec<fs::File>,
+}
+
+impl EditTransaction {
+    pub fn open(path: String, env_path: String) -> Result<Self, ConfigError> {
+        let mut config = target(path)?;
+        let mut environment = target(env_path)?;
+        if config.directory == environment.directory
+            && same_file_name(Path::new(&config.path), Path::new(&environment.path))
+        {
+            return Err("config.overlapping_paths".into());
+        }
+        let mut directories = vec![config.directory.clone(), environment.directory.clone()];
+        directories.sort();
+        directories.dedup();
+        let locks = directories
+            .iter()
+            .map(|directory| lock_directory(directory))
+            .collect::<Result<_, _>>()?;
+        config.original = read_text(Path::new(&config.path))?;
+        environment.original = read_text(Path::new(&environment.path))?;
+        Ok(Self {
+            config,
+            environment,
+            _locks: locks,
+        })
+    }
+
+    pub fn environment(&self) -> Result<Dotenv, ConfigError> {
+        Dotenv::parse(self.environment.source().unwrap_or_default())
+    }
+
+    pub fn with_slots(&self, keys: &[&str]) -> String {
+        let mut candidate = self.environment.source().unwrap_or_default().to_owned();
+        let ending = if candidate
+            .find('\n')
+            .is_some_and(|index| candidate[..index].ends_with('\r'))
+        {
+            "\r\n"
+        } else {
+            "\n"
+        };
+        if !keys.is_empty()
+            && !matches!(candidate.as_str(), "" | "\u{feff}")
+            && !candidate.ends_with('\n')
+        {
+            candidate.push_str(ending);
+        }
+        for key in keys {
+            candidate.push_str(key);
+            candidate.push_str("=\"\"");
+            candidate.push_str(ending);
+        }
+        candidate
+    }
+
+    pub fn publish(&self, config: &str, environment: Option<&str>) -> Result<(), ConfigError> {
+        let config = self.config.stage(config, false)?;
+        let Some(environment) = environment else {
+            return self.config.publish(config);
+        };
+        let env_stage = self.environment.stage(environment, true)?;
+        let rollback = self
+            .environment
+            .source()
+            .map(|source| self.environment.stage(source, true))
+            .transpose()?;
+        if read_text(Path::new(&self.config.path))?.as_deref() != self.config.source() {
+            return Err("config.changed".into());
+        }
+        self.environment.publish(env_stage)?;
+        if let Err(error) = self.config.publish(config) {
+            let target = Path::new(&self.environment.path);
+            let restored = match rollback {
+                Some(staged) => publish_staged(target, Some(environment), staged),
+                None => remove_text(target, environment),
+            };
+            return Err(if restored.is_ok() {
+                error
+            } else {
+                "config.env_rollback_failed".into()
+            });
+        }
+        Ok(())
+    }
+}
+
+fn target(path: String) -> Result<EditTarget, ConfigError> {
+    let directory = parent(Path::new(&path))?;
+    fs::create_dir_all(directory).map_err(|_| "config.create_directory_failed")?;
+    let directory = directory.canonicalize().map_err(|_| "config.read_failed")?;
+    Ok(EditTarget {
+        path,
+        original: None,
+        directory,
+    })
+}
+
+fn same_file_name(a: &Path, b: &Path) -> bool {
+    let (Some(a), Some(b)) = (a.file_name(), b.file_name()) else {
+        return false;
+    };
+    if cfg!(windows) {
+        a.to_string_lossy()
+            .eq_ignore_ascii_case(&b.to_string_lossy())
+    } else {
+        a == b
+    }
+}

@@ -7,7 +7,7 @@ use crate::{
 
 type Fields<'a> = BTreeMap<&'a str, String>;
 
-const SHELLS: [&str; 10] = [
+pub(super) const SHELLS: [&str; 10] = [
     "auto",
     "posix-sh",
     "bash",
@@ -232,6 +232,11 @@ pub(super) fn quality(source: &str) -> Result<String, ConfigError> {
         return Err("config.invalid_quality_timeout".into());
     }
     Ok(format!("mode={mode}"))
+}
+
+pub(super) fn quality_provider(source: &str) -> Result<Option<String>, ConfigError> {
+    quality(source)?;
+    Ok(read_fields(source, true, false)?.remove("providerAlias"))
 }
 
 fn get<'a>(fields: &'a Fields<'_>, key: &str) -> Option<&'a str> {

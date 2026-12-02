@@ -58,6 +58,25 @@ pub(super) fn write_secret(
     expected: Option<&str>,
     updated: &str,
 ) -> Result<(), ConfigError> {
+    publish_text(path, directory, expected, updated, true)
+}
+
+pub(super) fn publish_text(
+    path: &Path,
+    directory: &Path,
+    expected: Option<&str>,
+    updated: &str,
+    secret: bool,
+) -> Result<(), ConfigError> {
+    let staged = stage_text(directory, updated, secret)?;
+    publish_staged(path, expected, staged)
+}
+
+pub(super) fn stage_text(
+    directory: &Path,
+    updated: &str,
+    secret: bool,
+) -> Result<tempfile::NamedTempFile, ConfigError> {
     if updated.len() > FILE_LIMIT {
         return Err("config.file_too_large".into());
     }
@@ -70,13 +89,27 @@ pub(super) fn write_secret(
         use std::os::unix::fs::PermissionsExt;
         staged
             .as_file()
-            .set_permissions(fs::Permissions::from_mode(0o600))
+            .set_permissions(fs::Permissions::from_mode(if secret {
+                0o600
+            } else {
+                0o644
+            }))
             .map_err(|_| "config.stage_failed")?;
     }
+    #[cfg(not(unix))]
+    let _ = secret;
     staged
         .write_all(updated.as_bytes())
         .and_then(|_| staged.as_file().sync_all())
         .map_err(|_| "config.write_failed")?;
+    Ok(staged)
+}
+
+pub(super) fn publish_staged(
+    path: &Path,
+    expected: Option<&str>,
+    staged: tempfile::NamedTempFile,
+) -> Result<(), ConfigError> {
     if read_text(path)?.as_deref() != expected {
         return Err("config.changed".into());
     }
@@ -88,6 +121,13 @@ pub(super) fn write_secret(
             .map_err(|_| "config.publish_failed")?;
     }
     Ok(())
+}
+
+pub(super) fn remove_text(path: &Path, expected: &str) -> Result<(), ConfigError> {
+    if read_text(path)?.as_deref() != Some(expected) {
+        return Err("config.changed".into());
+    }
+    fs::remove_file(path).map_err(|_| "config.publish_failed".into())
 }
 
 pub(super) fn parent(path: &Path) -> Result<&Path, ConfigError> {
