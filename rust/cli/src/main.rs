@@ -5,14 +5,15 @@ use std::process::ExitCode;
 
 use vesicle_config::{
     ConfigError, ConfigView, EnvEdit, edit_environment, show_config, user_directory,
+    validate_configuration,
 };
 use vesicle_session::InspectError;
 
 mod candidate_recovery;
 mod session_inspection;
 
-const CONFIG_USAGE: &str = "Usage: vesicle-rust-dev config path | show <providers|env|permissions|mcp|quality|settings|preferences> | env-set-empty KEY | env-set-proxy URL | env-remove KEY";
-const HELP: &str = "vesicle-rust-dev — Rust development entry\n\nUsage: vesicle-rust-dev [--help | --version]\n       vesicle-rust-dev config path\n       vesicle-rust-dev config show env\n       vesicle-rust-dev config env-set-empty KEY | env-set-proxy URL | env-remove KEY\n       vesicle-rust-dev inspect-session FILE [--head UUID]\n       vesicle-rust-dev verify-attachments PROJECT FILE [--head UUID]\n\n       vesicle-rust-dev restore-candidate SOURCE FIXTURE_COPY HEAD [--stage-only]\n\nSession inspection is read-only. Restore applies to a separate candidate fixture copy.\nThis prototype has no interactive or provider runtime yet.\nUse the existing vesicle command for supported workflows.\n";
+const CONFIG_USAGE: &str = "Usage: vesicle-rust-dev config path | show <providers|env|permissions|mcp|quality|settings|preferences> | validate | env-set-empty KEY | env-set-proxy URL | env-remove KEY";
+const HELP: &str = "vesicle-rust-dev — Rust development entry\n\nUsage: vesicle-rust-dev [--help | --version]\n       vesicle-rust-dev config path\n       vesicle-rust-dev config show <providers|env|permissions|mcp|quality|settings|preferences>\n       vesicle-rust-dev config validate\n       vesicle-rust-dev config env-set-empty KEY | env-set-proxy URL | env-remove KEY\n       vesicle-rust-dev inspect-session FILE [--head UUID]\n       vesicle-rust-dev verify-attachments PROJECT FILE [--head UUID]\n\n       vesicle-rust-dev restore-candidate SOURCE FIXTURE_COPY HEAD [--stage-only]\n\nSession inspection is read-only. Restore applies to a separate candidate fixture copy.\nThis prototype has no interactive or provider runtime yet.\nUse the existing vesicle command for supported workflows.\n";
 const VERSION: &str = concat!("vesicle-rust-dev ", env!("CARGO_PKG_VERSION"), "\n");
 
 fn config(args: &[OsString]) -> Option<Result<String, ConfigError>> {
@@ -44,6 +45,9 @@ fn config(args: &[OsString]) -> Option<Result<String, ConfigError>> {
 
 fn main() -> ExitCode {
     let args: Vec<_> = env::args_os().skip(1).collect();
+    if matches!(args.as_slice(), [command, action] if command == "config" && action == "validate") {
+        return run_validation();
+    }
     let output = match args.as_slice() {
         [] => Ok(HELP.to_owned()),
         [arg] if arg == "--help" || arg == "-h" => Ok(HELP.to_owned()),
@@ -106,5 +110,28 @@ fn main() -> ExitCode {
     match io::stdout().lock().write_all(output.as_bytes()) {
         Ok(()) => ExitCode::SUCCESS,
         Err(_) => ExitCode::FAILURE,
+    }
+}
+
+fn run_validation() -> ExitCode {
+    let validation = match validate_configuration() {
+        Ok(validation) => validation,
+        Err(error) => {
+            let _ = writeln!(
+                io::stderr(),
+                "{}",
+                serde_json::json!({"error": error.code, "line": error.line})
+            );
+            return ExitCode::FAILURE;
+        }
+    };
+    let mut stdout = io::stdout().lock();
+    if serde_json::to_writer_pretty(&mut stdout, &validation).is_err()
+        || writeln!(stdout).is_err()
+        || !validation.ok
+    {
+        ExitCode::FAILURE
+    } else {
+        ExitCode::SUCCESS
     }
 }

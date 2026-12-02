@@ -57,10 +57,14 @@ impl<'a> Entry<'a> {
 }
 
 pub(super) fn field(text: &str) -> Option<(&str, String)> {
+    yaml_field(text).filter(|(_, value)| !value.is_empty())
+}
+
+pub(super) fn yaml_field(text: &str) -> Option<(&str, String)> {
     let (key, value) = text.split_once(':')?;
     let key = key.trim_matches(config_space);
     let value = unquote(value.trim_matches(config_space));
-    (!key.is_empty() && !value.is_empty()).then_some((key, value))
+    (!key.is_empty()).then_some((key, value))
 }
 
 pub(super) fn entries<'a>(

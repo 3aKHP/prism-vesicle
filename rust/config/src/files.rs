@@ -6,7 +6,7 @@ use std::{
 
 use crate::ConfigError;
 
-const FILE_LIMIT: usize = 4 * 1024 * 1024;
+pub(super) const FILE_LIMIT: usize = 4 * 1024 * 1024;
 
 pub(super) fn read_text(path: &Path) -> Result<Option<String>, ConfigError> {
     let metadata = match fs::metadata(path) {

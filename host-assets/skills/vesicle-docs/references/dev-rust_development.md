@@ -20,6 +20,8 @@ Build the development CLI and run `bun scripts/smoke/migration/rust-config.ts` t
 
 Rust writers in one configuration directory share an advisory lock. They sync a temporary sibling, check the original contents again, and publish the new file by atomic replacement. A newly created secret file has owner-only permissions on Unix. The native comparison exercises equivalent TypeScript results and CRLF preservation. The Linux lane also injects a size-limit failure during staging and verifies that the original remains byte-for-byte intact.
 
+`config validate` emits a JSON result for each of the seven supported files and exits 1 if any file is invalid. The native reader checks MCP server and profile fields and resolves environment references in memory. The report includes a server count and bounded error codes. It makes no service requests.
+
 `config show <providers|permissions|mcp|quality|settings|preferences>` displays the explicitly selected source file, using its user-level override or the project preference path. The provider registry reader validates the same fields, profile/transport pairing, model selection and auto-compaction budget as the TypeScript runtime. Resolved configuration borrows a provider profile and model from the registry. It obtains credentials separately, using a matching key from the user `.env` even when that slot is empty, with the process environment as fallback.
 
 ### Supported inspection subset

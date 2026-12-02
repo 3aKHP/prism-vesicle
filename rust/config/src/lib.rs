@@ -1,15 +1,20 @@
 mod dotenv;
 mod editing;
 mod files;
+mod flat;
+mod mcp;
 mod paths;
 mod providers;
 mod source;
+mod validate;
 mod views;
 
 pub use dotenv::{Dotenv, show_environment};
 pub use editing::{EnvEdit, EnvEditResult, edit_environment};
+pub use mcp::{McpRegistry, McpServer};
 pub use paths::user_directory;
 pub use providers::{ProviderConfig, ProviderModel, ProviderProfile, ProviderRegistry};
+pub use validate::{ValidationReport, validate_configuration};
 pub use views::{ConfigView, show_config};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
