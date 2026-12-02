@@ -3,13 +3,15 @@ use std::ffi::OsString;
 use std::io::{self, Write};
 use std::process::ExitCode;
 
-use vesicle_config::{ConfigError, EnvEdit, edit_environment, show_environment, user_directory};
+use vesicle_config::{
+    ConfigError, ConfigView, EnvEdit, edit_environment, show_config, user_directory,
+};
 use vesicle_session::InspectError;
 
 mod candidate_recovery;
 mod session_inspection;
 
-const CONFIG_USAGE: &str = "Usage: vesicle-rust-dev config path | show env | env-set-empty KEY | env-set-proxy URL | env-remove KEY";
+const CONFIG_USAGE: &str = "Usage: vesicle-rust-dev config path | show <providers|env|permissions|mcp|quality|settings|preferences> | env-set-empty KEY | env-set-proxy URL | env-remove KEY";
 const HELP: &str = "vesicle-rust-dev — Rust development entry\n\nUsage: vesicle-rust-dev [--help | --version]\n       vesicle-rust-dev config path\n       vesicle-rust-dev config show env\n       vesicle-rust-dev config env-set-empty KEY | env-set-proxy URL | env-remove KEY\n       vesicle-rust-dev inspect-session FILE [--head UUID]\n       vesicle-rust-dev verify-attachments PROJECT FILE [--head UUID]\n\n       vesicle-rust-dev restore-candidate SOURCE FIXTURE_COPY HEAD [--stage-only]\n\nSession inspection is read-only. Restore applies to a separate candidate fixture copy.\nThis prototype has no interactive or provider runtime yet.\nUse the existing vesicle command for supported workflows.\n";
 const VERSION: &str = concat!("vesicle-rust-dev ", env!("CARGO_PKG_VERSION"), "\n");
 
@@ -22,8 +24,8 @@ fn config(args: &[OsString]) -> Option<Result<String, ConfigError>> {
                     .map_err(Into::into),
             );
         }
-        [action, target] if action == "show" && target == "env" => {
-            return Some(show_environment());
+        [action, target] if action == "show" => {
+            return Some(show_config(ConfigView::from_target(target.to_str()?)?));
         }
         [action, key] if action == "env-set-empty" => EnvEdit::SetEmpty(key.to_str()?),
         [action, proxy] if action == "env-set-proxy" => EnvEdit::SetProxy(proxy.to_str()?),

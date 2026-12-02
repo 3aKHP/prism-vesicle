@@ -8,6 +8,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ### Added
 
+- **Rust provider configuration reader.** The development runtime validates provider registry fields, profile combinations and model budgets. Native `config show` also reads the six named configuration files at their existing user or project paths.
+
 - **Rust environment configuration.** The development CLI adds `config show env`, `config env-set-empty`, `config env-set-proxy` and `config env-remove` for the user-level `.env`. Edits retain unrelated lines and line endings, and a staged write must succeed before it can replace the original file.
 
 - **Rust configuration path.** The development CLI can resolve the user configuration directory using Vesicle's existing host override precedence without reading configuration or secret files.

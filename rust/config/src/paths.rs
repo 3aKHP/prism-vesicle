@@ -48,6 +48,22 @@ fn provider_sibling(provider: &str, name: &str) -> String {
     default_directory(dirname(provider), name)
 }
 
+pub(super) fn user_file(name: &str, override_key: Option<&str>) -> Result<String, &'static str> {
+    if let Some(key) = override_key
+        && let Some(path) = nonempty_env(key)?
+    {
+        return Ok(path);
+    }
+    Ok(default_directory(&user_directory()?, name))
+}
+
+pub(super) fn mcp_file() -> Result<String, &'static str> {
+    match nonempty_env("VESICLE_MCP_FILE")? {
+        Some(path) => Ok(path),
+        None => Ok(provider_sibling(&provider_file()?, "mcp.yaml")),
+    }
+}
+
 // Only platform defaults are joined and normalized. Explicit directory
 // overrides are returned as given and need not exist.
 fn default_directory(base: &str, relative: &str) -> String {

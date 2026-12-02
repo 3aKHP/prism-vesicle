@@ -184,9 +184,39 @@ try {
     await writeFile(file, nativeContent);
   }
   assert.equal(await readFile(join(cwd, ".env"), "utf8"), 'VESICLE_PROVIDERS_FILE="' + canary + '/providers.yaml"\n');
+  const permissionsPath = join(sandbox, "custom-permissions.yaml");
+  const qualityPath = join(sandbox, "custom-quality.yaml");
+  const preferencesDirectory = join(cwd, ".vesicle");
+  await mkdir(preferencesDirectory);
+  const viewEnv = {
+    ...providerEnv, VESICLE_PERMISSIONS_FILE: permissionsPath, VESICLE_QUALITY_FILE: qualityPath,
+  };
+  for (const [target, path] of [
+    ["providers", provider],
+    ["mcp", join(providerParent, "mcp.yaml")],
+    ["permissions", permissionsPath],
+    ["quality", qualityPath],
+    ["settings", join(providerParent, "settings.yaml")],
+    ["preferences", join(preferencesDirectory, "preferences.yaml")],
+  ]) {
+    const args = ["show", target!];
+    const [nativeMissing, tsMissing] = await Promise.all([
+      capture([binary, "config", ...args], cwd, viewEnv), capture([...tsConfig, ...args], cwd, viewEnv),
+    ]);
+    assert.deepEqual(nativeMissing, tsMissing, target);
+    assert.match(nativeMissing.stdout, /not configured/);
+    const raw = '# retain comment\r\nsample: "用户配置"\r\n';
+    await writeFile(path!, raw);
+    const [native, ref] = await Promise.all([
+      capture([binary, "config", ...args], cwd, viewEnv), capture([...tsConfig, ...args], cwd, viewEnv),
+    ]);
+    assert.deepEqual(native, ref, target);
+    assert.equal(native.exit, 0);
+    assert.equal(await readFile(path!, "utf8"), raw);
+  }
   console.log(JSON.stringify({
     matched: cases.map(([scenario]) => scenario), invalidArgumentsRejected: true, fixtureUnchanged: true,
-    sanitizedEnvironment: "passed", secretSlotEdits: "passed",
+    sanitizedEnvironment: "passed", secretSlotEdits: "passed", configViews: "passed",
     injectedWriteFailure: process.platform === "linux" ? "passed" : "unavailable",
   }));
 } finally {

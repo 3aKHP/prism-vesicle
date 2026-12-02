@@ -2,10 +2,15 @@ mod dotenv;
 mod editing;
 mod files;
 mod paths;
+mod providers;
+mod source;
+mod views;
 
 pub use dotenv::{Dotenv, show_environment};
 pub use editing::{EnvEdit, EnvEditResult, edit_environment};
 pub use paths::user_directory;
+pub use providers::{ProviderConfig, ProviderModel, ProviderProfile, ProviderRegistry};
+pub use views::{ConfigView, show_config};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ConfigError {
