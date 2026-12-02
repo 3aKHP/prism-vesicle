@@ -112,6 +112,27 @@ try {
   assert.match(nativeView.stdout, /EMPTY=<empty>/);
   assert.equal(await readFile(file, "utf8"), view);
 
+  await writeFile(file, "VESICLE_PROVIDER_PROXY=synthetic-private-token:rest\n");
+  const invalidProxy = await runNative("show", "env");
+  assert.equal(invalidProxy.exit, 0);
+  assert.match(invalidProxy.stdout, /VESICLE_PROVIDER_PROXY=<invalid-url>/);
+  assert(!invalidProxy.stdout.includes("synthetic-private-token"));
+
+  await writeFile(file, "\uFEFFBOM_KEY=bom-fixture\r\n# retained\r\n");
+  const bomView = await runNative("show", "env");
+  assert.deepEqual(bomView, await runReference("show", "env"));
+  assert.match(bomView.stdout, /BOM_KEY=<set>/);
+  const noOpBefore = await treeManifest(providerParent);
+  assert.equal((await runNative("env-remove", "ABSENT_KEY")).exit, 0);
+  assert.deepEqual(await treeManifest(providerParent), noOpBefore);
+  const removeBomKey = await runNative("env-remove", "BOM_KEY");
+  assert.equal(removeBomKey.exit, 0, removeBomKey.stderr);
+  assert.equal(JSON.parse(removeBomKey.stdout).restartRequired, true);
+  assert.equal(await readFile(file, "utf8"), "\uFEFF# retained\r\n");
+  const addBomKey = await runNative("env-set-empty", "BOM_SLOT");
+  assert.equal(addBomKey.exit, 0, addBomKey.stderr);
+  assert.equal(await readFile(file, "utf8"), '\uFEFF# retained\r\nBOM_SLOT=""\r\n');
+
   const original = "# existing note\r\nEXISTING=pretend-value\r\nexport REMOVE_ME=former-value\r\n";
   await writeFile(file, original);
   for (const [args, expected] of [

@@ -5,7 +5,7 @@ use url::Url;
 
 use crate::{
     ConfigError, Dotenv,
-    dotenv::{PROXY_KEY, proxy_description, valid_key},
+    dotenv::{PROXY_KEY, config_space, proxy_description, valid_key},
     files::{lock_directory, parent, read_text, write_secret},
     paths::environment_file,
 };
@@ -49,8 +49,12 @@ pub fn edit_environment(edit: EnvEdit<'_>) -> Result<EnvEditResult<'_>, ConfigEr
     let path = environment_file()?;
     let target = Path::new(&path);
     let directory = parent(target)?;
-    if updated_value.is_none() && !directory.exists() {
-        return Ok(result(key, path, operation, false, true, None));
+    if updated_value.is_none() {
+        let existing = read_text(target)?;
+        let source = existing.as_deref().unwrap_or_default();
+        if !source.lines().any(|line| assignment_key(line) == Some(key)) {
+            return Ok(result(key, path, operation, false, source.is_empty(), None));
+        }
     }
     let _lock = lock_directory(directory)?;
     let existing = read_text(target)?;
@@ -80,17 +84,18 @@ pub fn edit_environment(edit: EnvEdit<'_>) -> Result<EnvEditResult<'_>, ConfigEr
 }
 
 fn assignment_key(line: &str) -> Option<&str> {
-    let line = line.trim_start();
+    let line = line.trim_start_matches(config_space);
     let line = line
         .strip_prefix("export")
-        .filter(|rest| rest.starts_with(char::is_whitespace))
-        .map_or(line, str::trim_start);
+        .filter(|rest| rest.starts_with(config_space))
+        .map_or(line, |rest| rest.trim_start_matches(config_space));
     let (key, _) = line.split_once('=')?;
-    let key = key.trim_end();
+    let key = key.trim_end_matches(config_space);
     valid_key(key).then_some(key)
 }
 
 fn set_assignment(source: &str, key: &str, value: &str) -> String {
+    let (bom, source) = split_bom(source);
     let scalar = if !value.is_empty()
         && value
             .bytes()
@@ -107,14 +112,14 @@ fn set_assignment(source: &str, key: &str, value: &str) -> String {
         .rposition(|line| assignment_key(line) == Some(key))
     {
         let original = lines[index];
-        let ending = if original.ends_with("\r\n") {
-            "\r\n"
-        } else {
-            "\n"
+        let ending = match (original.ends_with("\r\n"), original.ends_with('\n')) {
+            (true, _) => "\r\n",
+            (_, true) => "\n",
+            _ => "",
         };
         let replacement = format!("{assignment}{ending}");
         lines[index] = &replacement;
-        return lines.concat();
+        return bom.to_owned() + &lines.concat();
     }
     let ending = if source
         .find('\n')
@@ -129,10 +134,11 @@ fn set_assignment(source: &str, key: &str, value: &str) -> String {
     } else {
         ending
     };
-    format!("{source}{separator}{assignment}{ending}")
+    format!("{bom}{source}{separator}{assignment}{ending}")
 }
 
 fn remove_assignments(source: &str, key: &str) -> Option<String> {
+    let (bom, source) = split_bom(source);
     let mut removed = false;
     let updated: String = source
         .split_inclusive('\n')
@@ -142,7 +148,13 @@ fn remove_assignments(source: &str, key: &str) -> Option<String> {
             keep
         })
         .collect();
-    removed.then_some(updated)
+    removed.then(|| bom.to_owned() + &updated)
+}
+
+fn split_bom(source: &str) -> (&str, &str) {
+    source
+        .strip_prefix('\u{feff}')
+        .map_or(("", source), |text| ("\u{feff}", text))
 }
 
 fn result<'a>(

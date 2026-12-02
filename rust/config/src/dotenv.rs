@@ -19,19 +19,24 @@ impl Dotenv {
     pub fn parse(source: &str) -> Result<Self, ConfigError> {
         let mut values = BTreeMap::new();
         for (index, raw) in source.split('\n').enumerate() {
-            let line = without_comment(raw).trim();
+            let line = without_comment(raw).trim_matches(config_space);
             if line.is_empty() {
                 continue;
             }
-            let assignment = line.strip_prefix("export ").map_or(line, str::trim_start);
+            let assignment = line
+                .strip_prefix("export ")
+                .map_or(line, |value| value.trim_start_matches(config_space));
             let (key, value) = assignment
                 .split_once('=')
-                .filter(|(key, _)| valid_key(key.trim()))
+                .filter(|(key, _)| valid_key(key.trim_matches(config_space)))
                 .ok_or(ConfigError {
                     code: "config.invalid_env_assignment",
                     line: Some(index + 1),
                 })?;
-            values.insert(key.trim().to_owned(), unquote(value.trim()));
+            values.insert(
+                key.trim_matches(config_space).to_owned(),
+                unquote(value.trim_matches(config_space)),
+            );
         }
         Ok(Self(values))
     }
@@ -53,6 +58,11 @@ pub(super) fn valid_key(key: &str) -> bool {
         .next()
         .is_some_and(|first| first == b'_' || first.is_ascii_alphabetic())
         && bytes.all(|byte| byte == b'_' || byte.is_ascii_alphanumeric())
+}
+
+pub(super) fn config_space(value: char) -> bool {
+    // ECMAScript trim includes a BOM and excludes Unicode NEL.
+    value == '\u{feff}' || (value.is_whitespace() && value != '\u{0085}')
 }
 
 fn without_comment(line: &str) -> &str {
@@ -100,21 +110,21 @@ pub fn show_environment() -> Result<String, ConfigError> {
     );
     for line in source.split('\n') {
         let line = line.strip_suffix('\r').unwrap_or(line);
-        let trimmed = line.trim();
+        let trimmed = line.trim_matches(config_space);
         if trimmed.is_empty() || (trimmed.starts_with('#') && !trimmed.contains('=')) {
             let _ = writeln!(output, "{line}");
         } else if trimmed.starts_with('#') {
             output.push_str("<comment>\n");
         } else if let Some((key, value)) = trimmed
             .split_once('=')
-            .filter(|(key, _)| valid_key(key.trim()))
+            .filter(|(key, _)| valid_key(key.trim_matches(config_space)))
         {
-            let key = key.trim();
-            let value = value.trim();
+            let key = key.trim_matches(config_space);
+            let value = value.trim_matches(config_space);
             let value = quoted(value, '"')
                 .or_else(|| quoted(value, '\''))
                 .unwrap_or(value)
-                .trim();
+                .trim_matches(config_space);
             let marker = match (key, value.is_empty()) {
                 (_, true) => Cow::Borrowed("<empty>"),
                 (PROXY_KEY, false) => Cow::Owned(proxy_description(value)),
@@ -132,6 +142,9 @@ pub(super) fn proxy_description(value: &str) -> String {
     let Ok(url) = Url::parse(value) else {
         return "<invalid-url>".into();
     };
+    if !matches!(url.scheme(), "http" | "https") || url.host().is_none() {
+        return "<invalid-url>".into();
+    }
     let auth = if url.username().is_empty() && url.password().is_none() {
         ""
     } else {
