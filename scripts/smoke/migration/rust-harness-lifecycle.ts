@@ -156,6 +156,34 @@ try {
   await writeFile(manifestPath, JSON.stringify(manifest));
   failed(await native("verify", source), "harness.invalid_quality_contract");
   assert.equal((await ts("verify", source)).exit, 1);
+  const replaceArtifact = async (name: string, mutate: (document: Record<string, unknown>) => void) => {
+    const relative = "assets/quality/anti-ai-flavor/" + name;
+    const originalArtifact = await readFile(join(installed, relative));
+    const changedArtifact = JSON.parse(originalArtifact.toString());
+    mutate(changedArtifact);
+    const content = JSON.stringify(changedArtifact);
+    await writeFile(join(source, relative), content);
+    manifest.assets[relative] = sha256(content);
+    const marker = JSON.parse(qualityOriginal.toString());
+    marker.artifacts[name] = manifest.assets[relative];
+    const updatedMarker = JSON.stringify(marker);
+    manifest.assets[quality] = sha256(updatedMarker);
+    await writeFile(join(source, quality), updatedMarker);
+    await writeFile(manifestPath, JSON.stringify(manifest));
+    failed(await native("verify", source), "harness.invalid_quality_contract");
+    assert.equal((await ts("verify", source)).exit, 1);
+    await writeFile(join(source, relative), originalArtifact);
+    manifest.assets[relative] = sha256(originalArtifact);
+  };
+  await writeFile(join(source, detectorPath), await readFile(join(installed, detectorPath)));
+  manifest.assets[detectorPath] = sha256(await readFile(join(installed, detectorPath)));
+  await replaceArtifact("schemas/judge-result.schema.json", (document) => { document.required = []; });
+  await replaceArtifact("detector-rules.zh-CN.json", (document) => {
+    const rules = document.rules as Array<{ matcher: { metric?: { patterns?: Array<{ value: string }> } } }>;
+    const pattern = rules.find(rule => rule.matcher.metric?.patterns?.length)?.matcher.metric?.patterns?.[0];
+    assert(pattern);
+    pattern.value = "(?=a)";
+  });
   assert.deepEqual(await treeManifest(installed), original);
   console.log(JSON.stringify({ compatibleVerification: "passed", transactionalInstall: "passed", exactIdentityLock: "passed", immutableManagedPack: "passed", sparseOverlays: "passed" }));
 } finally {
