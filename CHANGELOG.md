@@ -8,6 +8,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ### Added
 
+- **Rust configuration validation.** The development CLI reports a result for each of the seven configuration files, including MCP environment references and project preference schema checks.
+
 - **Rust provider configuration reader.** The development runtime validates provider registry fields, profile combinations and model budgets. Native `config show` also reads the six named configuration files at their existing user or project paths.
 
 - **Rust Harness inventory verification.** The development CLI checks bundled and extracted Harness manifest shapes, referenced assets, the exact file inventory and SHA-256 values. It rejects redirected entries and reports pack identity.

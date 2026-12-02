@@ -235,9 +235,81 @@ try {
       await chmod(preferencesDirectory, 0o755);
     }
   }
+  await writeFile(provider, [
+    "default:", "  provider: sample", "  model: test-model", "providers:", "  sample:",
+    "    protocol: openai-chat-compatible", "    baseUrl: http://127.0.0.1:1",
+    "    apiKeyEnv: SAMPLE_FAKE_KEY", "    models:", "      - test-model", "",
+  ].join("\n"));
+  await writeFile(file, "SAMPLE_FAKE_KEY=fake-value-do-not-print\n");
+  const mcpPath = join(providerParent, "mcp.yaml");
+  const mcpSource = [
+    "enabled: true", "servers:", "  example:",
+    "    url: http://127.0.0.1:1/mcp", "    negotiation: auto", "    timeoutSeconds: 0x1e",
+    `    transport: '"http"'`,
+    "    supportedProtocolVersions: [2026-07-28, 2025-03-26]",
+    "    enabledEngines:", "      - etl", "    headers:",
+    '      Authorization: "Bearer ' + "$" + '{SAMPLE_FAKE_KEY}"', "",
+  ].join("\n");
+  await writeFile(mcpPath, mcpSource);
+  const validPermissions = "version: 1\ndefaultMode: MANUAL\nshellExec: false\nshellInterpreter: auto\n";
+  await writeFile(permissionsPath, validPermissions);
+  await writeFile(qualityPath, "version: 2\nmode: off\n");
+  await writeFile(join(providerParent, "settings.yaml"), "version: 1\nsessionTitle: off\n");
+  await writeFile(join(preferencesDirectory, "preferences.yaml"), "version: 1\ntheme: dark\nmcpOutputPersistence: true\n");
+  const validate = () => Promise.all([
+    capture([binary, "config", "validate"], cwd, viewEnv),
+    capture([...tsConfig, "validate"], cwd, viewEnv),
+  ]);
+  const configBefore = await treeManifest(sandbox);
+  const [validNative, validReference] = await validate();
+  assert.equal(validNative.exit, 0, validNative.stderr);
+  assert.equal(validReference.exit, 0, validReference.stderr);
+  assert.deepEqual(JSON.parse(validNative.stdout), JSON.parse(validReference.stdout));
+  assert(!validNative.stdout.includes("fake-value-do-not-print"));
+  assert.deepEqual(await treeManifest(sandbox), configBefore);
+  await writeFile(permissionsPath, validPermissions.replace("MANUAL", "YOLO"));
+  await writeFile(mcpPath, mcpSource.replace("SAMPLE_FAKE_KEY", "UNSET_SYNTHETIC_MCP_KEY"));
+  const invalidBefore = await treeManifest(sandbox);
+  const [invalidNative, invalidReference] = await validate();
+  for (const result of [invalidNative, invalidReference]) {
+    assert.equal(result.exit, 1);
+    const report = JSON.parse(result.stdout);
+    assert.equal(report.ok, false);
+    assert.equal(report.failedCount, 2);
+    assert.deepEqual(report.results.filter((entry: { ok: boolean }) => !entry.ok).map((entry: { file: string }) => entry.file), ["permissions.yaml", "mcp.yaml"]);
+  }
+  assert(!invalidNative.stdout.includes("fake-value-do-not-print"));
+  assert.deepEqual(await treeManifest(sandbox), invalidBefore);
+  await writeFile(permissionsPath, validPermissions.replace("auto", windows ? "posix-sh" : "cmd"));
+  await writeFile(mcpPath, mcpSource.replace(`    transport: '"http"'`, "    transport: " + "$" + "{SAMPLE_FAKE_KEY}"));
+  const [redacted, invalidTransport] = await validate();
+  assert.equal(redacted.exit, 1);
+  assert.equal(invalidTransport.exit, 1);
+  const rows = JSON.parse(redacted.stdout).results;
+  const referenceRows = JSON.parse(invalidTransport.stdout).results;
+  assert.deepEqual(rows[2], referenceRows[2]);
+  assert.match(rows[2].detail, /runtime unavailable/);
+  assert.match(rows[3].detail, /unsupported_mcp_transport on line 7/);
+  assert(!(redacted.stdout + redacted.stderr).includes("fake-value-do-not-print"));
+  const placeholder = "$" + "{SAMPLE_FAKE_KEY}";
+  await writeFile(file, "SAMPLE_FAKE_KEY=" + "s".repeat(262_144) + "\n");
+  await writeFile(mcpPath, [
+    "servers:", "  example:", "    url: http://127.0.0.1:1/mcp", "    headers:",
+    ...Array.from({ length: 17 }, (_, index) => `      X-Sample-${index}: ${placeholder}`), "",
+  ].join("\n"));
+  const aggregate = await capture([binary, "config", "validate"], cwd, viewEnv);
+  assert.equal(aggregate.exit, 1);
+  assert.match(JSON.parse(aggregate.stdout).results[3].detail, /mcp_expansion_too_large on line/);
+  await writeFile(mcpPath, mcpSource.replace("      - etl", "      - etl\n      - unsupported-engine"));
+  const nested = await capture([binary, "config", "validate"], cwd, viewEnv);
+  assert.match(JSON.parse(nested.stdout).results[3].detail, /unknown_mcp_engine on line 11/);
+  await rm(provider);
+  await writeFile(file, "malformed env\n");
+  const missingProvider = await capture([binary, "config", "validate"], cwd, viewEnv);
+  assert.equal(JSON.parse(missingProvider.stdout).results[0].detail, "config.providers_missing");
   console.log(JSON.stringify({
     matched: cases.map(([scenario]) => scenario), invalidArgumentsRejected: true, fixtureUnchanged: true,
-    sanitizedEnvironment: "passed", secretSlotEdits: "passed", configViews: "passed",
+    sanitizedEnvironment: "passed", secretSlotEdits: "passed", configViews: "passed", configValidation: "passed",
     injectedWriteFailure: process.platform === "linux" ? "passed" : "unavailable",
   }));
 } finally {

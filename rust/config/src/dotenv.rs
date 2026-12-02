@@ -45,6 +45,10 @@ impl Dotenv {
         self.0.get(key).map(String::as_str)
     }
 
+    pub(super) fn count(&self) -> usize {
+        self.0.len()
+    }
+
     pub fn effective_value(&self, key: &str) -> Option<Cow<'_, str>> {
         self.file_value(key)
             .map(Cow::Borrowed)
