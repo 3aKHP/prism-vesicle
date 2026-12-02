@@ -8,6 +8,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ### Added
 
+- **Rust configuration editing.** The development CLI adds `config set`, `config unset`, and structured provider, model, and MCP entry management. Edits preserve unrelated YAML and secret slots, and validate staged configuration before publication.
+
 - **Rust offline Harness lifecycle.** The development CLI verifies pack compatibility and static prompt accounting, installs an extracted pack locally, activates or rolls back the project lock, and materializes effective assets as sparse project or user overrides.
 
 - **Rust configuration validation.** The development CLI reports a result for each of the seven configuration files, including MCP environment references and project preference schema checks.

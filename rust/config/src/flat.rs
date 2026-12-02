@@ -7,7 +7,7 @@ use crate::{
 
 type Fields<'a> = BTreeMap<&'a str, String>;
 
-const SHELLS: [&str; 10] = [
+pub(super) const SHELLS: [&str; 10] = [
     "auto",
     "posix-sh",
     "bash",
@@ -234,6 +234,11 @@ pub(super) fn quality(source: &str) -> Result<String, ConfigError> {
     Ok(format!("mode={mode}"))
 }
 
+pub(super) fn quality_provider(source: &str) -> Result<Option<String>, ConfigError> {
+    quality(source)?;
+    Ok(read_fields(source, true, false)?.remove("providerAlias"))
+}
+
 fn get<'a>(fields: &'a Fields<'_>, key: &str) -> Option<&'a str> {
     fields.get(key).map(String::as_str)
 }
@@ -294,7 +299,7 @@ fn read_fields(source: &str, unique: bool, yaml_quotes: bool) -> Result<Fields<'
     Ok(fields)
 }
 
-fn strip_after_space(line: &str) -> &str {
+pub(super) fn strip_after_space(line: &str) -> &str {
     let mut previous_space = false;
     for (index, ch) in line.char_indices() {
         if ch == '#' && previous_space {

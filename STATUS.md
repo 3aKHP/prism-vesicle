@@ -18,6 +18,8 @@ The native [`config path`](./docs/dev/RUST_DEVELOPMENT.md#configuration-director
 
 The native development CLI can also show a sanitized `.env` view and atomically edit its empty slots, proxy URL, and keys. These commands use the selected provider file's sibling `.env`. See [Rust configuration](./docs/dev/RUST_DEVELOPMENT.md#configuration-directory).
 
+The Rust configuration CLI reads and validates all seven views, updates flat fields, and adds or removes provider, model, and MCP entries while retaining unrelated source lines.
+
 `config show` also covers the provider registry, permissions, MCP, quality, user settings and project preferences. The Rust configuration crate parses provider profiles, validates model constraints and resolves credentials from the user environment separately from the registry.
 
 Native `config validate` reports per-file validation for the registry, environment file, permissions, MCP, quality, settings and project preferences. It validates the MCP configuration locally without connecting to a server.
