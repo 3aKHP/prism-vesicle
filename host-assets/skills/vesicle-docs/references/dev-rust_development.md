@@ -26,6 +26,12 @@ Rust writers in one configuration directory share an advisory lock. They sync a 
 
 The development reader expects a quiescent source tree and verifies a byte snapshot for its callers. It bounds a manifest to 4 MiB, each asset to 64 MiB, and the total verified assets to 256 MiB. Run `bun scripts/smoke/migration/rust-harness-inventory.ts` after building the native CLI to check the bundled and extracted layouts, hash corruption, unlisted or missing files, undeclared bindings, duplicate keys, and redirected paths.
 
+### Offline Harness lifecycle
+
+`assets verify DIRECTORY` checks an extracted pack's inventory, capabilities, Engine and Agent profiles, Driver and Adapter contracts, quality modes, and static prompt ledger. `assets install DIRECTORY` stages a snapshot in the user pack store, verifies the staged copy and publishes the directory without replacing an installed version. `assets use ID@VERSION` verifies the installed pack and atomically records its identity in `.vesicle/assets.lock.json`. `assets status` shows the configured layers and the active baseline. `assets rollback` removes the project lock and selects the bundled baseline.
+
+Asset lookup checks the project override, user override, selected baseline and eligible host extensions in that order. `assets materialize assets/PATH` copies an effective logical file or subtree into a project override. `assets init` initializes the complete effective tree. Add `--global` to create a user override. Existing destinations are preserved. Build the CLI and run `bun scripts/smoke/migration/rust-harness-lifecycle.ts` to compare the offline lifecycle and lock identity with TypeScript and exercise sparse overrides and invalid packs.
+
 ### Supported inspection subset
 
 The JSON result has `schemaVersion: 1`, `mode: "read-only-inspection"`, all normalized `records`, `activeBranch`, `hostPreferences`, additive `hostState`, and `attachmentsVerified: false`. Missing legacy UUIDs become `<sessionId>:legacy:<record-index>`; missing parents follow the preceding record. Candidate markers must point to a content leaf and name its nearest owning user turn. Explicit `--head` selects that record's ancestor chain; the default follows the physical tail. Host engine/provider/model/reasoning/permission preferences instead follow the full physical order, including records outside the selected branch. Reading a recorded permission mode never activates it.

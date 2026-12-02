@@ -2240,9 +2240,12 @@ name = "vesicle-harness"
 version = "2.0.0-dev.1"
 dependencies = [
  "libc",
+ "rustix",
  "serde",
+ "serde-saphyr",
  "serde_json",
  "sha2",
+ "tempfile",
 ]
 
 [[package]]

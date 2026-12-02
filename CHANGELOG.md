@@ -8,6 +8,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ### Added
 
+- **Rust offline Harness lifecycle.** The development CLI verifies pack compatibility and static prompt accounting, installs an extracted pack locally, activates or rolls back the project lock, and materializes effective assets as sparse project or user overrides.
+
 - **Rust Harness inventory verification.** The development CLI checks bundled and extracted Harness manifest shapes, referenced assets, the exact file inventory and SHA-256 values. It rejects redirected entries and reports pack identity.
 
 - **Rust environment configuration.** The development CLI adds `config show env`, `config env-set-empty`, `config env-set-proxy` and `config env-remove` for the user-level `.env`. Edits retain unrelated lines and line endings, and a staged write must succeed before it can replace the original file.

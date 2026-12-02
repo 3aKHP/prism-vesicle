@@ -1,4 +1,15 @@
+mod ledger;
+mod lifecycle;
 mod manifest;
+mod overlays;
+mod profile;
+
+pub use lifecycle::{
+    PackIdentity, Selection, activate_pack, bundled_root, install_pack, load_selection,
+    rollback_pack,
+};
+pub use overlays::{Asset, AssetSource, AssetStack, LayerStatus};
+pub use profile::{AgentProfile, EngineProfile, VerifiedPack, parse_engine_profile, verify_pack};
 
 use std::{
     collections::BTreeMap,
@@ -20,6 +31,43 @@ const DEPTH_LIMIT: usize = 128;
 pub enum Layout {
     Bundled,
     Managed,
+}
+
+fn publish_directory(
+    stage: &Path,
+    target: &Path,
+    conflict: &'static str,
+    failed: &'static str,
+) -> Result<(), &'static str> {
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "android",
+        target_vendor = "apple",
+        target_os = "redox"
+    ))]
+    let result = rustix::fs::renameat_with(
+        rustix::fs::CWD,
+        stage,
+        rustix::fs::CWD,
+        target,
+        rustix::fs::RenameFlags::NOREPLACE,
+    )
+    .map_err(std::io::Error::from);
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "android",
+        target_vendor = "apple",
+        target_os = "redox"
+    )))]
+    let result = fs::rename(stage, target);
+    result.map_err(|error| {
+        if error.kind() == std::io::ErrorKind::AlreadyExists || fs::symlink_metadata(target).is_ok()
+        {
+            conflict
+        } else {
+            failed
+        }
+    })
 }
 
 /// A byte-verified snapshot. Consumers can read the verified bytes without
