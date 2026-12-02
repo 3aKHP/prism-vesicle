@@ -453,11 +453,94 @@ fn pattern(value: &Value, nonempty_match: bool) -> Result<(), &'static str> {
         no_opt: true,
         ..Flags::from(flags)
     };
-    let compiled = Regex::with_flags(source, flags).map_err(|_| INVALID)?;
-    if nonempty_match && compiled.find("").is_some() {
-        return Err(INVALID);
+    Regex::with_flags(source, flags).map_err(|_| INVALID)?;
+    if nonempty_match {
+        let consuming = without_lookarounds(source)?;
+        let hir = regex_syntax::ParserBuilder::new()
+            .nest_limit(64)
+            .build()
+            .parse(&consuming)
+            .map_err(|_| INVALID)?;
+        if hir.properties().minimum_len().is_none_or(|len| len == 0)
+            || nested_repetition(&hir, false)
+        {
+            return Err(INVALID);
+        }
     }
     Ok(())
+}
+
+fn without_lookarounds(source: &str) -> Result<String, &'static str> {
+    let bytes = source.as_bytes();
+    let mut output = Vec::new();
+    let mut index = 0;
+    let mut in_set = false;
+    while index < bytes.len() {
+        if bytes[index] == b'\\' {
+            output.extend_from_slice(bytes.get(index..index + 2).ok_or(INVALID)?);
+            index += 2;
+            continue;
+        }
+        let tail = &bytes[index..];
+        if !in_set
+            && [b"(?=".as_slice(), b"(?!", b"(?<=", b"(?<!"]
+                .iter()
+                .any(|head| tail.starts_with(head))
+        {
+            index += lookaround_end(tail)?;
+            output.extend_from_slice(b"(?:)");
+            continue;
+        }
+        match bytes[index] {
+            b'[' => in_set = true,
+            b']' => in_set = false,
+            _ => {}
+        }
+        output.push(bytes[index]);
+        index += 1;
+    }
+    String::from_utf8(output).map_err(|_| INVALID)
+}
+
+fn lookaround_end(tail: &[u8]) -> Result<usize, &'static str> {
+    let mut groups = 0;
+    let mut escaped = false;
+    let mut in_set = false;
+    for (index, byte) in tail.iter().copied().enumerate() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match byte {
+            b'\\' => escaped = true,
+            b'[' => in_set = true,
+            b']' => in_set = false,
+            b'(' if !in_set => groups += 1,
+            b')' if !in_set => {
+                groups -= 1;
+                if groups == 0 {
+                    return Ok(index + 1);
+                }
+            }
+            _ => {}
+        }
+    }
+    Err(INVALID)
+}
+
+fn nested_repetition(expression: &regex_syntax::hir::Hir, quantified: bool) -> bool {
+    use regex_syntax::hir::HirKind;
+    match expression.kind() {
+        HirKind::Repetition(repetition) => {
+            (quantified && repetition.max != Some(0))
+                || nested_repetition(&repetition.sub, repetition.max.is_none_or(|max| max > 1))
+        }
+        HirKind::Capture(group) => nested_repetition(&group.sub, quantified),
+        HirKind::Concat(parts) | HirKind::Alternation(parts) => {
+            parts.iter().any(|part| nested_repetition(part, quantified))
+        }
+        _ => false,
+    }
 }
 
 fn bounded_metric_pattern(pattern: &str) -> Result<(), &'static str> {
@@ -527,31 +610,145 @@ fn check_schema(name: &str, title: &str, schema: &Value) -> Result<(), &'static 
     {
         return Err(INVALID);
     }
+    let valid = match name {
+        "judge-rules" => judge_rules_schema(schema),
+        "judge-result" => judge_result_schema(schema),
+        "semantic-rewrite-policy" => rewrite_schema(schema),
+        _ => true,
+    };
+    if valid { Ok(()) } else { Err(INVALID) }
+}
+
+fn required(node: &Value, keys: &[&str]) -> bool {
+    strings(&node["required"]).is_some_and(|actual| actual == keys.iter().copied().collect())
+}
+
+fn object_schema(node: &Value) -> bool {
+    node["type"] == "object" && node["additionalProperties"] == false
+}
+
+fn judge_rules_schema(schema: &Value) -> bool {
     let properties = &schema["properties"];
-    match name {
-        "judge-rules"
-            if properties["schema"]["const"] != "judge-rules/v1"
-                || properties["rules"]["items"]["properties"]["evidence"]["properties"]["maxCodePoints"]
-                    ["maximum"]
-                    != 512 =>
-        {
-            Err(INVALID)
-        }
-        "judge-result"
-            if properties["schema"]["const"] != "quality-judge-result/v1"
-                || strings(&properties["verdict"]["enum"])
-                    != Some(BTreeSet::from(["pass", "rewrite"])) =>
-        {
-            Err(INVALID)
-        }
-        "semantic-rewrite-policy"
-            if properties["schema"]["const"] != "quality-semantic-rewrite-policy/v1"
-                || properties["policyVersion"]["const"] != "quality-policy/v2" =>
-        {
-            Err(INVALID)
-        }
-        _ => Ok(()),
-    }
+    let rules = &properties["rules"];
+    let item = &rules["items"];
+    let evidence = &item["properties"]["evidence"];
+    required(schema, &["schema", "module", "language", "rules"])
+        && properties["schema"]["const"] == "judge-rules/v1"
+        && rules["type"] == "array"
+        && rules["minItems"] == 1
+        && object_schema(item)
+        && required(
+            item,
+            &[
+                "id", "title", "severity", "maturity", "targets", "source", "evidence",
+            ],
+        )
+        && object_schema(evidence)
+        && required(evidence, &["mode", "minCodePoints", "maxCodePoints"])
+        && evidence["properties"]["mode"]["const"] == "exact-substring"
+        && evidence["properties"]["maxCodePoints"]["maximum"] == 512
+}
+
+fn judge_result_schema(schema: &Value) -> bool {
+    let properties = &schema["properties"];
+    let findings = &properties["findings"];
+    let item = &findings["items"];
+    let fields = &item["properties"];
+    required(schema, &["schema", "verdict", "confidence", "findings"])
+        && properties["schema"]["const"] == "quality-judge-result/v1"
+        && strings(&properties["verdict"]["enum"]) == Some(BTreeSet::from(["pass", "rewrite"]))
+        && findings["type"] == "array"
+        && object_schema(item)
+        && required(
+            item,
+            &[
+                "ruleId",
+                "evidence",
+                "confidence",
+                "explanation",
+                "rewriteInstruction",
+            ],
+        )
+        && fields["evidence"]["maxLength"] == 240
+        && fields["explanation"]["maxLength"] == 500
+        && fields["rewriteInstruction"]["maxLength"] == 500
+}
+
+fn rewrite_schema(schema: &Value) -> bool {
+    let properties = &schema["properties"];
+    let types = &properties["targetTypes"];
+    let ids = &properties["blockingRuleIds"];
+    let thresholds = &properties["minimumConfidenceByRule"];
+    let confidence = &thresholds["additionalProperties"];
+    let scopes = &properties["modelScopes"];
+    let scope = &scopes["items"];
+    let fields = &scope["properties"];
+    let calibration = &properties["calibration"];
+    let metadata = &calibration["properties"];
+    let list = |value: &Value| value["type"] == "array" && value["minItems"] == 1;
+    let lower = "^[a-z0-9]+(?:-[a-z0-9]+)*$";
+    let digest = "^[a-f0-9]{64}$";
+    required(
+        schema,
+        &[
+            "schema",
+            "module",
+            "policyVersion",
+            "activation",
+            "targetTypes",
+            "blockingRuleIds",
+            "minimumConfidenceByRule",
+            "modelScopes",
+            "onUnknownModel",
+            "onInconclusive",
+            "multiTargetAction",
+            "calibration",
+        ],
+    ) && properties["schema"]["const"] == "quality-semantic-rewrite-policy/v1"
+        && properties["module"]["const"] == "anti-ai-flavor"
+        && properties["policyVersion"]["const"] == "quality-policy/v2"
+        && strings(&properties["activation"]["enum"])
+            == Some(BTreeSet::from(["active", "inactive"]))
+        && list(types)
+        && types["uniqueItems"] == true
+        && strings(&types["items"]["enum"]) == Some(BTreeSet::from(["runtime.prose"]))
+        && list(ids)
+        && ids["uniqueItems"] == true
+        && ids["items"]["type"] == "string"
+        && ids["items"]["pattern"] == lower
+        && thresholds["type"] == "object"
+        && thresholds["minProperties"] == 1
+        && thresholds["propertyNames"]["pattern"] == lower
+        && confidence["type"] == "number"
+        && confidence["minimum"] == 0
+        && confidence["maximum"] == 1
+        && properties["onUnknownModel"]["const"] == "observe"
+        && properties["onInconclusive"]["const"] == "observe"
+        && strings(&properties["multiTargetAction"]["enum"])
+            == Some(BTreeSet::from(["inconclusive", "rewrite-with-warning"]))
+        && list(scopes)
+        && object_schema(scope)
+        && required(scope, &["protocol", "modelFamily", "modelIds"])
+        && strings(&fields["protocol"]["enum"])
+            == Some(BTreeSet::from([
+                "openai-chat-compatible",
+                "anthropic-messages",
+                "gemini-generate-content",
+            ]))
+        && fields["modelFamily"]["type"] == "string"
+        && fields["modelFamily"]["minLength"] == 1
+        && list(&fields["modelIds"])
+        && fields["modelIds"]["uniqueItems"] == true
+        && object_schema(calibration)
+        && required(
+            calibration,
+            &["corpusSha256", "reportSha256", "thresholdVersion"],
+        )
+        && ["corpusSha256", "reportSha256"]
+            .iter()
+            .all(|key| metadata[*key]["type"] == "string" && metadata[*key]["pattern"] == digest)
+        && metadata["thresholdVersion"]["type"] == "string"
+        && metadata["thresholdVersion"]["minLength"] == 1
 }
 
 fn rewrite(policy: &Value, rules: &BTreeMap<String, bool>) -> Result<(), &'static str> {
