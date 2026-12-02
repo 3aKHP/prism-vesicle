@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 
 use serde::Deserialize;
+use serde_json::Value;
 
 use crate::{AgentProfile, EngineProfile, Inventory, UniqueMap, profile::ENGINES};
 
@@ -51,6 +52,7 @@ pub(super) fn verified_ledger(
     agents: &BTreeMap<String, AgentProfile>,
 ) -> Result<(), &'static str> {
     let source = inventory.asset(LEDGER_PATH).ok_or(INVALID)?;
+    require_objects(source)?;
     let ledger: Ledger = serde_json::from_slice(source).map_err(|_| INVALID)?;
     if ledger.schema != "prism-static-prompt-asset-ledger/v1"
         || ledger.measurement.scope != "raw-static-harness-prompt-assets"
@@ -63,7 +65,7 @@ pub(super) fn verified_ledger(
     {
         return Err(INVALID);
     }
-    let engine_entries = ENGINES.into_iter().map(|id| {
+    let engine_entries = ENGINES.into_iter().map(|id| -> Result<_, &'static str> {
         Ok((
             ledger.engines.get(id).ok_or(INVALID)?,
             &engines.get(id).ok_or(INVALID)?.system_prompt,
@@ -115,6 +117,26 @@ pub(super) fn verified_ledger(
         }
         if used != (entry.used_characters, entry.used_bytes) {
             return Err(INVALID);
+        }
+    }
+    Ok(())
+}
+
+fn require_objects(source: &[u8]) -> Result<(), &'static str> {
+    let value: Value = serde_json::from_slice(source).map_err(|_| INVALID)?;
+    if !value.is_object() || !value["measurement"].is_object() {
+        return Err(INVALID);
+    }
+    for group in ["engines", "agents"] {
+        let entries = value[group].as_object().ok_or(INVALID)?;
+        for entry in entries.values() {
+            if !entry.is_object()
+                || !entry["sections"]
+                    .as_array()
+                    .is_some_and(|parts| parts.iter().all(Value::is_object))
+            {
+                return Err(INVALID);
+            }
         }
     }
     Ok(())

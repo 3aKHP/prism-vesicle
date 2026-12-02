@@ -1,6 +1,6 @@
 use std::{
     env,
-    fs::{self, File},
+    fs::{self, File, OpenOptions},
     io::{self, Write},
     path::{Path, PathBuf},
 };
@@ -118,6 +118,7 @@ pub fn install_pack(
         .tempdir_in(family)
         .map_err(|_| "harness.stage_failed")?;
     let inventory = pack.inventory();
+    let asset_count = inventory.manifest().assets.len();
     write_new(
         &staging.path().join("manifest.json"),
         inventory.manifest_source(),
@@ -131,6 +132,7 @@ pub fn install_pack(
             inventory.asset(asset).ok_or("harness.missing_assets")?,
         )?;
     }
+    drop(pack);
     let staged = verify_pack(staging.path(), Layout::Managed)?;
     if PackIdentity::of(&staged) != identity {
         return Err("harness.staged_identity_mismatch");
@@ -141,7 +143,7 @@ pub fn install_pack(
         "harness.already_installed",
         "harness.install_failed",
     )?;
-    Ok((identity, inventory.manifest().assets.len()))
+    Ok((identity, asset_count))
 }
 
 pub fn activate_pack(
@@ -159,6 +161,7 @@ pub fn activate_pack(
     require_directory(project)?;
     let directory = project.join(".vesicle");
     ensure_directory(&directory)?;
+    let _guard = lock_project(&directory)?;
     let target = directory.join("assets.lock.json");
     if existing(&target)? {
         checked_metadata(&target)?;
@@ -180,10 +183,50 @@ pub fn activate_pack(
 }
 
 pub fn rollback_pack(project: &Path) -> Result<PackIdentity, &'static str> {
+    let directory = project.join(".vesicle");
+    if !existing(&directory)? {
+        return Err("harness.no_active_pack");
+    }
+    require_directory(&directory)?;
+    let _guard = lock_project(&directory)?;
     let previous = read_lock(project)?.ok_or("harness.no_active_pack")?;
-    fs::remove_file(project.join(".vesicle/assets.lock.json"))
+    fs::remove_file(directory.join("assets.lock.json"))
         .map_err(|_| "harness.lock_remove_failed")?;
     Ok(previous)
+}
+
+fn lock_project(directory: &Path) -> Result<File, &'static str> {
+    let path = directory.join(".assets-writer.lock");
+    if existing(&path)? && !checked_metadata(&path)?.is_file() {
+        return Err("harness.lock_write_failed");
+    }
+    let mut options = OpenOptions::new();
+    options.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .mode(0o600);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.custom_flags(0x0020_0000);
+    }
+    let file = options
+        .open(path)
+        .map_err(|_| "harness.lock_write_failed")?;
+    let metadata = file.metadata().map_err(|_| "harness.lock_write_failed")?;
+    super::require_direct_entry(&metadata)?;
+    if !metadata.is_file() {
+        return Err("harness.lock_write_failed");
+    }
+    file.try_lock().map_err(|error| match error {
+        fs::TryLockError::WouldBlock => "harness.lock_busy",
+        fs::TryLockError::Error(_) => "harness.lock_write_failed",
+    })?;
+    Ok(file)
 }
 
 fn read_lock(project: &Path) -> Result<Option<PackIdentity>, &'static str> {

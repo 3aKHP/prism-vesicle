@@ -3,6 +3,7 @@ mod lifecycle;
 mod manifest;
 mod overlays;
 mod profile;
+mod quality;
 
 pub use lifecycle::{
     PackIdentity, Selection, activate_pack, bundled_root, install_pack, load_selection,

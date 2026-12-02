@@ -10,6 +10,7 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+regress = { version = "=0.12.0", features = ["prohibit-unsafe"] }
 serde.workspace = true
 serde_json.workspace = true
 serde-saphyr.workspace = true

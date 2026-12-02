@@ -59,10 +59,6 @@ const HOST_TOOLS: &[&str] = &[
     "shell_exec",
     "shell_output",
     "shell_stop",
-    "read_instructions",
-    "update_instructions",
-    "list_skills",
-    "activate_skill",
     "read_skill_resource",
     "run_skill_script",
 ];
@@ -84,8 +80,6 @@ const VALIDATORS: &[&str] = &[
     "evaluate-report",
 ];
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
 pub struct EngineProfile {
     pub id: String,
     pub display_name: String,
@@ -199,10 +193,10 @@ pub fn verify_pack(root: &Path, layout: Layout) -> Result<VerifiedPack, &'static
             })
             || profile.tools.is_empty()
             || (profile.tools.len() != 1 || profile.tools[0] != "*")
-                && profile
-                    .tools
-                    .iter()
-                    .any(|tool| !HOST_TOOLS.contains(&tool.as_str()))
+                && profile.tools.iter().any(|tool| {
+                    !HOST_TOOLS.contains(&tool.as_str())
+                        || matches!(tool.as_str(), "shell_exec" | "shell_output" | "shell_stop")
+                })
             || !matches!(profile.context_mode.as_str(), "fresh" | "summary" | "fork")
             || !matches!(profile.default_mode.as_str(), "foreground" | "background")
             || profile.model_policy != "inherit"
@@ -279,9 +273,54 @@ fn quality_allowed(owner: &str, module: &str, mode: QualityMode, agent: bool) ->
 }
 
 pub fn parse_engine_profile(content: &[u8], engine: &str) -> Result<EngineProfile, &'static str> {
-    let source = std::str::from_utf8(content).map_err(|_| "harness.invalid_engine_profile")?;
-    let profile: EngineProfile =
-        serde_saphyr::from_str(source).map_err(|_| "harness.invalid_engine_profile")?;
+    const INVALID: &str = "harness.invalid_engine_profile";
+    let source = std::str::from_utf8(content).map_err(|_| INVALID)?;
+    let mut scalars = BTreeMap::new();
+    let mut lists = BTreeMap::<&str, Vec<String>>::new();
+    let mut current = None::<&str>;
+    for line in source.lines() {
+        let text = line.trim();
+        if text.is_empty() || text.starts_with('#') {
+            continue;
+        }
+        if line.starts_with([' ', '\t']) {
+            let key = current.ok_or(INVALID)?;
+            let item = text.strip_prefix("- ").ok_or(INVALID)?.trim();
+            lists.get_mut(key).ok_or(INVALID)?.push(item.to_owned());
+            continue;
+        }
+        let (key, value) = text.split_once(':').ok_or(INVALID)?;
+        let key = key.trim();
+        let value = value.trim();
+        current = None;
+        if value.is_empty() || value == "[]" {
+            lists.insert(key, Vec::new());
+            scalars.remove(key);
+            if value.is_empty() {
+                current = Some(key);
+            }
+        } else {
+            scalars.insert(key, value);
+            lists.remove(key);
+        }
+    }
+    let scalar = |key| {
+        scalars
+            .get(key)
+            .map(|value| (*value).to_owned())
+            .ok_or(INVALID)
+    };
+    let mut list = |key| lists.remove(key).ok_or(INVALID);
+    let profile = EngineProfile {
+        id: scalar("id")?,
+        display_name: scalar("displayName")?,
+        protocol_version: scalar("protocolVersion")?,
+        system_prompt: list("systemPrompt")?,
+        default_tools: list("defaultTools")?,
+        validators: list("validators")?,
+        stop_gates: list("stopGates")?,
+        state_roots: list("stateRoots")?,
+    };
     if profile.id != engine
         || !ENGINES.contains(&engine)
         || profile.display_name.is_empty()
@@ -291,10 +330,14 @@ pub fn parse_engine_profile(content: &[u8], engine: &str) -> Result<EngineProfil
             .system_prompt
             .iter()
             .any(|path| normalize(path, false).is_err())
-        || profile
-            .default_tools
-            .iter()
-            .any(|tool| !HOST_TOOLS.contains(&tool.as_str()))
+        || engine != "stage"
+            && profile.default_tools.iter().any(|tool| {
+                !HOST_TOOLS.contains(&tool.as_str())
+                    && !matches!(
+                        tool.as_str(),
+                        "activate_skill" | "config.load" | "prompt.load" | "session.write"
+                    )
+            })
         || profile
             .validators
             .iter()
@@ -344,6 +387,9 @@ fn embedded(inventory: &Inventory) -> Result<(Value, Value), &'static str> {
             || !declared(&rule["requiredCapabilities"], &capabilities)
         {
             return Err("harness.invalid_rule_module");
+        }
+        if module.id == "anti-ai-flavor" {
+            super::quality::verify_quality(inventory, &module.manifest, &rule)?;
         }
     }
     Ok((contract, adapter))
@@ -427,7 +473,7 @@ fn validate_operations(
             if !delegation_ids.insert(id)
                 || !used_agents.insert(agent)
                 || nonempty(&binding["purpose"]).is_none()
-                || binding["retryLimit"].as_u64().is_none()
+                || binding["retryLimit"].as_u64().is_none_or(|limit| limit > 3)
                 || agents
                     .get(agent)
                     .is_none_or(|profile| binding["mode"] != profile.default_mode)
@@ -489,11 +535,11 @@ fn validate_interactions(decisions: &[Value], retry_id: &str) -> Result<bool, &'
     Ok(has_retry)
 }
 
-fn nonempty(value: &Value) -> Option<&str> {
+pub(super) fn nonempty(value: &Value) -> Option<&str> {
     value.as_str().filter(|value| !value.is_empty())
 }
 
-fn strings(value: &Value) -> Option<BTreeSet<&str>> {
+pub(super) fn strings(value: &Value) -> Option<BTreeSet<&str>> {
     let list = value.as_array()?;
     let items: BTreeSet<_> = list.iter().map(nonempty).collect::<Option<_>>()?;
     (items.len() == list.len()).then_some(items)

@@ -1,14 +1,14 @@
 use std::{
     borrow::Cow,
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     fs,
     io::{self, Write},
     path::{Path, PathBuf},
 };
 
 use crate::{
-    FILE_LIMIT, Selection, checked_metadata, collect_files, publish_directory, read_regular,
-    require_directory,
+    DEPTH_LIMIT, ENTRY_LIMIT, FILE_LIMIT, INVENTORY_LIMIT, Selection, checked_metadata,
+    collect_files, publish_directory, read_regular, require_directory,
 };
 
 const HOST_ASSETS: [&str; 14] = [
@@ -103,6 +103,9 @@ impl<'a> AssetStack<'a> {
                 source: self.baseline_source(),
             });
         }
+        if inventory_kind(&pack.manifest().assets, &logical)? == Some(Kind::Directory) {
+            return Err("harness.asset_is_directory");
+        }
         if (HOST_ASSETS.contains(&suffix.as_str())
             || pack.manifest().external_host_assets.contains(&logical))
             && let Some(path) = layer_file(&self.host, &suffix)?
@@ -196,18 +199,20 @@ impl<'a> AssetStack<'a> {
         } else {
             format!("assets/{relative}/")
         };
-        let files = self.files_below(&prefix)?;
-        if files.is_empty() {
-            return Err("harness.asset_missing");
-        }
+        let logical_directory = prefix.trim_end_matches('/');
+        let files = self.effective_files(logical_directory)?;
         ensure_path(root, parent)?;
         let stage = tempfile::Builder::new()
             .prefix(".asset-stage-")
             .tempdir_in(parent)
             .map_err(|_| "harness.stage_failed")?;
+        let mut remaining = INVENTORY_LIMIT;
         for name in files {
             let filename = name.strip_prefix(&prefix).ok_or("harness.invalid_path")?;
             let asset = self.read(&name)?;
+            remaining = remaining
+                .checked_sub(asset.content.len())
+                .ok_or("harness.inventory_limit")?;
             let target = stage.path().join(filename);
             fs::create_dir_all(target.parent().ok_or("harness.invalid_path")?)
                 .map_err(|_| "harness.stage_failed")?;
@@ -247,32 +252,144 @@ impl<'a> AssetStack<'a> {
         Ok(files)
     }
 
-    fn files_below(&self, prefix: &str) -> Result<Vec<String>, &'static str> {
-        let inventory = self.selection.pack.inventory();
-        let mut candidates: BTreeSet<_> = inventory.manifest().assets.keys().cloned().collect();
-        candidates.extend(self.host_files()?);
-        for root in [self.configuration, self.project] {
-            let directory = root.join("assets");
-            if path_present(&directory)? {
-                candidates.extend(collect_files(root, directory)?.into_keys());
-            }
-        }
-        let mut files = Vec::new();
-        for name in candidates
+    pub fn effective_files(&self, directory: &str) -> Result<Vec<String>, &'static str> {
+        let relative = normalize(directory, true)?;
+        let host: BTreeMap<_, _> = self
+            .host_files()?
             .into_iter()
-            .filter(|name| name.starts_with(prefix))
-        {
-            match self.read(&name) {
-                Ok(_) => files.push(name),
-                Err(
-                    "harness.asset_missing"
-                    | "harness.asset_is_directory"
-                    | "harness.asset_shadowed",
-                ) => {}
-                Err(code) => return Err(code),
+            .map(|path| (path, ()))
+            .collect();
+        let layers = [
+            self.project.join("assets"),
+            self.configuration.join("assets"),
+        ];
+        let baseline = &self.selection.pack.inventory().manifest().assets;
+        let mut pending = vec![(relative, 0)];
+        let mut files = Vec::new();
+        let mut entries = 0;
+        while let Some((relative, depth)) = pending.pop() {
+            if depth > DEPTH_LIMIT {
+                return Err("harness.inventory_limit");
+            }
+            let logical = if relative.is_empty() {
+                "assets".into()
+            } else {
+                format!("assets/{relative}")
+            };
+            let mut directory = false;
+            let mut shadows = false;
+            let mut children = BTreeMap::new();
+            for root in &layers {
+                match layer_entry(root, &relative) {
+                    Ok(Some((path, Kind::Directory))) => {
+                        directory = true;
+                        for entry in
+                            fs::read_dir(path).map_err(|_| "harness.inventory_unavailable")?
+                        {
+                            let entry = entry.map_err(|_| "harness.inventory_unavailable")?;
+                            let name = entry
+                                .file_name()
+                                .into_string()
+                                .map_err(|_| "harness.invalid_path")?;
+                            if let std::collections::btree_map::Entry::Vacant(child) =
+                                children.entry(name)
+                            {
+                                let kind = metadata_kind(&entry.path())?;
+                                child.insert(kind);
+                            }
+                            if children.len() > ENTRY_LIMIT {
+                                return Err("harness.inventory_limit");
+                            }
+                        }
+                    }
+                    Ok(Some((_, Kind::File))) | Err("harness.asset_shadowed") => {
+                        shadows = true;
+                        break;
+                    }
+                    Ok(None) => {}
+                    Err(code) => return Err(code),
+                }
+            }
+            if !shadows {
+                match inventory_kind(baseline, &logical) {
+                    Ok(Some(Kind::Directory)) => {
+                        directory = true;
+                        merge_inventory_children(baseline, &logical, &mut children);
+                    }
+                    Ok(Some(Kind::File)) | Err("harness.asset_shadowed") => shadows = true,
+                    Ok(None) => {}
+                    Err(code) => return Err(code),
+                }
+            }
+            if !shadows && inventory_kind(&host, &logical)? == Some(Kind::Directory) {
+                directory = true;
+                merge_inventory_children(&host, &logical, &mut children);
+            }
+            if !directory {
+                return Err("harness.asset_missing");
+            }
+            entries += children.len();
+            if entries > ENTRY_LIMIT {
+                return Err("harness.inventory_limit");
+            }
+            for (name, kind) in children {
+                match kind {
+                    Kind::File => files.push(format!("{logical}/{name}")),
+                    Kind::Directory => {
+                        let path = if relative.is_empty() {
+                            name
+                        } else {
+                            format!("{relative}/{name}")
+                        };
+                        pending.push((path, depth + 1));
+                    }
+                }
             }
         }
         Ok(files)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Directory,
+    File,
+}
+
+fn inventory_kind<V>(
+    inventory: &BTreeMap<String, V>,
+    logical: &str,
+) -> Result<Option<Kind>, &'static str> {
+    if inventory.contains_key(logical) {
+        return Ok(Some(Kind::File));
+    }
+    for (i, _) in logical.match_indices('/').skip(1) {
+        if inventory.contains_key(&logical[..i]) {
+            return Err("harness.asset_shadowed");
+        }
+    }
+    let prefix = format!("{logical}/");
+    Ok(inventory
+        .range(prefix.clone()..)
+        .next()
+        .filter(|(path, _)| path.starts_with(&prefix))
+        .map(|_| Kind::Directory))
+}
+
+fn merge_inventory_children<V>(
+    inventory: &BTreeMap<String, V>,
+    directory: &str,
+    children: &mut BTreeMap<String, Kind>,
+) {
+    let prefix = format!("{directory}/");
+    for (name, _) in inventory.range(prefix.clone()..) {
+        let Some(name) = name.strip_prefix(&prefix) else {
+            break;
+        };
+        let (name, kind) = name
+            .split_once('/')
+            .map_or((name, Kind::File), |(name, _)| (name, Kind::Directory));
+        children.entry(name.into()).or_insert(kind);
     }
 }
 
@@ -295,10 +412,22 @@ pub(super) fn normalize(value: &str, allow_root: bool) -> Result<String, &'stati
 }
 
 pub(super) fn layer_file(root: &Path, relative: &str) -> Result<Option<PathBuf>, &'static str> {
+    match layer_entry(root, relative)? {
+        None => Ok(None),
+        Some((path, Kind::File)) => Ok(Some(path)),
+        Some((_, Kind::Directory)) => Err("harness.asset_is_directory"),
+    }
+}
+
+fn layer_entry(root: &Path, relative: &str) -> Result<Option<(PathBuf, Kind)>, &'static str> {
     if !path_present(root)? {
         return Ok(None);
     }
-    if !checked_metadata(root)?.is_dir() {
+    let root_kind = metadata_kind(root)?;
+    if relative.is_empty() {
+        return Ok(Some((root.to_owned(), root_kind)));
+    }
+    if root_kind != Kind::Directory {
         return Err("harness.asset_shadowed");
     }
     let mut path = root.to_owned();
@@ -308,19 +437,26 @@ pub(super) fn layer_file(root: &Path, relative: &str) -> Result<Option<PathBuf>,
         if !path_present(&path)? {
             return Ok(None);
         }
-        let metadata = checked_metadata(&path)?;
-        if parts.peek().is_some() && !metadata.is_dir() {
+        let kind = metadata_kind(&path)?;
+        if parts.peek().is_none() {
+            return Ok(Some((path, kind)));
+        }
+        if kind != Kind::Directory {
             return Err("harness.asset_shadowed");
         }
     }
-    let metadata = checked_metadata(&path)?;
-    if metadata.is_dir() {
-        return Err("harness.asset_is_directory");
+    unreachable!("relative asset entry is nonempty")
+}
+
+fn metadata_kind(path: &Path) -> Result<Kind, &'static str> {
+    let info = checked_metadata(path)?;
+    if info.is_dir() {
+        Ok(Kind::Directory)
+    } else if info.is_file() {
+        Ok(Kind::File)
+    } else {
+        Err("harness.regular_file_required")
     }
-    if !metadata.is_file() {
-        return Err("harness.regular_file_required");
-    }
-    Ok(Some(path))
 }
 
 fn path_present(path: &Path) -> Result<bool, &'static str> {
