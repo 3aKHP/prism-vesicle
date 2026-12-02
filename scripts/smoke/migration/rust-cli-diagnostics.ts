@@ -41,7 +41,13 @@ const fileKey = "sample-file-token-not-for-output";
 const processKey = "sample-process-token-not-for-output";
 let received: string[] = [];
 let headerKeys: Array<string | null> = [];
-let mode: "normal" | "redirect" | "large" | "auth" = "normal";
+let proxyHits = 0;
+let mode: "normal" | "redirect" | "large" | "auth" | "gzip" = "normal";
+const modelList = { data: [{ id: "zeta" }, { id: " alpha " }, { id: "Alpha" }, { id: "alpha-beta" }, { id: "alpha_beta" }, { id: "zeta" }, { id: false }] };
+const inheritedProxy = Bun.serve({
+  hostname: "127.0.0.1", port: 0,
+  fetch() { proxyHits += 1; return new Response(null, { status: 407 }); },
+});
 const loopback = Bun.serve({
   hostname: "127.0.0.1", port: 0,
   fetch(request) {
@@ -50,7 +56,10 @@ const loopback = Bun.serve({
     if (mode === "redirect") return new Response(null, { status: 302, headers: { location: "/redirect-target" } });
     if (mode === "large") return new Response("x".repeat(1_000_001));
     if (mode === "auth") return new Response(fileKey, { status: 403 });
-    return Response.json({ data: [{ id: "zeta" }, { id: " alpha " }, { id: "zeta" }, { id: false }] });
+    if (mode === "gzip") {
+      return new Response(Bun.gzipSync(JSON.stringify(modelList)), { headers: { "content-encoding": "gzip", "content-type": "application/json" } });
+    }
+    return Response.json(modelList);
   },
 });
 try {
@@ -67,6 +76,16 @@ try {
   const invalidSkill = join(project, ".agents", "skills", "vesicle-docs");
   await mkdir(invalidSkill, { recursive: true });
   await writeFile(join(invalidSkill, "SKILL.md"), "Invalid higher-priority skill");
+  const folded = join(project, ".agents", "skills", "folded");
+  await mkdir(folded);
+  await writeFile(join(folded, "SKILL.md"), "---\nname: folded\ndescription: >\n  Invalid folded description.\n---\nThis must stay unavailable.\n");
+  const store = join(configuration, "skill-store");
+  const installed = join(store, "temporary-skill", "1.0");
+  await mkdir(installed, { recursive: true });
+  await writeFile(join(installed, "SKILL.md"), "---\nname: temporary-skill\ndescription: Local fixture\n---\nBody\n");
+  await writeFile(join(store, "index.json"), JSON.stringify({
+    schema: "prism-vesicle-skill-store/v1", entries: [{ name: "temporary-skill", version: "1.0", enabled: true }],
+  }));
   await writeFile(join(project, ".env"), "VESICLE_PROVIDERS_FILE=project-dotenv-canary\n");
   environment.TEST_FILE_KEY = processKey;
   await writeFile(join(configuration, ".env"), `TEST_FILE_KEY=${fileKey}\nTAVILY_API_KEY=\n`);
@@ -88,6 +107,7 @@ try {
       if (command === "shape") assert(!rust.stdout.includes("project canary appears only in dump"));
       if (command === "dump" && engine === "etl") assert(rust.stdout.includes("Local prompt 审阅🫧"));
       if (command === "dump" && engine === "etl") assert(!rust.stdout.includes("- vesicle-docs [host]"));
+      if (command === "dump" && engine === "etl") assert(!/folded \[project\]|temporary-skill \[installed\]/.test(rust.stdout));
     }
   }
   const [rustDoctor, tsDoctor] = await Promise.all([native("doctor"), ts("doctor")]);
@@ -112,6 +132,15 @@ try {
   const referenceDiscovery = await discoverOpenAIModels(rootUrl + "/gateway?secret=query-canary", fileKey);
   assert.deepEqual(JSON.parse(discovered.stdout), referenceDiscovery);
   assert.deepEqual(received, [`/gateway/v1/models Bearer ${fileKey}`, `/gateway/v1/models Bearer ${fileKey}`]);
+  environment.http_proxy = `http://127.0.0.1:${inheritedProxy.port}`;
+  environment.NO_PROXY = `127.0.0.1:${loopback.port}`;
+  received = [];
+  mode = "gzip";
+  const compressed = await native("config", "discover-models", "sample");
+  assert.equal(compressed.exit, 0, compressed.stderr);
+  assert.deepEqual(JSON.parse(compressed.stdout), referenceDiscovery);
+  assert.equal(proxyHits, 0);
+  assert.deepEqual(received, [`/gateway/v1/models Bearer ${fileKey}`]);
   for (const [scenario, code] of [
     ["redirect", "discovery.redirect_refused"],
     ["large", "discovery.response_too_large"],
@@ -144,9 +173,24 @@ try {
   assert.deepEqual(received, []);
   delete environment.VESICLE_PROVIDER_PROXY;
   await writeFile(provider, settings);
+  const projectEngines = join(project, "assets", "engines");
+  await mkdir(projectEngines);
+  await writeFile(join(projectEngines, "stage.profile.yaml"), [
+    "id: stage", "displayName: Synthetic limit", "protocolVersion: v10.1-prompt-assembly", "systemPrompt:",
+    ...Array(257).fill("  - assets/prompts/engines/stage.md"),
+    "defaultTools: []", "validators: []", "stopGates: []", "stateRoots: []", "",
+  ].join("\n"));
+  const tooMany = await native("prompt", "shape", "--engine", "stage");
+  assert.equal(JSON.parse(tooMany.stderr).error, "prompt.too_many_sections");
+  await rm(projectEngines, { recursive: true });
+  await writeFile(prompt, "x".repeat(4 * 1024 * 1024 + 1));
+  const tooLarge = await native("prompt", "shape", "--engine", "etl");
+  assert.equal(JSON.parse(tooLarge.stderr).error, "prompt.too_large");
+  await writeFile(prompt, "# Local prompt 审阅🫧\r\n");
   assert.deepEqual(await snapshot(), before);
   console.log(JSON.stringify({ promptDumpAndShape: "passed", redactedOfflineDoctor: "passed", boundedModelDiscovery: "passed" }));
 } finally {
   await loopback.stop(true);
+  await inheritedProxy.stop(true);
   await rm(sandbox, { recursive: true, force: true });
 }

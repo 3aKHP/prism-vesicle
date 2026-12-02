@@ -6,7 +6,6 @@ use std::{
     path::Path,
 };
 
-use serde::Deserialize;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use vesicle_harness::{AssetStack, read_regular};
@@ -77,7 +76,7 @@ pub(super) fn resolve(
                 continue;
             };
             entries.remove(name);
-            if let Ok(asset) = assets.read(&logical)
+            if let Ok(asset) = assets.read_bounded(&logical, PROGRAM_LIMIT)
                 && let Some(entry) = parse(name, &asset.content, 1)
             {
                 entries.insert(name.into(), entry);
@@ -93,8 +92,12 @@ pub(super) fn resolve(
     let user_disabled = disabled(&user.join("skills/.disabled"));
     let project_disabled = disabled(&project.join(".vesicle/disabled-skills"));
     entries.retain(|name, entry| match entry.scope {
-        0 | 3 => !user_disabled.contains(name),
-        4 => !project_disabled.contains(name),
+        0 | 3 => user_disabled
+            .as_ref()
+            .is_some_and(|disabled| !disabled.contains(name)),
+        4 => project_disabled
+            .as_ref()
+            .is_some_and(|disabled| !disabled.contains(name)),
         _ => true,
     });
     let mut entries: Vec<_> = entries.into_values().collect();
@@ -196,6 +199,16 @@ fn installed(user: &Path, entries: &mut BTreeMap<String, Entry>) {
     let Some(versions) = document["entries"].as_array() else {
         return;
     };
+    if versions.len() > MAX_CANDIDATES
+        || versions.iter().any(|item| {
+            item["name"].as_str().is_none_or(str::is_empty)
+                || item["version"].as_str().is_none_or(str::is_empty)
+                || !item["enabled"].is_boolean()
+                || !item["installedAt"].is_string()
+        })
+    {
+        return;
+    }
     for item in versions.iter().take(MAX_CANDIDATES) {
         let (Some(name), Some(version)) = (item["name"].as_str(), item["version"].as_str()) else {
             continue;
@@ -221,12 +234,6 @@ fn read(root: &Path, expected: &str, scope: usize) -> Option<Entry> {
     parse(expected, &bytes, scope)
 }
 
-#[derive(Deserialize)]
-struct Frontmatter {
-    name: String,
-    description: String,
-}
-
 fn parse(expected: &str, bytes: &[u8], scope: usize) -> Option<Entry> {
     if bytes.len() > PROGRAM_LIMIT {
         return None;
@@ -246,20 +253,19 @@ fn parse(expected: &str, bytes: &[u8], scope: usize) -> Option<Entry> {
     let mut offset = 0;
     for line in rest.split_inclusive('\n') {
         if line.trim_end_matches(super::prompt_space) == "---" {
-            let info: Frontmatter = serde_saphyr::from_str(&rest[..offset]).ok()?;
-            if info.name != expected
-                || info
-                    .description
-                    .trim_matches(super::prompt_space)
-                    .is_empty()
-                || info.description.chars().take(1_025).count() > 1_024
+            let mut fields = frontmatter(&rest[..offset])?;
+            let name = fields.remove("name")?;
+            let description = fields.remove("description")?;
+            if name != expected
+                || description.trim_matches(super::prompt_space).is_empty()
+                || description.chars().take(1_025).count() > 1_024
             {
                 return None;
             }
             let body = &rest[offset + line.len()..];
             return Some(Entry {
-                name: info.name,
-                description: info.description,
+                name,
+                description,
                 scope,
                 sha256: super::hex_sha256(Sha256::digest(body)),
             });
@@ -269,17 +275,91 @@ fn parse(expected: &str, bytes: &[u8], scope: usize) -> Option<Entry> {
     None
 }
 
-fn disabled(path: &Path) -> BTreeSet<String> {
-    read_regular(path, PROGRAM_LIMIT)
-        .ok()
-        .and_then(|bytes| String::from_utf8(bytes).ok())
-        .map_or_else(BTreeSet::new, |text| {
-            text.lines()
-                .map(str::trim)
-                .filter(|line| !line.is_empty())
-                .map(str::to_owned)
-                .collect()
+fn frontmatter(source: &str) -> Option<BTreeMap<&str, String>> {
+    let mut fields = BTreeMap::new();
+    let mut metadata = BTreeSet::new();
+    let mut in_metadata = false;
+    for line in source.lines() {
+        let trimmed = line.trim_matches(super::prompt_space);
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let (key, value) = trimmed.split_once(':')?;
+        let key = key.trim_matches(super::prompt_space);
+        let value = value.trim_matches(super::prompt_space);
+        if key.is_empty() {
+            return None;
+        }
+        if line.starts_with([' ', '\t']) {
+            let rest = line.strip_prefix("  ")?;
+            if !in_metadata || rest.starts_with([' ', '\t']) || !metadata.insert(key) {
+                return None;
+            }
+            scalar(value)?;
+        } else {
+            in_metadata = key == "metadata" && value.is_empty();
+            if fields.insert(key, scalar(value)?).is_some() {
+                return None;
+            }
+        }
+    }
+    Some(fields)
+}
+
+fn scalar(value: &str) -> Option<String> {
+    if let Some(value) = value.strip_prefix('"') {
+        let mut chars = value.strip_suffix('"')?.chars();
+        let mut decoded = String::new();
+        while let Some(character) = chars.next() {
+            decoded.push(if character == '\\' {
+                match chars.next()? {
+                    'n' => '\n',
+                    'r' => '\r',
+                    't' => '\t',
+                    'b' => '\u{8}',
+                    'f' => '\u{c}',
+                    '0' => '\0',
+                    escaped => escaped,
+                }
+            } else {
+                character
+            });
+        }
+        return Some(decoded);
+    }
+    if let Some(value) = value.strip_prefix('\'') {
+        return Some(value.strip_suffix('\'')?.replace("''", "'"));
+    }
+    let bytes = value.as_bytes();
+    if bytes
+        .first()
+        .is_some_and(|byte| b"[]{}&*!|>%@`#".contains(byte))
+        || bytes.first().is_some_and(|byte| {
+            b"-?:".contains(byte) && (bytes.len() == 1 || bytes.get(1) == Some(&b' '))
         })
+        || value.contains(": ")
+        || value.contains(" #")
+        || value.ends_with(':')
+    {
+        return None;
+    }
+    Some(value.into())
+}
+
+fn disabled(path: &Path) -> Option<BTreeSet<String>> {
+    match fs::symlink_metadata(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Some(BTreeSet::new()),
+        Err(_) => return None,
+        Ok(_) => {}
+    }
+    let text = String::from_utf8(read_regular(path, PROGRAM_LIMIT).ok()?).ok()?;
+    Some(
+        text.lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .map(str::to_owned)
+            .collect(),
+    )
 }
 
 fn entry_bytes(entry: &Entry) -> usize {

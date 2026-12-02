@@ -1,5 +1,6 @@
 use std::{collections::BTreeSet, time::Duration};
 
+use icu_collator::Collator;
 use reqwest::{Client, Proxy, header::HeaderValue, redirect::Policy};
 use serde::Serialize;
 use serde_json::Value;
@@ -40,9 +41,7 @@ pub async fn discover_openai_models(
         .no_proxy();
     let selected_proxy = match proxy {
         Some(proxy) => Some(proxy::parse(proxy).ok_or("discovery.invalid_proxy")?),
-        None => proxy::inherited(&target)
-            .filter(|route| !route.bypassed)
-            .map(|route| route.url),
+        None => proxy::discovery_proxy(&target),
     };
     if let Some(parsed) = selected_proxy {
         client = client.proxy(Proxy::all(parsed).map_err(|_| "discovery.invalid_proxy")?);
@@ -68,6 +67,7 @@ pub async fn discover_openai_models(
         return Err(match response.status().as_u16() {
             300..=399 => "discovery.redirect_refused",
             401 | 403 => "discovery.authentication_rejected",
+            407 => "discovery.proxy_authentication_required",
             404 => "discovery.models_endpoint_missing",
             429 => "discovery.rate_limited",
             _ => "discovery.http_failed",
@@ -89,17 +89,23 @@ pub async fn discover_openai_models(
     }
     let document: Value =
         serde_json::from_slice(&body).map_err(|_| "discovery.invalid_response")?;
-    let models: BTreeSet<_> = document["data"]
+    let mut unique = BTreeSet::new();
+    let mut models: Vec<_> = document["data"]
         .as_array()
         .into_iter()
         .flatten()
         .filter_map(|entry| entry["id"].as_str())
         .map(|value| value.trim_matches(config_space))
         .filter(|value| !value.is_empty())
+        .filter(|value| *value != key && (key.len() < 8 || !value.contains(key)))
+        .filter(|value| unique.insert(*value))
         .collect();
     if models.is_empty() {
         return Err("discovery.no_models".into());
     }
+    let collator = Collator::try_new(Default::default(), Default::default())
+        .map_err(|_| "discovery.sort_unavailable")?;
+    models.sort_by(|left, right| collator.compare(left, right));
     Ok(DiscoveryResult {
         base_url: endpoint.into(),
         endpoint: target.into(),

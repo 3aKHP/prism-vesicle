@@ -8,13 +8,18 @@ use crate::{
 };
 
 pub(super) fn parse(value: &str) -> Option<Url> {
-    let url = Url::parse(value).ok()?;
-    (matches!(url.scheme(), "http" | "https")
-        && url.host().is_some()
-        && matches!(url.path(), "" | "/")
-        && url.query().is_none()
-        && url.fragment().is_none())
-    .then_some(url)
+    let mut url = Url::parse(value).ok()?;
+    if !matches!(url.scheme(), "http" | "https")
+        || url.host().is_none()
+        || !matches!(url.path(), "" | "/")
+        || url.query().is_some_and(|query| !query.is_empty())
+        || url.fragment().is_some_and(|fragment| !fragment.is_empty())
+    {
+        return None;
+    }
+    url.set_query(None);
+    url.set_fragment(None);
+    Some(url)
 }
 
 pub(super) struct InheritedProxy {
@@ -23,7 +28,7 @@ pub(super) struct InheritedProxy {
     pub bypassed: bool,
 }
 
-pub(super) fn inherited(destination: &Url) -> Option<InheritedProxy> {
+fn inherited(destination: &Url, discovery: bool) -> Option<InheritedProxy> {
     let host = destination
         .host_str()?
         .trim_matches(['[', ']'])
@@ -33,11 +38,19 @@ pub(super) fn inherited(destination: &Url) -> Option<InheritedProxy> {
     } else {
         ["http_proxy", "HTTP_PROXY"]
     };
-    let (url, variable) = names.into_iter().find_map(|variable| {
-        read_env(variable)
-            .and_then(|value| parse(&value))
-            .map(|url| (url, variable))
-    })?;
+    let (url, variable) = if discovery {
+        // Bun HTTP fetch chooses the first inherited variable before validating it.
+        let (value, variable) = names
+            .into_iter()
+            .find_map(|variable| read_env(variable).map(|value| (value, variable)))?;
+        (parse(&value)?, variable)
+    } else {
+        names.into_iter().find_map(|variable| {
+            read_env(variable)
+                .and_then(|value| parse(&value))
+                .map(|url| (url, variable))
+        })?
+    };
     let bypassed = read_env("NO_PROXY")
         .or_else(|| read_env("no_proxy"))
         .is_some_and(|value| {
@@ -45,6 +58,8 @@ pub(super) fn inherited(destination: &Url) -> Option<InheritedProxy> {
                 let entry = entry.trim_matches(config_space).to_ascii_lowercase();
                 entry == "*"
                     || host == entry
+                    || (discovery
+                        && endpoint_bypass(&entry, &host, destination.port_or_known_default()))
                     || entry
                         .strip_prefix('.')
                         .is_some_and(|suffix| host == suffix || host.ends_with(&entry))
@@ -55,6 +70,20 @@ pub(super) fn inherited(destination: &Url) -> Option<InheritedProxy> {
         variable,
         bypassed,
     })
+}
+
+fn endpoint_bypass(entry: &str, host: &str, port: Option<u16>) -> bool {
+    let Some((name, explicit_port)) = entry.rsplit_once(':') else {
+        return false;
+    };
+    port.is_some_and(|port| explicit_port.parse::<u16>().ok() == Some(port))
+        && host == name.trim_matches(['[', ']'])
+}
+
+pub(super) fn discovery_proxy(destination: &Url) -> Option<Url> {
+    inherited(destination, true)
+        .filter(|route| !route.bypassed)
+        .map(|route| route.url)
 }
 
 pub fn provider_proxy_diagnostic(destination: &str, environment: &Dotenv) -> String {
@@ -85,7 +114,7 @@ pub fn provider_proxy_diagnostic(destination: &str, environment: &Dotenv) -> Str
         url,
         variable,
         bypassed,
-    }) = inherited(&destination)
+    }) = inherited(&destination, false)
     else {
         return DIRECT.into();
     };

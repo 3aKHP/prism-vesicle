@@ -14,6 +14,8 @@ mod instructions;
 mod project_state;
 
 const PROMPT_LIMIT: usize = 4 * 1024 * 1024;
+const PROFILE_LIMIT: usize = 128 * 1024;
+const MAX_SECTIONS: usize = 256;
 const USAGE: &str = "Usage: vesicle-rust-dev prompt dump|shape --engine ID\nEngines: etl, runtime, evaluate, weaver, weaver-orch, dyad, stage\n";
 
 pub(super) fn run(args: &[OsString]) -> Result<String, InspectError> {
@@ -47,22 +49,34 @@ pub(super) fn run(args: &[OsString]) -> Result<String, InspectError> {
     let selected = load_selection(&project, user, &bundle).map_err(error)?;
     let stack = AssetStack::new(&selected, &project, user, &bundle);
     let profile = stack
-        .read(&format!("assets/engines/{engine}.profile.yaml"))
+        .read_bounded(
+            &format!("assets/engines/{engine}.profile.yaml"),
+            PROFILE_LIMIT,
+        )
         .map_err(error)?;
     let profile = parse_engine_profile(&profile.content, engine).map_err(error)?;
+    if profile.system_prompt.len() > MAX_SECTIONS {
+        return Err(error("prompt.too_many_sections"));
+    }
     let mut summaries = Vec::new();
     let mut blocks = Vec::new();
     let mut bytes = 0;
     for path in &profile.system_prompt {
-        let resolved = stack.read(path).map_err(error)?;
+        let resolved = stack
+            .read_bounded(path, PROMPT_LIMIT - bytes)
+            .map_err(|code| {
+                error(if code == "harness.inventory_limit" {
+                    "prompt.too_large"
+                } else {
+                    code
+                })
+            })?;
         bytes += resolved.content.len();
-        if bytes > PROMPT_LIMIT {
-            return Err(error("prompt.too_large"));
-        }
         let text =
             std::str::from_utf8(&resolved.content).map_err(|_| error("prompt.invalid_utf8"))?;
+        let logical = path.replace('\\', "/");
         summaries.push(format!(
-            "{path} [{}] ({} chars, {} bytes)",
+            "{logical} [{}] ({} chars, {} bytes)",
             resolved.source.label(),
             text.chars().count(),
             text.len()
@@ -218,7 +232,7 @@ fn tools<'a>(
 }
 
 fn ledger(stack: &AssetStack<'_>, engine: &str, output: &mut String) {
-    let Ok(asset) = stack.read("assets/prompt-context-ledger.json") else {
+    let Ok(asset) = stack.read_bounded("assets/prompt-context-ledger.json", PROFILE_LIMIT) else {
         return;
     };
     let Ok(ledger) = serde_json::from_slice::<Value>(&asset.content) else {
