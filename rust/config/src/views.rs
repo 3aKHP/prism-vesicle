@@ -1,9 +1,10 @@
-use std::{env, fs, io, path::Path};
+use std::path::Path;
 
 use crate::{
     ConfigError,
     files::read_text,
     paths::{environment_file, mcp_file, provider_file, user_file},
+    project_preferences::{preferences_file, read_preferences},
     show_environment,
 };
 
@@ -44,6 +45,14 @@ impl ConfigView {
         })
     }
 
+    pub(super) fn read_at(self, path: &Path) -> Result<Option<String>, ConfigError> {
+        if matches!(self, Self::Preferences) {
+            read_preferences(path)
+        } else {
+            read_text(path)
+        }
+    }
+
     pub(super) fn label(self) -> &'static str {
         match self {
             Self::Providers => "providers.yaml",
@@ -63,36 +72,8 @@ pub fn show_config(view: ConfigView) -> Result<String, ConfigError> {
     }
     let label = view.label();
     let path = view.path()?;
-    match read_text(Path::new(&path))? {
+    match view.read_at(Path::new(&path))? {
         Some(source) => Ok(format!("# {label} ({path})\n{source}\n")),
         None => Ok(format!("# {label}: not configured ({path})\n")),
     }
-}
-
-pub(super) fn preferences_file() -> Result<String, ConfigError> {
-    let folder = env::current_dir()
-        .map_err(|_| "config.project_unavailable")?
-        .join(".vesicle");
-    let file = folder.join("preferences.yaml");
-    for path in [&folder, &file] {
-        match fs::symlink_metadata(path) {
-            Ok(metadata) => {
-                #[cfg(windows)]
-                {
-                    use std::os::windows::fs::MetadataExt;
-                    if metadata.file_attributes() & 0x400 != 0 {
-                        return Err("config.preferences_redirected".into());
-                    }
-                }
-                if metadata.file_type().is_symlink() {
-                    return Err("config.preferences_redirected".into());
-                }
-            }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => break,
-            Err(_) => return Err("config.read_failed".into()),
-        }
-    }
-    file.into_os_string()
-        .into_string()
-        .map_err(|_| "config.non_unicode_path".into())
 }

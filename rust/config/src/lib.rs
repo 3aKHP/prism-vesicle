@@ -4,6 +4,7 @@ mod files;
 mod flat;
 mod mcp;
 mod paths;
+mod project_preferences;
 mod providers;
 mod source;
 mod validate;

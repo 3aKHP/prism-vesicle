@@ -10,6 +10,8 @@ A separate, non-published Cargo workspace provides `vesicle-rust-dev` with help/
 
 The Rust development CLI also exercises [candidate recovery on a separate legacy fixture copy](./docs/dev/RUST_DEVELOPMENT.md#candidate-recovery-fixture), including a staged interruption and retry.
 
+The native [`assets verify-inventory`](./docs/dev/RUST_DEVELOPMENT.md#harness-inventory) command checks the exact bundled or extracted Harness file inventory, manifest binding references, and SHA-256 values. It reports pack identity and inventory integrity.
+
 The native [`config path`](./docs/dev/RUST_DEVELOPMENT.md#configuration-directory) command resolves the user configuration directory with the same override precedence as TypeScript. It leaves configuration files and project state untouched.
 
 The native development CLI can also show a sanitized `.env` view and atomically edit its empty slots, proxy URL, and keys. These commands use the selected provider file's sibling `.env`. See [Rust configuration](./docs/dev/RUST_DEVELOPMENT.md#configuration-directory).

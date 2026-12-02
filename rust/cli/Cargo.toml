@@ -20,3 +20,4 @@ tempfile.workspace = true
 vesicle-session = { path = "../session" }
 vesicle-attachments = { path = "../attachments" }
 vesicle-config = { path = "../config" }
+vesicle-harness = { path = "../harness" }

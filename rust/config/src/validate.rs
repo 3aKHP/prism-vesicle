@@ -2,10 +2,7 @@ use std::path::Path;
 
 use serde::Serialize;
 
-use crate::{
-    ConfigError, ConfigView, Dotenv, McpRegistry, ProviderRegistry, files::read_text, flat,
-    user_directory,
-};
+use crate::{ConfigError, ConfigView, Dotenv, McpRegistry, ProviderRegistry, flat, user_directory};
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -109,7 +106,7 @@ pub fn validate_configuration() -> Result<ValidationReport, ConfigError> {
 }
 
 fn load(view: ConfigView) -> Result<Option<String>, ConfigError> {
-    read_text(Path::new(&view.path()?))
+    view.read_at(Path::new(&view.path()?))
 }
 
 fn fallback(

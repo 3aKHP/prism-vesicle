@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, readdir, rename, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve, sep } from "node:path";
 import { treeManifest } from "./harness";
@@ -214,6 +214,17 @@ try {
     assert.equal(native.exit, 0);
     assert.equal(await readFile(path!, "utf8"), raw);
   }
+  const savedPreferences = join(cwd, "saved-preferences");
+  await rename(preferencesDirectory, savedPreferences);
+  await writeFile(join(providerParent, "preferences.yaml"), "synthetic-external-private-data");
+  await symlink(providerParent, preferencesDirectory, windows ? "junction" : "dir");
+  const linked = await runNative("show", "preferences");
+  assert.equal(linked.exit, 1);
+  assert.equal(linked.stdout, "");
+  assert.equal(JSON.parse(linked.stderr).error, "config.preferences_redirected");
+  assert(!linked.stderr.includes("synthetic-external-private-data"));
+  await rm(preferencesDirectory, { recursive: true });
+  await rename(savedPreferences, preferencesDirectory);
   await writeFile(provider, [
     "default:", "  provider: sample", "  model: test-model", "providers:", "  sample:",
     "    protocol: openai-chat-compatible", "    baseUrl: http://127.0.0.1:1",
