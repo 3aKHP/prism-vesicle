@@ -102,7 +102,9 @@ fn read_server(
                 let (key, value) = yaml_field(entry.line.text)
                     .filter(|_| entry.body.is_empty())
                     .ok_or_else(|| entry.error("config.invalid_mcp_header"))?;
-                let value = expansion.expand(&value).map_err(|code| entry.error(code))?;
+                let value = expansion
+                    .expand(&unquote(&value))
+                    .map_err(|code| entry.error(code))?;
                 server.headers.insert(key.to_owned(), value);
             }
             continue;
@@ -151,7 +153,9 @@ fn read_server(
         if !item.body.is_empty() {
             return Err(item.error("config.unexpected_section"));
         }
-        let value = expansion.expand(&value).map_err(|code| item.error(code))?;
+        let value = expansion
+            .expand(&unquote(&value))
+            .map_err(|code| item.error(code))?;
         match key {
             "enabled" => {
                 server.enabled =
@@ -231,7 +235,9 @@ fn read_list(
     if !item.body.is_empty() {
         return Err(item.error("config.invalid_mcp_list"));
     }
-    let text = expansion.expand(value).map_err(|code| item.error(code))?;
+    let text = expansion
+        .expand(&unquote(value))
+        .map_err(|code| item.error(code))?;
     let inner = text
         .trim_matches(config_space)
         .strip_prefix('[')

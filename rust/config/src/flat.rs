@@ -54,10 +54,19 @@ pub(super) fn permissions(source: &str) -> Result<String, ConfigError> {
 fn on_path(name: &str) -> Option<PathBuf> {
     env::var_os("PATH").and_then(|paths| {
         env::split_paths(&paths)
-            .filter(|directory| directory.is_absolute())
             .map(|directory| directory.join(name))
-            .find(|path| path.is_file())
+            .find(|path| executable(path))
     })
+}
+
+fn executable(path: &Path) -> bool {
+    if !path.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    return rustix::fs::access(path, rustix::fs::Access::EXEC_OK).is_ok();
+    #[cfg(not(unix))]
+    true
 }
 
 #[cfg(not(windows))]
