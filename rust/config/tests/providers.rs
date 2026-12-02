@@ -61,6 +61,7 @@ fn file_credential_wins_over_process_and_empty_file_slot_masks_fallback() {
 
 #[test]
 fn rejects_inline_keys_invalid_profile_combinations_and_unusable_budget() {
+    let example = EXAMPLE.replace("\r\n", "\n");
     for (from, to, expected) in [
         (
             "apiKeyEnv: DEEPSEEK_API_KEY",
@@ -78,12 +79,25 @@ fn rejects_inline_keys_invalid_profile_combinations_and_unusable_budget() {
             "config.invalid_auto_compact_budget",
         ),
     ] {
-        let source = EXAMPLE.replacen(from, to, 1);
-        assert_ne!(source, EXAMPLE);
+        let source = example.replacen(from, to, 1);
+        assert_ne!(source, example);
         let error = ProviderRegistry::parse(&source)
             .err()
             .expect("reject invalid source");
         assert_eq!(error.code, expected);
         assert!(!format!("{error:?}").contains("synthetic-inline-value"));
     }
+}
+
+#[test]
+fn selected_config_normalizes_url_and_rejects_an_empty_selection() {
+    let source = EXAMPLE
+        .replace("http://127.0.0.1:11434/v1", "http://127.0.0.1:11434/v1///")
+        .replace("      - qwen3", "      - \"\"\n      - qwen3");
+    let registry = ProviderRegistry::parse(&source).unwrap();
+    assert!(registry.select(Some("local"), None).is_err());
+    assert!(registry.select(Some("local"), Some("")).is_err());
+    let selection = registry.select(Some("local"), Some("qwen3")).unwrap();
+    assert_eq!(selection.profile.base_url, "http://127.0.0.1:11434/v1///");
+    assert_eq!(selection.base_url, "http://127.0.0.1:11434/v1");
 }

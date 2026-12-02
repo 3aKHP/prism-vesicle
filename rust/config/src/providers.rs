@@ -52,6 +52,7 @@ pub struct ProviderProfile {
 pub struct ProviderConfig<'a> {
     pub profile: &'a ProviderProfile,
     pub model: &'a ProviderModel,
+    pub base_url: &'a str,
 }
 
 impl ProviderConfig<'_> {
@@ -134,12 +135,19 @@ impl ProviderRegistry {
                     profile.models.first().map_or("", |model| model.id.as_str())
                 }
             });
+        if selected.is_empty() {
+            return Err("config.unknown_model".into());
+        }
         let model = profile
             .models
             .iter()
             .find(|entry| entry.id == selected)
             .ok_or("config.unknown_model")?;
-        Ok(ProviderConfig { profile, model })
+        Ok(ProviderConfig {
+            profile,
+            model,
+            base_url: profile.base_url.trim_end_matches('/'),
+        })
     }
 }
 
