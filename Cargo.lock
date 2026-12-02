@@ -2220,7 +2220,17 @@ dependencies = [
  "sha2",
  "tempfile",
  "vesicle-attachments",
+ "vesicle-harness",
  "vesicle-session",
+]
+
+[[package]]
+name = "vesicle-harness"
+version = "2.0.0-dev.1"
+dependencies = [
+ "serde",
+ "serde_json",
+ "sha2",
 ]
 
 [[package]]

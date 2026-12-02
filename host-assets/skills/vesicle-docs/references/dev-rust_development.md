@@ -16,6 +16,12 @@ The inspection command reads a regular UTF-8 JSONL file, bounded to 16 MiB. It a
 
 Build the development CLI and run `bun scripts/smoke/migration/rust-config.ts` to compare the native and TypeScript commands against isolated directory overrides and a project-local `.env` canary. Pass an optional TypeScript checkout path to use a fixed oracle. CI runs the comparison on Linux and native Windows.
 
+### Harness inventory
+
+`vesicle-rust-dev assets verify-inventory DIRECTORY` checks an extracted pack with a `manifest.json` file. Add `--bundled` to check a directory with `harness-manifest.json` and its `assets/` tree. The command validates the manifest shape and binding references, matches regular files against the exact listed inventory, checks all SHA-256 values, and rejects symbolic links and Windows reparse points. The JSON result reports the manifest SHA-256, pack identity, source state, Adapter identity and asset count. Host capability, Engine and Agent semantics are separate checks for activation.
+
+The development reader bounds a manifest to 4 MiB, each asset to 64 MiB, and the total verified assets to 256 MiB. Run `bun scripts/smoke/migration/rust-harness-inventory.ts` after building the native CLI to check the bundled and extracted layouts, hash corruption, unlisted or missing files, undeclared bindings, duplicate keys, and redirected paths.
+
 ### Supported inspection subset
 
 The JSON result has `schemaVersion: 1`, `mode: "read-only-inspection"`, all normalized `records`, `activeBranch`, `hostPreferences`, additive `hostState`, and `attachmentsVerified: false`. Missing legacy UUIDs become `<sessionId>:legacy:<record-index>`; missing parents follow the preceding record. Candidate markers must point to a content leaf and name its nearest owning user turn. Explicit `--head` selects that record's ancestor chain; the default follows the physical tail. Host engine/provider/model/reasoning/permission preferences instead follow the full physical order, including records outside the selected branch. Reading a recorded permission mode never activates it.

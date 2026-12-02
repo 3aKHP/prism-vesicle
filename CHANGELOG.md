@@ -8,6 +8,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ### Added
 
+- **Rust Harness inventory verification.** The development CLI checks bundled and extracted Harness manifest shapes, referenced assets, the exact file inventory and SHA-256 values. It rejects redirected entries and reports pack identity.
+
 - **Rust configuration path.** The development CLI can resolve the user configuration directory using Vesicle's existing host override precedence without reading configuration or secret files.
 
 - **Rust terminal editor probe.** A native terminal fixture exercises a CJK draft with wrapping, paste, undo and a cancellable Markdown stream. It includes sample English and Simplified Chinese host labels.
