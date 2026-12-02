@@ -23,17 +23,14 @@ pub(super) struct PreferenceDirectory {
     _root: File,
 }
 
-#[cfg(unix)]
-pub(super) fn pin_write_directory(path: &Path) -> Result<PreferenceDirectory, ConfigError> {
+#[cfg(target_os = "linux")]
+pub(super) fn pin_write_directory(_path: &Path) -> Result<PreferenceDirectory, ConfigError> {
     use rustix::{
         fs::{CWD, Mode, OFlags, mkdirat, openat},
         io::Errno,
     };
 
-    #[cfg(target_os = "linux")]
     let flags = OFlags::PATH;
-    #[cfg(not(target_os = "linux"))]
-    let flags = OFlags::RDONLY;
     let flags = flags | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
     let root = openat(CWD, ".", flags, Mode::empty()).map_err(|_| "config.project_unavailable")?;
     match mkdirat(&root, ".vesicle", Mode::from_raw_mode(0o700)) {
@@ -45,18 +42,19 @@ pub(super) fn pin_write_directory(path: &Path) -> Result<PreferenceDirectory, Co
             Errno::LOOP | Errno::NOTDIR => "config.preferences_redirected",
             _ => "config.read_failed",
         })?;
-    #[cfg(target_os = "linux")]
     let path = {
         use std::os::fd::AsRawFd;
-        let _ = path;
         PathBuf::from(format!("/proc/self/fd/{}", directory.as_raw_fd()))
     };
-    #[cfg(not(target_os = "linux"))]
-    let path = path.parent().ok_or("config.invalid_path")?.to_owned();
     Ok(PreferenceDirectory {
         path,
         _directory: File::from(directory),
     })
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+pub(super) fn pin_write_directory(_path: &Path) -> Result<PreferenceDirectory, ConfigError> {
+    Err("config.preferences_write_platform_unsupported".into())
 }
 
 #[cfg(windows)]
@@ -65,13 +63,13 @@ pub(super) fn pin_write_directory(path: &Path) -> Result<PreferenceDirectory, Co
 
     let directory = path.parent().ok_or("config.invalid_path")?;
     let root = directory.parent().ok_or("config.invalid_path")?;
-    let root = open_windows(root, true)?.ok_or("config.project_unavailable")?;
+    let root = open_windows(root, true, true)?.ok_or("config.project_unavailable")?;
     match fs::create_dir(directory) {
         Ok(()) => {}
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
         Err(_) => return Err("config.create_directory_failed".into()),
     }
-    let held = open_windows(directory, true)?.ok_or("config.read_failed")?;
+    let held = open_windows(directory, true, true)?.ok_or("config.read_failed")?;
     Ok(PreferenceDirectory {
         path: directory.to_owned(),
         _directory: held,
@@ -118,15 +116,17 @@ pub(super) fn read_preferences(path: &Path) -> Result<Option<String>, ConfigErro
     let directory = path.parent().ok_or("config.invalid_path")?;
     let root = directory.parent().ok_or("config.invalid_path")?;
     // Keep both names stable while opening the file.
-    let _root = open_windows(root, true)?.ok_or("config.project_unavailable")?;
-    let Some(_directory) = open_windows(directory, true)? else {
+    let _root = open_windows(root, true, false)?.ok_or("config.project_unavailable")?;
+    let Some(_directory) = open_windows(directory, true, false)? else {
         return Ok(None);
     };
-    open_windows(path, false)?.map(read_open_file).transpose()
+    open_windows(path, false, false)?
+        .map(read_open_file)
+        .transpose()
 }
 
 #[cfg(windows)]
-fn open_windows(path: &Path, directory: bool) -> Result<Option<File>, ConfigError> {
+fn open_windows(path: &Path, directory: bool, writer: bool) -> Result<Option<File>, ConfigError> {
     use std::{
         io,
         os::windows::fs::{MetadataExt, OpenOptionsExt},
@@ -135,10 +135,12 @@ fn open_windows(path: &Path, directory: bool) -> Result<Option<File>, ConfigErro
     const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
     const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
     const FILE_SHARE_READ: u32 = 0x0000_0001;
+    const FILE_SHARE_WRITE: u32 = 0x0000_0002;
     const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
 
     let mut options = File::options();
-    options.read(true).share_mode(FILE_SHARE_READ).custom_flags(
+    let share = FILE_SHARE_READ | if writer { FILE_SHARE_WRITE } else { 0 };
+    options.read(true).share_mode(share).custom_flags(
         FILE_FLAG_OPEN_REPARSE_POINT
             | if directory {
                 FILE_FLAG_BACKUP_SEMANTICS

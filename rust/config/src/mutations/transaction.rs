@@ -10,6 +10,7 @@ use crate::{
 
 pub(super) struct EditTarget {
     pub path: String,
+    target: PathBuf,
     original: Option<String>,
     directory: PathBuf,
 }
@@ -20,18 +21,15 @@ impl EditTarget {
     }
 
     pub fn remove(&self) -> Result<(), ConfigError> {
-        remove_text(
-            Path::new(&self.path),
-            self.source().ok_or("config.changed")?,
-        )
+        remove_text(&self.target, self.source().ok_or("config.changed")?)
     }
 
     fn stage(&self, candidate: &str, secret: bool) -> Result<tempfile::NamedTempFile, ConfigError> {
-        stage_text(Path::new(&self.path), &self.directory, candidate, secret)
+        stage_text(&self.target, &self.directory, candidate, secret)
     }
 
     fn publish(&self, staged: tempfile::NamedTempFile) -> Result<(), ConfigError> {
-        publish_staged(Path::new(&self.path), self.source(), staged)
+        publish_staged(&self.target, self.source(), staged)
     }
 }
 
@@ -46,7 +44,7 @@ impl EditTransaction {
         let mut config = target(path)?;
         let mut environment = target(env_path)?;
         if config.directory == environment.directory
-            && same_file_name(Path::new(&config.path), Path::new(&environment.path))
+            && same_file_name(&config.target, &environment.target)
         {
             return Err("config.overlapping_paths".into());
         }
@@ -57,8 +55,8 @@ impl EditTransaction {
             .iter()
             .map(|directory| lock_directory(directory))
             .collect::<Result<_, _>>()?;
-        config.original = read_for_edit(Path::new(&config.path))?;
-        environment.original = read_for_edit(Path::new(&environment.path))?;
+        config.original = read_for_edit(&config.target)?;
+        environment.original = read_for_edit(&environment.target)?;
         Ok(Self {
             config,
             environment,
@@ -105,12 +103,12 @@ impl EditTransaction {
             .source()
             .map(|source| self.environment.stage(source, true))
             .transpose()?;
-        if read_for_edit(Path::new(&self.config.path))?.as_deref() != self.config.source() {
+        if read_for_edit(&self.config.target)?.as_deref() != self.config.source() {
             return Err("config.changed".into());
         }
         self.environment.publish(env_stage)?;
         if let Err(error) = self.config.publish(config) {
-            let target = Path::new(&self.environment.path);
+            let target = &self.environment.target;
             let restored = match rollback {
                 Some(staged) => publish_staged(target, Some(environment), staged),
                 None => remove_text(target, environment),
@@ -126,11 +124,14 @@ impl EditTransaction {
 }
 
 fn target(path: String) -> Result<EditTarget, ConfigError> {
-    let directory = parent(Path::new(&path))?;
+    let requested = Path::new(&path);
+    let directory = parent(requested)?;
     fs::create_dir_all(directory).map_err(|_| "config.create_directory_failed")?;
     let directory = directory.canonicalize().map_err(|_| "config.read_failed")?;
+    let target = directory.join(requested.file_name().ok_or("config.invalid_path")?);
     Ok(EditTarget {
         path,
+        target,
         original: None,
         directory,
     })

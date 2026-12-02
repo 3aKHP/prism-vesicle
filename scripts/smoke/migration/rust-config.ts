@@ -327,7 +327,7 @@ try {
     const snapshot = () => Promise.all(paths.map(async path => await Bun.file(path).exists() ? readFile(path) : undefined));
     const originals = await snapshot();
     const native = await nativeEdit(...args);
-    assert.equal(native.exit, 0, native.stderr);
+    assert.equal(native.exit, 0, args[0] + " " + args[1] + "\n" + native.stderr);
     const updates = await snapshot();
     async function restore(contents: Array<Buffer | undefined>) {
       await Promise.all(paths.map((path, index) => contents[index] ? writeFile(path, contents[index]!) : rm(path, { force: true })));
