@@ -244,7 +244,7 @@ try {
   const mcpPath = join(providerParent, "mcp.yaml");
   const mcpSource = [
     "enabled: true", "servers:", "  example:",
-    "    url: http://127.0.0.1:1/mcp", "    negotiation: auto",
+    "    url: http://127.0.0.1:1/mcp", "    negotiation: auto", "    timeoutSeconds: 0x1e",
     "    supportedProtocolVersions: [2026-07-28, 2025-03-26]",
     "    enabledEngines:", "      - etl", "    headers:",
     '      Authorization: "Bearer ' + "$" + '{SAMPLE_FAKE_KEY}"', "",
@@ -279,6 +279,33 @@ try {
   }
   assert(!invalidNative.stdout.includes("fake-value-do-not-print"));
   assert.deepEqual(await treeManifest(sandbox), invalidBefore);
+  await writeFile(permissionsPath, validPermissions.replace("auto", windows ? "posix-sh" : "cmd"));
+  await writeFile(mcpPath, mcpSource.replace("    negotiation: auto", "    transport: " + "$" + "{SAMPLE_FAKE_KEY}"));
+  const [redacted, invalidTransport] = await validate();
+  assert.equal(redacted.exit, 1);
+  assert.equal(invalidTransport.exit, 1);
+  const rows = JSON.parse(redacted.stdout).results;
+  const referenceRows = JSON.parse(invalidTransport.stdout).results;
+  assert.deepEqual(rows[2], referenceRows[2]);
+  assert.match(rows[2].detail, /runtime unavailable/);
+  assert.match(rows[3].detail, /unsupported_mcp_transport on line 5/);
+  assert(!(redacted.stdout + redacted.stderr).includes("fake-value-do-not-print"));
+  const placeholder = "$" + "{SAMPLE_FAKE_KEY}";
+  await writeFile(file, "SAMPLE_FAKE_KEY=" + "s".repeat(262_144) + "\n");
+  await writeFile(mcpPath, [
+    "servers:", "  example:", "    url: http://127.0.0.1:1/mcp", "    headers:",
+    ...Array.from({ length: 17 }, (_, index) => `      X-Sample-${index}: ${placeholder}`), "",
+  ].join("\n"));
+  const aggregate = await capture([binary, "config", "validate"], cwd, viewEnv);
+  assert.equal(aggregate.exit, 1);
+  assert.match(JSON.parse(aggregate.stdout).results[3].detail, /mcp_expansion_too_large on line/);
+  await writeFile(mcpPath, mcpSource.replace("      - etl", "      - etl\n      - unsupported-engine"));
+  const nested = await capture([binary, "config", "validate"], cwd, viewEnv);
+  assert.match(JSON.parse(nested.stdout).results[3].detail, /unknown_mcp_engine on line 10/);
+  await rm(provider);
+  await writeFile(file, "malformed env\n");
+  const missingProvider = await capture([binary, "config", "validate"], cwd, viewEnv);
+  assert.equal(JSON.parse(missingProvider.stdout).results[0].detail, "config.providers_missing");
   console.log(JSON.stringify({
     matched: cases.map(([scenario]) => scenario), invalidArgumentsRejected: true, fixtureUnchanged: true,
     sanitizedEnvironment: "passed", secretSlotEdits: "passed", configViews: "passed", configValidation: "passed",

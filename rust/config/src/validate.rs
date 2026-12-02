@@ -41,8 +41,12 @@ pub fn validate_configuration() -> Result<ValidationReport, ConfigError> {
         Preferences,
     ] {
         let detail = match view {
-            Providers => environment.as_ref().map_err(|error| *error).and_then(|_| {
-                let registry = ProviderRegistry::load()?;
+            Providers => load(view).and_then(|source| {
+                let source = source
+                    .filter(|source| !source.is_empty())
+                    .ok_or("config.providers_missing")?;
+                environment.as_ref().map_err(|error| *error)?;
+                let registry = ProviderRegistry::parse(&source)?;
                 Ok(format!(
                     "{} provider(s), default: {}/{}",
                     registry.providers.len(),

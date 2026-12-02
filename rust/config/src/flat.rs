@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, env, path::Path, path::PathBuf};
 
 use crate::{
     ConfigError,
@@ -41,9 +41,104 @@ pub(super) fn permissions(source: &str) -> Result<String, ConfigError> {
     if !SHELLS.contains(&interpreter) {
         return Err("config.invalid_shell_interpreter".into());
     }
+    let availability = if shell_available(interpreter) {
+        String::new()
+    } else {
+        format!(" (runtime unavailable: {interpreter})")
+    };
     Ok(format!(
-        "defaultMode={mode}, shellExec={shell}, shellInterpreter={interpreter}"
+        "defaultMode={mode}, shellExec={shell}, shellInterpreter={interpreter}{availability}"
     ))
+}
+
+fn on_path(name: &str) -> Option<PathBuf> {
+    env::var_os("PATH").and_then(|paths| {
+        env::split_paths(&paths)
+            .filter(|directory| directory.is_absolute())
+            .map(|directory| directory.join(name))
+            .find(|path| path.is_file())
+    })
+}
+
+#[cfg(not(windows))]
+fn shell_available(interpreter: &str) -> bool {
+    match interpreter {
+        "auto" | "posix-sh" => Path::new("/bin/sh").is_file(),
+        "bash" | "zsh" | "fish" => {
+            on_path(interpreter).is_some()
+                || Path::new("/bin").join(interpreter).is_file()
+                || Path::new("/usr/bin").join(interpreter).is_file()
+        }
+        "nushell" => {
+            on_path("nu").is_some()
+                || ["/usr/bin/nu", "/usr/local/bin/nu"]
+                    .iter()
+                    .any(|path| Path::new(path).is_file())
+                || env::var_os("HOME")
+                    .is_some_and(|home| Path::new(&home).join(".cargo/bin/nu").is_file())
+        }
+        _ => false,
+    }
+}
+
+#[cfg(windows)]
+fn shell_available(interpreter: &str) -> bool {
+    let system = env::var_os("SystemRoot")
+        .or_else(|| env::var_os("WINDIR"))
+        .unwrap_or_else(|| r"C:\Windows".into());
+    let system = Path::new(&system);
+    let programs = env::var_os("ProgramFiles").unwrap_or_else(|| r"C:\Program Files".into());
+    let programs = Path::new(&programs);
+    match interpreter {
+        "auto" => shell_available("powershell-7") || shell_available("windows-powershell-5.1"),
+        "powershell-7" => {
+            programs.join("PowerShell/7/pwsh.exe").is_file() || on_path("pwsh.exe").is_some()
+        }
+        "windows-powershell-5.1" => {
+            system
+                .join("System32/WindowsPowerShell/v1.0/powershell.exe")
+                .is_file()
+                || on_path("powershell.exe").is_some()
+        }
+        "cmd" => {
+            system.join("System32/cmd.exe").is_file()
+                || env::var_os("ComSpec").is_some_and(|path| Path::new(&path).is_file())
+                || on_path("cmd.exe").is_some()
+        }
+        "git-bash" => [
+            Some(programs.join("Git/bin/bash.exe")),
+            on_path("git.exe")
+                .and_then(|p| p.parent()?.parent().map(|root| root.join("bin/bash.exe"))),
+            on_path("bash.exe"),
+        ]
+        .into_iter()
+        .flatten()
+        .any(|bash| {
+            bash.is_file()
+                && bash.parent().is_some_and(|bin| {
+                    bin.file_name()
+                        .is_some_and(|part| part.eq_ignore_ascii_case("bin"))
+                        && bin.parent().is_some_and(|parent| {
+                            let root = if parent
+                                .file_name()
+                                .is_some_and(|part| part.eq_ignore_ascii_case("usr"))
+                            {
+                                parent.parent().unwrap_or(parent)
+                            } else {
+                                parent
+                            };
+                            root.join("cmd/git.exe").is_file()
+                        })
+                })
+        }),
+        "nushell" => {
+            on_path("nu.exe").is_some()
+                || env::var_os("USERPROFILE")
+                    .or_else(|| env::var_os("HOME"))
+                    .is_some_and(|home| Path::new(&home).join(".cargo/bin/nu.exe").is_file())
+        }
+        _ => false,
+    }
 }
 
 pub(super) fn settings(source: &str) -> Result<String, ConfigError> {

@@ -67,6 +67,35 @@ pub(super) fn yaml_field(text: &str) -> Option<(&str, String)> {
     (!key.is_empty()).then_some((key, value))
 }
 
+pub(super) fn number(value: &str) -> Option<f64> {
+    let value = value.trim_matches(config_space);
+    let parsed = if value.is_empty() {
+        0.0
+    } else if let Some((radix, digits)) = radix_digits(value) {
+        if digits.is_empty() {
+            return None;
+        }
+        digits.chars().try_fold(0.0, |value, digit| {
+            digit
+                .to_digit(radix)
+                .map(|digit| value * f64::from(radix) + f64::from(digit))
+        })?
+    } else {
+        value.parse().ok()?
+    };
+    parsed.is_finite().then_some(parsed)
+}
+
+fn radix_digits(value: &str) -> Option<(u32, &str)> {
+    let radix = match value.as_bytes().get(..2)? {
+        b"0x" | b"0X" => 16,
+        b"0o" | b"0O" => 8,
+        b"0b" | b"0B" => 2,
+        _ => return None,
+    };
+    Some((radix, &value[2..]))
+}
+
 pub(super) fn entries<'a>(
     mut lines: &'a [Line<'a>],
     indent: usize,

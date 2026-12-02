@@ -4,7 +4,7 @@ use crate::{
     ConfigError, Dotenv,
     dotenv::{config_space, unquote, valid_key},
     files::FILE_LIMIT,
-    source::{Entry, Line, entries, significant_lines, yaml_field},
+    source::{Entry, entries, number, significant_lines, yaml_field},
 };
 
 const MODERN: &str = "2026-07-28";
@@ -46,6 +46,10 @@ impl McpRegistry {
             servers: Vec::new(),
         };
         let mut ids = BTreeSet::new();
+        let mut expansion = Expansion {
+            environment,
+            remaining: FILE_LIMIT,
+        };
         for section in entries(&lines, 0)? {
             if section.line.text == "servers:" {
                 for item in entries(section.body, 2)? {
@@ -55,7 +59,7 @@ impl McpRegistry {
                     }
                     registry
                         .servers
-                        .push(read_server(id, item.body, environment)?);
+                        .push(read_server(id, &item, &mut expansion)?);
                 }
             } else {
                 let (key, value) = section.field()?;
@@ -72,8 +76,8 @@ impl McpRegistry {
 
 fn read_server(
     id: &str,
-    lines: &[Line<'_>],
-    environment: &Dotenv,
+    owner: &Entry<'_>,
+    expansion: &mut Expansion<'_>,
 ) -> Result<McpServer, ConfigError> {
     let mut server = McpServer {
         id: id.to_owned(),
@@ -90,7 +94,7 @@ fn read_server(
         enabled_engines: Vec::new(),
     };
     let mut explicit_versions = false;
-    for item in entries(lines, 4)? {
+    for item in entries(owner.body, 4)? {
         let (key, value) =
             yaml_field(item.line.text).ok_or_else(|| item.error("config.invalid_field"))?;
         if item.line.text == "headers:" {
@@ -98,15 +102,14 @@ fn read_server(
                 let (key, value) = yaml_field(entry.line.text)
                     .filter(|_| entry.body.is_empty())
                     .ok_or_else(|| entry.error("config.invalid_mcp_header"))?;
-                let value =
-                    expand(&unquote(&value), environment).map_err(|code| entry.error(code))?;
+                let value = expansion.expand(&value).map_err(|code| entry.error(code))?;
                 server.headers.insert(key.to_owned(), value);
             }
             continue;
         }
         if let Some(kind) = list_kind(key) {
             let nested = item.line.text.strip_suffix(':') == Some(key) && value.is_empty();
-            let values = read_list(&item, &value, nested, environment)?;
+            let values = read_list(&item, &value, nested, expansion)?;
             let field = match kind {
                 "include" => &mut server.include_tools,
                 "exclude" => &mut server.exclude_tools,
@@ -119,17 +122,22 @@ fn read_server(
             if !nested {
                 field.clear();
             }
-            for value in values {
+            for (line, value) in values {
                 if matches!(kind, "engines" | "revisions") {
                     let value = value.trim_matches(config_space);
                     if value.is_empty() {
                         continue;
                     }
                     if kind == "engines" && !ENGINES.contains(&value) {
-                        return Err(item.error("config.unknown_mcp_engine"));
+                        return Err(list_error(line, "config.unknown_mcp_engine"));
                     }
-                    if kind == "revisions" && !revision(value) {
-                        return Err(item.error("config.invalid_mcp_revision"));
+                    if kind == "revisions" {
+                        if !revision(value) {
+                            return Err(list_error(line, "config.invalid_mcp_revision"));
+                        }
+                        if value != MODERN {
+                            continue;
+                        }
                     }
                     if !field.iter().any(|existing| existing == value) {
                         field.push(value.to_owned());
@@ -143,7 +151,7 @@ fn read_server(
         if !item.body.is_empty() {
             return Err(item.error("config.unexpected_section"));
         }
-        let value = expand(&unquote(&value), environment).map_err(|code| item.error(code))?;
+        let value = expansion.expand(&value).map_err(|code| item.error(code))?;
         match key {
             "enabled" => {
                 server.enabled =
@@ -154,11 +162,8 @@ fn read_server(
             "transport" => return Err(item.error("config.unsupported_mcp_transport")),
             "url" => server.url = value,
             "timeoutSeconds" | "timeout_seconds" => {
-                server.timeout_seconds = value
-                    .trim_matches(config_space)
-                    .parse::<f64>()
-                    .ok()
-                    .filter(|value| value.is_finite() && *value > 0.0)
+                server.timeout_seconds = number(&value)
+                    .filter(|value| *value > 0.0)
                     .ok_or_else(|| item.error("config.invalid_mcp_timeout"))?;
             }
             "protocolVersion" | "protocol_version" => server.protocol_version = value,
@@ -178,14 +183,11 @@ fn read_server(
         }
     }
     if server.url.is_empty() {
-        return Err("config.mcp_url_missing".into());
+        return Err(owner.error("config.mcp_url_missing"));
     }
     if explicit_versions {
-        server
-            .supported_protocol_versions
-            .retain(|version| version == MODERN);
         if server.supported_protocol_versions.is_empty() {
-            return Err("config.unsupported_mcp_revisions".into());
+            return Err(owner.error("config.unsupported_mcp_revisions"));
         }
     } else {
         server.supported_protocol_versions.push(MODERN.into());
@@ -207,8 +209,8 @@ fn read_list(
     item: &Entry<'_>,
     value: &str,
     nested: bool,
-    environment: &Dotenv,
-) -> Result<Vec<String>, ConfigError> {
+    expansion: &mut Expansion<'_>,
+) -> Result<Vec<(usize, String)>, ConfigError> {
     if nested {
         return entries(item.body, 6)?
             .into_iter()
@@ -219,7 +221,9 @@ fn read_list(
                     .strip_prefix("- ")
                     .filter(|_| entry.body.is_empty())
                     .ok_or_else(|| entry.error("config.invalid_mcp_list"))?;
-                expand(&unquote(text.trim_matches(config_space)), environment)
+                expansion
+                    .expand(&unquote(text.trim_matches(config_space)))
+                    .map(|value| (entry.line.number, value))
                     .map_err(|code| entry.error(code))
             })
             .collect();
@@ -227,7 +231,7 @@ fn read_list(
     if !item.body.is_empty() {
         return Err(item.error("config.invalid_mcp_list"));
     }
-    let text = expand(&unquote(value), environment).map_err(|code| item.error(code))?;
+    let text = expansion.expand(value).map_err(|code| item.error(code))?;
     let inner = text
         .trim_matches(config_space)
         .strip_prefix('[')
@@ -237,43 +241,72 @@ fn read_list(
         .split(',')
         .map(|text| unquote(text.trim_matches(config_space)))
         .filter(|text| !text.is_empty())
+        .map(|text| (item.line.number, text))
         .collect())
 }
 
-fn expand(mut input: &str, environment: &Dotenv) -> Result<String, &'static str> {
-    const OPEN: &str = concat!("$", "{");
-    let mut output = String::new();
-    while let Some((prefix, rest)) = input.split_once(OPEN) {
-        append_expansion(&mut output, prefix)?;
-        if let Some((expression, tail)) = rest.split_once('}') {
-            let (key, fallback) = expression
-                .split_once(":-")
-                .map_or((expression, None), |(key, text)| (key, Some(text)));
-            if valid_key(key) {
-                if let Some(value) = environment.effective_value(key) {
-                    append_expansion(&mut output, &value)?;
-                } else if let Some(value) = fallback {
-                    append_expansion(&mut output, value)?;
-                } else {
-                    return Err("config.mcp_environment_missing");
-                }
-                input = tail;
-                continue;
-            }
-        }
-        append_expansion(&mut output, OPEN)?;
-        input = rest;
+fn list_error(line: usize, code: &'static str) -> ConfigError {
+    ConfigError {
+        code,
+        line: Some(line),
     }
-    append_expansion(&mut output, input)?;
-    Ok(output)
 }
 
-fn append_expansion(output: &mut String, value: &str) -> Result<(), &'static str> {
-    if value.len() > FILE_LIMIT - output.len() {
-        return Err("config.mcp_expansion_too_large");
+struct Expansion<'a> {
+    environment: &'a Dotenv,
+    remaining: usize,
+}
+
+impl Expansion<'_> {
+    fn expand(&mut self, mut input: &str) -> Result<String, &'static str> {
+        const OPEN: &str = concat!("$", "{");
+        let mut output = String::new();
+        while let Some((prefix, rest)) = input.split_once(OPEN) {
+            self.append(&mut output, prefix)?;
+            let key_length = rest
+                .bytes()
+                .take_while(|byte| byte.is_ascii_alphanumeric() || *byte == b'_')
+                .count();
+            let (key, suffix) = rest.split_at(key_length);
+            if valid_key(key) {
+                let expression = if let Some(tail) = suffix.strip_prefix('}') {
+                    Some((None, tail))
+                } else if let Some(fallback) = suffix.strip_prefix(":-") {
+                    let Some((fallback, tail)) = fallback.split_once('}') else {
+                        self.append(&mut output, OPEN)?;
+                        input = rest;
+                        break;
+                    };
+                    Some((Some(fallback), tail))
+                } else {
+                    None
+                };
+                if let Some((fallback, tail)) = expression {
+                    let value = self.environment.effective_value(key);
+                    let value = value
+                        .as_deref()
+                        .or(fallback)
+                        .ok_or("config.mcp_environment_missing")?;
+                    self.append(&mut output, value)?;
+                    input = tail;
+                    continue;
+                }
+            }
+            self.append(&mut output, OPEN)?;
+            input = rest;
+        }
+        self.append(&mut output, input)?;
+        Ok(output)
     }
-    output.push_str(value);
-    Ok(())
+
+    fn append(&mut self, output: &mut String, value: &str) -> Result<(), &'static str> {
+        self.remaining = self
+            .remaining
+            .checked_sub(value.len())
+            .ok_or("config.mcp_expansion_too_large")?;
+        output.push_str(value);
+        Ok(())
+    }
 }
 
 fn revision(value: &str) -> bool {
