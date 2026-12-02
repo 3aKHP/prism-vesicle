@@ -41,8 +41,16 @@ pub(super) struct EditTransaction {
 
 impl EditTransaction {
     pub fn open(path: String, env_path: String) -> Result<Self, ConfigError> {
-        let mut config = target(path)?;
-        let mut environment = target(env_path)?;
+        let config_parent = parent(Path::new(&path))?;
+        let env_parent = parent(Path::new(&env_path))?;
+        let config_directory = resolve_parent(config_parent)?;
+        let env_directory = if config_parent == env_parent {
+            config_directory.clone()
+        } else {
+            resolve_parent(env_parent)?
+        };
+        let mut config = target(path, config_directory)?;
+        let mut environment = target(env_path, env_directory)?;
         if config.directory == environment.directory
             && same_file_name(&config.target, &environment.target)
         {
@@ -123,11 +131,8 @@ impl EditTransaction {
     }
 }
 
-fn target(path: String) -> Result<EditTarget, ConfigError> {
+fn target(path: String, directory: PathBuf) -> Result<EditTarget, ConfigError> {
     let requested = Path::new(&path);
-    let directory = parent(requested)?;
-    fs::create_dir_all(directory).map_err(|_| "config.create_directory_failed")?;
-    let directory = directory.canonicalize().map_err(|_| "config.read_failed")?;
     let target = directory.join(requested.file_name().ok_or("config.invalid_path")?);
     Ok(EditTarget {
         path,
@@ -135,6 +140,13 @@ fn target(path: String) -> Result<EditTarget, ConfigError> {
         original: None,
         directory,
     })
+}
+
+fn resolve_parent(directory: &Path) -> Result<PathBuf, ConfigError> {
+    fs::create_dir_all(directory).map_err(|_| "config.create_directory_failed")?;
+    directory
+        .canonicalize()
+        .map_err(|_| "config.read_failed".into())
 }
 
 fn same_file_name(a: &Path, b: &Path) -> bool {
