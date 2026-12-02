@@ -119,6 +119,10 @@ jobs:
         if: steps.rust.outputs.enabled == 'true'
         timeout-minutes: 2
         run: bun scripts/smoke/migration/rust-config.ts
+      - name: Verify Rust bundled and managed Harness inventory
+        if: steps.rust.outputs.enabled == 'true'
+        timeout-minutes: 2
+        run: bun scripts/smoke/migration/rust-harness-inventory.ts
       - name: Compare read-only Rust session inspection with TS records
         if: steps.rust.outputs.enabled == 'true'
         timeout-minutes: 2

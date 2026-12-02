@@ -6,7 +6,7 @@ The experimental root Cargo workspace is separate from the supported TypeScript 
 
 ## Current Surface
 
-`rust/cli` dispatches `--help` / `-h`, `--version` / `-V`, configuration and environment commands, `inspect-session FILE [--head UUID]`, `verify-attachments PROJECT FILE [--head UUID]`, and the candidate recovery fixture described below. No arguments show help. Invalid `config` arguments exit 1 with usage on stderr. Other unsupported commands or extra arguments exit 2. Configuration and inspection errors exit 1, emit a JSON error code and optional source line on stderr, and emit no success document. Output-write failures also exit 1.
+`rust/cli` dispatches `--help` / `-h`, `--version` / `-V`, configuration and environment commands, `assets verify-inventory`, `inspect-session FILE [--head UUID]`, `verify-attachments PROJECT FILE [--head UUID]`, and the candidate recovery fixture described below. No arguments show help. Invalid `config` arguments exit 1 with usage on stderr. Other unsupported commands or extra arguments exit 2. Configuration and inspection errors exit 1, emit a JSON error code and optional source line on stderr, and emit no success document. Output-write failures also exit 1.
 
 The inspection command reads a regular UTF-8 JSONL file, bounded to 16 MiB. It accepts an explicit host path, including an absolute path; it is a developer command, not a model-visible path-guarded tool. It does not load host configuration, contact providers, write a session, restore files or run a TS backend. The pure `rust/session` library owns normalization, branch selection and persisted host-state projection; the CLI owns session-file I/O. `rust/attachments` owns bounded, read-only attachment verification. Future TUI consumers must call domain/host interfaces rather than own persistence or permissions.
 
@@ -19,6 +19,12 @@ Build the development CLI and run `bun scripts/smoke/migration/rust-config.ts` t
 `config show env` reports empty and occupied slots, masks disabled assignments and malformed lines, and shows only the proxy scheme, host and port with a credential marker. `config env-set-empty KEY` refuses to overwrite a nonempty slot. `config env-set-proxy URL` accepts HTTP(S) proxy URLs without credentials. `config env-remove KEY` removes matching assignments and retains unrelated comments and malformed lines. All four commands use the user-level `.env` beside the provider registry. Reads require a UTF-8 regular file of at most 4 MiB.
 
 Rust writers in one configuration directory share an advisory lock. They sync a temporary sibling, check the original contents again, and publish the new file by atomic replacement. A newly created secret file has owner-only permissions on Unix. The native comparison exercises equivalent TypeScript results and CRLF preservation. The Linux lane also injects a size-limit failure during staging and verifies that the original remains byte-for-byte intact.
+
+### Harness inventory
+
+`vesicle-rust-dev assets verify-inventory DIRECTORY` checks an extracted pack with a `manifest.json` file. Add `--bundled` to check a directory with `harness-manifest.json` and its `assets/` tree. The command validates the manifest shape and binding references, matches regular files against the exact listed inventory, checks all SHA-256 values, and rejects symbolic links and Windows reparse points. The JSON result reports the manifest SHA-256, pack identity, source state, Adapter identity and asset count. Host capability, Engine and Agent semantics are separate checks for activation.
+
+The development reader expects a quiescent source tree and verifies a byte snapshot for its callers. It bounds a manifest to 4 MiB, each asset to 64 MiB, and the total verified assets to 256 MiB. Run `bun scripts/smoke/migration/rust-harness-inventory.ts` after building the native CLI to check the bundled and extracted layouts, hash corruption, unlisted or missing files, undeclared bindings, duplicate keys, and redirected paths.
 
 ### Supported inspection subset
 
