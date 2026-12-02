@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { chmod, mkdir, mkdtemp, readFile, readdir, rename, rm, symlink, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, readdir, rename, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve, sep } from "node:path";
 import { treeManifest } from "./harness";
@@ -307,9 +307,134 @@ try {
   await writeFile(file, "malformed env\n");
   const missingProvider = await capture([binary, "config", "validate"], cwd, viewEnv);
   assert.equal(JSON.parse(missingProvider.stdout).results[0].detail, "config.providers_missing");
+  const settings = join(providerParent, "settings.yaml");
+  const preferences = join(preferencesDirectory, "preferences.yaml");
+  const providerSource = [
+    "# provider comment", "default:", "  provider: sample # selection note", "  model: test-model",
+    "", "providers:", "  sample:", "    protocol: openai-chat-compatible",
+    "    baseUrl: http://127.0.0.1:1", "    apiKeyEnv: SAMPLE_FAKE_KEY", "    models:",
+    "      - test-model", "", "# registry footer", "",
+  ].join("\r\n");
+  await writeFile(provider, providerSource);
+  await writeFile(file, '# existing secret comment\r\nSAMPLE_FAKE_KEY="fake-value-do-not-print"\r\n');
+  await rm(mcpPath);
+  await writeFile(permissionsPath, validPermissions);
+  await writeFile(settings, '# settings note\r\nversion: 1\r\neditor: sample --open\r\nsessionTitle: auto # title note\r\n');
+  await writeFile(preferences, "# preferences note\r\nversion: 1\r\ntheme: dark\r\nmcpOutputPersistence: true\r\n");
+  const nativeEdit = (...args: string[]) => capture([binary, "config", ...args], cwd, viewEnv);
+  const referenceEdit = (...args: string[]) => capture([...tsConfig, ...args], cwd, viewEnv);
+  async function compareEdit(paths: string[], ...args: string[]) {
+    const snapshot = () => Promise.all(paths.map(async path => await Bun.file(path).exists() ? readFile(path) : undefined));
+    const originals = await snapshot();
+    const native = await nativeEdit(...args);
+    assert.equal(native.exit, 0, args[0] + " " + args[1] + "\n" + native.stderr);
+    const updates = await snapshot();
+    async function restore(contents: Array<Buffer | undefined>) {
+      await Promise.all(paths.map((path, index) => contents[index] ? writeFile(path, contents[index]!) : rm(path, { force: true })));
+    }
+    await restore(originals);
+    const reference = await referenceEdit(...args);
+    assert.equal(reference.exit, 0, reference.stderr);
+    assert.deepEqual(JSON.parse(native.stdout), JSON.parse(reference.stdout));
+    await restore(updates);
+  }
+  await compareEdit([settings], "set", "settings", "sessionTitle", "off");
+  assert.match(await readFile(settings, "utf8"), /sessionTitle: off # title note\r\n/);
+  await compareEdit([settings], "unset", "settings", "sessionTitle");
+  assert.equal(await readFile(settings, "utf8"), '# settings note\r\nversion: 1\r\neditor: sample --open\r\n');
+  await compareEdit([preferences], "set", "preferences", "theme", "light");
+  await compareEdit([preferences], "unset", "preferences", "theme");
+  assert.match(await readFile(preferences, "utf8"), /^# preferences note\r\n/);
+  await compareEdit([permissionsPath], "set", "permissions", "defaultMode", "inertia");
+  const second = JSON.stringify({
+    id: "second", protocol: "openai-chat-compatible", baseUrl: "http://127.0.0.1:1/",
+    apiKeyEnv: "SECOND_SLOT", defaultModel: "duplicate-test-model", models: ["duplicate-test-model"],
+  });
+  await compareEdit([provider, file], "add-provider", "--json", second);
+  assert.match(await readFile(file, "utf8"), /SECOND_SLOT=""\r\n/);
+  await compareEdit([provider], "add-model", "second", "--json", JSON.stringify({
+    id: "extra", capabilities: { tools: true }, generation: { maxTokens: 16 },
+    limits: { contextWindow: 1000, maxOutputTokens: 64 },
+  }));
+  await compareEdit([provider], "set", "providers", "default.provider", "second");
+  assert.match(await readFile(provider, "utf8"), /provider: second # selection note\r\n  model: duplicate-test-model\r\n/);
+  await compareEdit([provider], "set", "providers", "default.model", "extra");
+  await compareEdit([provider], "set", "providers", "default.provider", "sample");
+  await compareEdit([provider], "remove-model", "second", "extra");
+  const blockedState = await treeManifest(sandbox);
+  for (const [args, reason] of [
+    [["set", "permissions", "defaultMode", "YOLO"], "config.invalid_value"],
+    [["remove-provider", "sample"], "config.selected_provider"],
+    [["remove-model", "second", "duplicate-test-model"], "config.selected_model"],
+    [["add-provider", "--json", second], "config.duplicate_provider"],
+    [["add-mcp", "--json", JSON.stringify({ id: "reject", url: "https://example.test", headers: { Authorization: "synthetic-literal-secret" } })], "config.mcp_header_requires_env_reference"],
+  ] as const) {
+    const rejected = await nativeEdit(...args);
+    assert.equal(rejected.exit, 1);
+    assert.equal(JSON.parse(rejected.stderr).error, reason);
+    assert(!rejected.stderr.includes("synthetic-literal-secret"));
+  }
+  assert.deepEqual(await treeManifest(sandbox), blockedState);
+  await compareEdit([provider], "remove-provider", "second");
+  assert.equal(await readFile(provider, "utf8"), providerSource);
+
+  await compareEdit([mcpPath, file], "add-mcp", "--json", JSON.stringify({
+    name: "Example test", url: "http://127.0.0.1:1/mcp", auth: "bearer", enabledEngines: ["etl"],
+  }));
+  assert.match(await readFile(file, "utf8"), /MCP_EXAMPLE_TEST_TOKEN=""\r\n/);
+  await compareEdit([mcpPath, file], "add-mcp", "--json", JSON.stringify({
+    name: "Example test", url: "http://127.0.0.1:1/second",
+  }));
+  await compareEdit([mcpPath], "remove-mcp", "example-test");
+  assert.match(await readFile(mcpPath, "utf8"), /example-test-2:/);
+  await compareEdit([mcpPath], "remove-mcp", "example-test-2");
+  assert.equal(await Bun.file(mcpPath).exists(), false);
+  assert.match(await readFile(file, "utf8"), /MCP_EXAMPLE_TEST_TOKEN=""\r\n/);
+  const afterEdits = await nativeEdit("validate");
+  assert.equal(afterEdits.exit, 0, afterEdits.stdout);
+  assert(!(afterEdits.stdout + afterEdits.stderr).includes("fake-value-do-not-print"));
+  await writeFile(settings, "version: 1\neditor: nano#profile # keep comment\n");
+  assert.equal((await nativeEdit("set", "settings", "editor", "vim")).exit, 0);
+  assert.equal(await readFile(settings, "utf8"), "version: 1\neditor: vim # keep comment\n");
+  await writeFile(provider, providerSource.replace("      - test-model", "      - test-model\r\n      - id: victim\r\n        id: innocent\r\n      - victim"));
+  assert.equal((await nativeEdit("remove-model", "sample", "victim")).exit, 0);
+  assert.match(await readFile(provider, "utf8"), /- id: victim\r\n        id: innocent\r\n/);
+  assert(!/^      - victim\r?$/m.test(await readFile(provider, "utf8")));
+  assert.equal((await nativeEdit("add-model", "sample", "--json", JSON.stringify({ id: "id:foo" }))).exit, 0);
+  assert.equal((await nativeEdit("remove-model", "sample", "id:foo")).exit, 0);
+  await writeFile(provider, providerSource);
+  await writeFile(mcpPath, "enabled:   false # preserve note\r\nservers:\r\n  first:\r\n    enabled: true\r\n    url: http://127.0.0.1:1\r\nservers:\r\n  other:\r\n    url: http://127.0.0.1:1\r\n");
+  assert.equal((await nativeEdit("remove-mcp", "other")).exit, 0);
+  if (!windows) await chmod(mcpPath, 0o600);
+  assert.equal((await nativeEdit("add-mcp", "--json", JSON.stringify({ id: "new", url: "http://127.0.0.1:1" }))).exit, 0);
+  assert.match(await readFile(mcpPath, "utf8"), /enabled: true # preserve note\r\n/);
+  if (!windows) assert.equal((await stat(mcpPath)).mode & 0o777, 0o600);
+  const lockPath = join(providerParent, ".vesicle-config.lock");
+  const badTarget = await capture([binary, "config", "add-mcp", "--json", JSON.stringify({ id: "blocked", url: "http://127.0.0.1:1" })], cwd, { ...viewEnv, VESICLE_MCP_FILE: lockPath });
+  assert.equal(JSON.parse(badTarget.stderr).error, "config.invalid_write_target");
+  assert.equal(await readFile(lockPath, "utf8"), "");
+  if (process.platform === "linux") {
+    const projectLock = join(preferencesDirectory, ".vesicle-config.lock");
+    await rm(projectLock);
+    const outsideLock = join(sandbox, "must-not-be-created");
+    await symlink(outsideLock, projectLock);
+    const redirectedLock = await nativeEdit("set", "preferences", "theme", "dark");
+    assert.equal(JSON.parse(redirectedLock.stderr).error, "config.lock_failed");
+    assert.equal(await Bun.file(outsideLock).exists(), false);
+    await rm(projectLock);
+    const before = await treeManifest(sandbox);
+    const limit = [
+      "import os, resource, signal, sys", "signal.signal(signal.SIGXFSZ, signal.SIG_IGN)",
+      "resource.setrlimit(resource.RLIMIT_FSIZE, (16, 16))", "os.execv(sys.argv[1], sys.argv[1:])",
+    ].join("\n");
+    const failed = await capture(["python3", "-c", limit, binary, "config", "add-provider", "--json", second], cwd, viewEnv);
+    assert.equal(failed.exit, 1);
+    assert.equal(JSON.parse(failed.stderr).error, "config.write_failed");
+    assert.deepEqual(await treeManifest(sandbox), before, "failed provider staging changed configuration");
+  }
   console.log(JSON.stringify({
     matched: cases.map(([scenario]) => scenario), invalidArgumentsRejected: true, fixtureUnchanged: true,
-    sanitizedEnvironment: "passed", secretSlotEdits: "passed", configViews: "passed", configValidation: "passed",
+    sanitizedEnvironment: "passed", secretSlotEdits: "passed", configViews: "passed", configValidation: "passed", configEdits: "passed",
     injectedWriteFailure: process.platform === "linux" ? "passed" : "unavailable",
   }));
 } finally {

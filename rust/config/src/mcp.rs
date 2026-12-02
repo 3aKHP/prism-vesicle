@@ -315,7 +315,7 @@ impl Expansion<'_> {
     }
 }
 
-fn revision(value: &str) -> bool {
+pub(super) fn revision(value: &str) -> bool {
     value.len() == 10
         && value.bytes().enumerate().all(|(index, byte)| {
             if matches!(index, 4 | 7) {

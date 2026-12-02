@@ -4,6 +4,7 @@ mod editing;
 mod files;
 mod flat;
 mod mcp;
+mod mutations;
 mod paths;
 mod project_preferences;
 mod providers;
@@ -21,6 +22,10 @@ pub fn diagnostic_origin(value: &str) -> String {
 pub use editing::{EnvEdit, EnvEditResult, edit_environment};
 pub use flat::{PermissionSettings, permission_settings};
 pub use mcp::{McpRegistry, McpServer};
+pub use mutations::{
+    SetResult, UnsetResult, add_mcp, add_model, add_provider, remove_mcp, remove_model,
+    remove_provider, set_config, unset_config,
+};
 pub use paths::user_directory;
 pub use providers::{ProviderConfig, ProviderModel, ProviderProfile, ProviderRegistry};
 pub use proxy::provider_proxy_diagnostic;

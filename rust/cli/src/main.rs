@@ -4,8 +4,9 @@ use std::io::{self, Write};
 use std::process::ExitCode;
 
 use vesicle_config::{
-    ConfigError, ConfigView, Dotenv, EnvEdit, ProviderRegistry, discover_openai_models,
-    edit_environment, show_config, user_directory, validate_configuration,
+    ConfigError, ConfigView, Dotenv, EnvEdit, ProviderRegistry, add_mcp, add_model, add_provider,
+    discover_openai_models, edit_environment, remove_mcp, remove_model, remove_provider,
+    set_config, show_config, unset_config, user_directory, validate_configuration,
 };
 use vesicle_session::InspectError;
 
@@ -16,8 +17,9 @@ mod harness_lifecycle;
 mod prompt;
 mod session_inspection;
 
-const CONFIG_USAGE: &str = "Usage: vesicle-rust-dev config path | show <providers|env|permissions|mcp|quality|settings|preferences> | validate | env-set-empty KEY | env-set-proxy URL | env-remove KEY";
-const HELP: &str = "vesicle-rust-dev — Rust development entry\n\nUsage: vesicle-rust-dev [--help | --version]\n       vesicle-rust-dev config path\n       vesicle-rust-dev config show <providers|env|permissions|mcp|quality|settings|preferences>\n       vesicle-rust-dev config validate\n       vesicle-rust-dev config discover-models PROVIDER\n       vesicle-rust-dev doctor\n       vesicle-rust-dev prompt dump|shape --engine ID\n       vesicle-rust-dev config env-set-empty KEY | env-set-proxy URL | env-remove KEY\n       vesicle-rust-dev assets verify-inventory DIRECTORY [--bundled]\n       vesicle-rust-dev assets verify DIRECTORY | install DIRECTORY | use ID@VERSION\n       vesicle-rust-dev assets status | rollback | init [--global]\n       vesicle-rust-dev assets materialize assets/PATH [--global]\n       vesicle-rust-dev inspect-session FILE [--head UUID]\n       vesicle-rust-dev verify-attachments PROJECT FILE [--head UUID]\n\n       vesicle-rust-dev restore-candidate SOURCE FIXTURE_COPY HEAD [--stage-only]\n\nSession inspection is read-only. Restore applies to a separate candidate fixture copy.\nThis prototype has no interactive or provider runtime yet.\nUse the existing vesicle command for supported workflows.\n";
+const CONFIG_USAGE: &str =
+    "Invalid config command or arguments. Use vesicle-rust-dev --help for configuration usage.";
+const HELP: &str = "vesicle-rust-dev — Rust development entry\n\nUsage: vesicle-rust-dev [--help | --version]\n       vesicle-rust-dev config path\n       vesicle-rust-dev config show <providers|env|permissions|mcp|quality|settings|preferences>\n       vesicle-rust-dev config validate\n       vesicle-rust-dev config discover-models PROVIDER\n       vesicle-rust-dev doctor\n       vesicle-rust-dev prompt dump|shape --engine ID\n       vesicle-rust-dev config set FILE KEY VALUE | unset FILE KEY\n       vesicle-rust-dev config add-provider --json ENTRY | remove-provider ID\n       vesicle-rust-dev config add-model PROVIDER --json ENTRY | remove-model PROVIDER ID\n       vesicle-rust-dev config add-mcp --json ENTRY | remove-mcp ID\n       vesicle-rust-dev config env-set-empty KEY | env-set-proxy URL | env-remove KEY\n       vesicle-rust-dev assets verify-inventory DIRECTORY [--bundled]\n       vesicle-rust-dev assets verify DIRECTORY | install DIRECTORY | use ID@VERSION\n       vesicle-rust-dev assets status | rollback | init [--global]\n       vesicle-rust-dev assets materialize assets/PATH [--global]\n       vesicle-rust-dev inspect-session FILE [--head UUID]\n       vesicle-rust-dev verify-attachments PROJECT FILE [--head UUID]\n\n       vesicle-rust-dev restore-candidate SOURCE FIXTURE_COPY HEAD [--stage-only]\n\nSession inspection is read-only. Restore applies to a separate candidate fixture copy.\nThis prototype has no interactive or provider runtime yet.\nUse the existing vesicle command for supported workflows.\n";
 const VERSION: &str = concat!("vesicle-rust-dev ", env!("CARGO_PKG_VERSION"), "\n");
 
 fn config(args: &[OsString]) -> Option<Result<String, ConfigError>> {
@@ -32,6 +34,35 @@ fn config(args: &[OsString]) -> Option<Result<String, ConfigError>> {
         [action, target] if action == "show" => {
             return Some(show_config(ConfigView::from_target(target.to_str()?)?));
         }
+        [action, file, key, values @ ..] if action == "set" && !values.is_empty() => {
+            let value = values
+                .iter()
+                .map(|value| value.to_str())
+                .collect::<Option<Vec<_>>>()?
+                .join(" ");
+            return Some(set_config(file.to_str()?, key.to_str()?, &value).and_then(json_output));
+        }
+        [action, file, key] if action == "unset" => {
+            return Some(unset_config(file.to_str()?, key.to_str()?).and_then(json_output));
+        }
+        [action, flag, value] if action == "add-provider" && flag == "--json" => {
+            return Some(add_provider(value.to_str()?).and_then(json_output));
+        }
+        [action, provider, flag, value] if action == "add-model" && flag == "--json" => {
+            return Some(add_model(provider.to_str()?, value.to_str()?).and_then(json_output));
+        }
+        [action, flag, value] if action == "add-mcp" && flag == "--json" => {
+            return Some(add_mcp(value.to_str()?).and_then(json_output));
+        }
+        [action, provider] if action == "remove-provider" => {
+            return Some(remove_provider(provider.to_str()?).and_then(json_output));
+        }
+        [action, provider, model] if action == "remove-model" => {
+            return Some(remove_model(provider.to_str()?, model.to_str()?).and_then(json_output));
+        }
+        [action, id] if action == "remove-mcp" => {
+            return Some(remove_mcp(id.to_str()?).and_then(json_output));
+        }
         [action, provider] if action == "discover-models" => {
             return Some(discover_models(provider.to_str()?));
         }
@@ -44,10 +75,14 @@ fn config(args: &[OsString]) -> Option<Result<String, ConfigError>> {
         if !result.restart_required {
             let _ = writeln!(io::stderr(), "{}", result.summary);
         }
-        serde_json::to_string_pretty(&result)
-            .map(|json| format!("{json}\n"))
-            .map_err(|_| "config.output_failed".into())
+        json_output(result)
     }))
+}
+
+fn json_output(value: impl serde::Serialize) -> Result<String, ConfigError> {
+    serde_json::to_string_pretty(&value)
+        .map(|json| format!("{json}\n"))
+        .map_err(|_| "config.output_failed".into())
 }
 
 fn discover_models(provider: &str) -> Result<String, ConfigError> {
@@ -74,9 +109,7 @@ fn discover_models(provider: &str) -> Result<String, ConfigError> {
         proxy.as_deref(),
         selected.profile.auth_method.as_deref(),
     ))?;
-    serde_json::to_string_pretty(&models)
-        .map(|json| format!("{json}\n"))
-        .map_err(|_| "config.output_failed".into())
+    json_output(models)
 }
 
 fn main() -> ExitCode {
