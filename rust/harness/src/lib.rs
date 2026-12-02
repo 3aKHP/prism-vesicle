@@ -25,13 +25,21 @@ pub enum Layout {
 /// A byte-verified snapshot. Consumers can read the verified bytes without
 /// reopening a changed source file or a replacement symlink.
 pub struct Inventory {
-    pub manifest: Manifest,
-    pub manifest_sha256: String,
+    manifest: Manifest,
+    manifest_sha256: String,
     manifest_source: Vec<u8>,
     assets: BTreeMap<String, Vec<u8>>,
 }
 
 impl Inventory {
+    pub fn manifest(&self) -> &Manifest {
+        &self.manifest
+    }
+
+    pub fn manifest_sha256(&self) -> &str {
+        &self.manifest_sha256
+    }
+
     pub fn manifest_source(&self) -> &[u8] {
         &self.manifest_source
     }
@@ -42,7 +50,10 @@ impl Inventory {
 }
 
 pub fn verify_inventory(root: &Path, layout: Layout) -> Result<Inventory, &'static str> {
-    require_directory(root)?;
+    // lstat follows a final directory link if trailing separators or /. are
+    // present. Strip inert components while retaining parent traversal.
+    let root: PathBuf = root.components().collect();
+    require_directory(&root)?;
     let base = root
         .canonicalize()
         .map_err(|_| "harness.root_unavailable")?;
@@ -142,6 +153,11 @@ fn require_directory(path: &Path) -> Result<(), &'static str> {
 
 fn checked_metadata(path: &Path) -> Result<Metadata, &'static str> {
     let info = fs::symlink_metadata(path).map_err(|_| "harness.entry_unavailable")?;
+    require_direct_entry(&info)?;
+    Ok(info)
+}
+
+fn require_direct_entry(info: &Metadata) -> Result<(), &'static str> {
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
@@ -152,7 +168,7 @@ fn checked_metadata(path: &Path) -> Result<Metadata, &'static str> {
     if info.file_type().is_symlink() {
         return Err("harness.redirected_entry");
     }
-    Ok(info)
+    Ok(())
 }
 
 fn read_regular(path: &Path, limit: usize) -> Result<Vec<u8>, &'static str> {
@@ -163,13 +179,38 @@ fn read_regular(path: &Path, limit: usize) -> Result<Vec<u8>, &'static str> {
     if metadata.len() > limit as u64 {
         return Err("harness.inventory_limit");
     }
-    let file = File::open(path).map_err(|_| "harness.read_failed")?;
+    let mut options = File::options();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let file = options.open(path).map_err(|_| "harness.read_failed")?;
+    let opened = file.metadata().map_err(|_| "harness.read_failed")?;
+    require_direct_entry(&opened)?;
+    if !opened.is_file() {
+        return Err("harness.regular_file_required");
+    }
+    if opened.len() > limit as u64 {
+        return Err("harness.inventory_limit");
+    }
     let mut bytes = Vec::new();
     file.take(limit as u64 + 1)
         .read_to_end(&mut bytes)
         .map_err(|_| "harness.read_failed")?;
     if bytes.len() > limit {
         return Err("harness.inventory_limit");
+    }
+    let current = checked_metadata(path)?;
+    if !current.is_file() || current.len() != bytes.len() as u64 {
+        return Err("harness.asset_changed");
     }
     Ok(bytes)
 }

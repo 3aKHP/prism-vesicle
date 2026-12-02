@@ -114,6 +114,7 @@ impl<'de, V: Deserialize<'de>> Deserialize<'de> for UniqueMap<V> {
 }
 
 pub(super) fn parse(source: &[u8]) -> Result<Manifest, &'static str> {
+    check_json_shapes(source)?;
     let manifest: Manifest =
         serde_json::from_slice(source).map_err(|_| "harness.invalid_manifest")?;
     let Schema::V1 = manifest.schema;
@@ -153,6 +154,36 @@ pub(super) fn parse(source: &[u8]) -> Result<Manifest, &'static str> {
     Ok(manifest)
 }
 
+fn check_json_shapes(source: &[u8]) -> Check {
+    use serde_json::Value;
+
+    let input: Value = serde_json::from_slice(source).map_err(|_| "harness.invalid_manifest")?;
+    if !input.is_object()
+        || !input["schema"].is_string()
+        || !input["sourceState"].is_string()
+        || !input["driver"].is_object()
+        || !input["ruleModules"]
+            .as_array()
+            .is_some_and(|modules| modules.iter().all(Value::is_object))
+    {
+        return Err("harness.invalid_manifest");
+    }
+    for field in ["qualityBindings", "agentQualityBindings"] {
+        if !input[field].as_object().is_some_and(|owners| {
+            owners.values().all(|modes| {
+                modes
+                    .as_object()
+                    .is_some_and(|entries| entries.values().all(Value::is_string))
+            })
+        }) {
+            return Err("harness.invalid_manifest");
+        }
+    }
+    // Deserialize the original bytes afterwards so duplicate keys are
+    // rejected by both struct fields and the unique maps.
+    Ok(())
+}
+
 fn check_references(manifest: &Manifest) -> Check {
     let assets = &manifest.assets;
     if assets.is_empty()
@@ -162,11 +193,15 @@ fn check_references(manifest: &Manifest) -> Check {
     {
         return Err("harness.invalid_asset_inventory");
     }
-    let external = &manifest.external_host_assets;
-    if !unique_nonempty(external.iter().map(String::as_str))
+    let external: BTreeSet<&str> = manifest
+        .external_host_assets
+        .iter()
+        .map(String::as_str)
+        .collect();
+    if external.len() != manifest.external_host_assets.len()
         || external
             .iter()
-            .any(|path| !logical_path(path) || assets.contains_key(path))
+            .any(|&path| !logical_path(path) || assets.contains_key(path))
     {
         return Err("harness.invalid_external_assets");
     }
@@ -176,6 +211,11 @@ fn check_references(manifest: &Manifest) -> Check {
     {
         return Err("harness.invalid_driver_reference");
     }
+    let rule_ids: BTreeSet<&str> = manifest
+        .rule_modules
+        .iter()
+        .map(|module| module.id.as_str())
+        .collect();
     if manifest
         .rule_modules
         .iter()
@@ -202,10 +242,17 @@ fn check_references(manifest: &Manifest) -> Check {
                 !unique_nonempty(paths.iter().map(String::as_str))
                     || paths
                         .iter()
-                        .any(|path| !assets.contains_key(path) && !external.contains(path))
+                        .any(|path| !assets.contains_key(path) && !external.contains(path.as_str()))
             })
         {
             return Err("harness.invalid_manifest_binding");
+        }
+        if quality.values().any(|bindings| {
+            bindings
+                .keys()
+                .any(|module| !rule_ids.contains(module.as_str()))
+        }) {
+            return Err("harness.invalid_quality_binding");
         }
     }
     Ok(())

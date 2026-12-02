@@ -62,6 +62,18 @@ try {
   binding.promptBindings.etl.push("assets/unowned.md");
   await writeFile(manifestPath, JSON.stringify(binding));
   await verify(packed, { error: "harness.invalid_manifest_binding" });
+  const quality = structuredClone(manifest);
+  quality.qualityBindings.etl["undeclared-rule"] = "off";
+  await writeFile(manifestPath, JSON.stringify(quality));
+  await verify(packed, { error: "harness.invalid_quality_binding" });
+  for (const nonSchema of [
+    { ...manifest, sourceState: { clean: null } },
+    { ...manifest, driver: Object.values(manifest.driver) },
+    Object.values(manifest),
+  ]) {
+    await writeFile(manifestPath, JSON.stringify(nonSchema));
+    await verify(packed, { error: "harness.invalid_manifest" });
+  }
   const escaped = structuredClone(manifest);
   escaped.assets["assets/../manifest.json"] = expected.manifestSha256;
   await writeFile(manifestPath, JSON.stringify(escaped));
@@ -79,6 +91,16 @@ try {
   await verify(packed, { error: "harness.redirected_entry" });
   await rm(join(packed, "assets"), { recursive: true });
   await rename(external, join(packed, "assets"));
+  const packedAlias = join(sandbox, "managed-alias");
+  const bundledAlias = join(sandbox, "bundled-alias");
+  await symlink(packed, packedAlias, windows ? "junction" : "dir");
+  await symlink(source, bundledAlias, windows ? "junction" : "dir");
+  for (const suffix of ["", "/", "/."]) {
+    await verify(packedAlias + suffix, { error: "harness.redirected_entry" });
+    await verify(bundledAlias + suffix, { bundled: true, error: "harness.redirected_entry" });
+  }
+  await rm(packedAlias, { recursive: true });
+  await rm(bundledAlias, { recursive: true });
   assert.deepEqual(await treeManifest(packed), packBefore);
   assert.deepEqual(await treeManifest(assets), original);
   console.log(JSON.stringify({ ...expected, rejected: ["hash", "missing", "unlisted", "unowned-binding", "traversal", "duplicate-key", windows ? "junction" : "symlink"] }));
