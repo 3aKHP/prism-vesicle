@@ -1,14 +1,13 @@
 use std::path::Path;
 
-use serde::Serialize;
-use url::Url;
-
 use crate::{
     ConfigError, Dotenv,
     dotenv::{PROXY_KEY, config_space, proxy_description, valid_key},
     files::{lock_directory, parent, read_text, write_secret},
     paths::environment_file,
+    proxy,
 };
+use serde::Serialize;
 
 pub enum EnvEdit<'a> {
     SetEmpty(&'a str),
@@ -32,10 +31,7 @@ pub fn edit_environment(edit: EnvEdit<'_>) -> Result<EnvEditResult<'_>, ConfigEr
         EnvEdit::SetEmpty(PROXY_KEY) => return Err("config.use_proxy_command".into()),
         EnvEdit::SetEmpty(key) => (key, Some(""), "env-set-empty"),
         EnvEdit::SetProxy(value) => {
-            let url = Url::parse(value).map_err(|_| "config.invalid_proxy")?;
-            if !matches!(url.scheme(), "http" | "https") || url.host().is_none() {
-                return Err("config.invalid_proxy".into());
-            }
+            let url = proxy::parse(value).ok_or("config.invalid_proxy")?;
             if !url.username().is_empty() || url.password().is_some() {
                 return Err("config.proxy_credentials".into());
             }

@@ -64,6 +64,9 @@ try {
   await writeFile(join(configuration, "VESICLE.md"), "user-level instructions\n");
   await writeFile(join(project, "VESICLE.md"), "project canary appears only in dump\n");
   await writeFile(join(project, "VESICLE.stage.md"), "");
+  const invalidSkill = join(project, ".agents", "skills", "vesicle-docs");
+  await mkdir(invalidSkill, { recursive: true });
+  await writeFile(join(invalidSkill, "SKILL.md"), "Invalid higher-priority skill");
   await writeFile(join(project, ".env"), "VESICLE_PROVIDERS_FILE=project-dotenv-canary\n");
   environment.TEST_FILE_KEY = processKey;
   await writeFile(join(configuration, ".env"), `TEST_FILE_KEY=${fileKey}\nTAVILY_API_KEY=\n`);
@@ -84,6 +87,7 @@ try {
       assert.deepEqual(rust, baseline);
       if (command === "shape") assert(!rust.stdout.includes("project canary appears only in dump"));
       if (command === "dump" && engine === "etl") assert(rust.stdout.includes("Local prompt 审阅🫧"));
+      if (command === "dump" && engine === "etl") assert(!rust.stdout.includes("- vesicle-docs [host]"));
     }
   }
   const [rustDoctor, tsDoctor] = await Promise.all([native("doctor"), ts("doctor")]);
@@ -131,6 +135,14 @@ try {
   assert.equal(nativeAuth.exit, 0, nativeAuth.stderr);
   assert.deepEqual(received, ["/gateway/v1/models null"]);
   assert.deepEqual(headerKeys, [fileKey]);
+  received = [];
+  environment.VESICLE_PROVIDER_PROXY = rootUrl + "/invalid-proxy-path?token=proxy-canary";
+  const badProxy = await native("config", "discover-models", "sample");
+  assert.equal(badProxy.exit, 1);
+  assert.equal(JSON.parse(badProxy.stderr).error, "discovery.invalid_proxy");
+  assert(!badProxy.stderr.includes("proxy-canary"));
+  assert.deepEqual(received, []);
+  delete environment.VESICLE_PROVIDER_PROXY;
   await writeFile(provider, settings);
   assert.deepEqual(await snapshot(), before);
   console.log(JSON.stringify({ promptDumpAndShape: "passed", redactedOfflineDoctor: "passed", boundedModelDiscovery: "passed" }));

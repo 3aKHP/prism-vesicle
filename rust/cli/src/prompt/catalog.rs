@@ -76,6 +76,7 @@ pub(super) fn resolve(
             else {
                 continue;
             };
+            entries.remove(name);
             if let Ok(asset) = assets.read(&logical)
                 && let Some(entry) = parse(name, &asset.content, 1)
             {
@@ -83,12 +84,12 @@ pub(super) fn resolve(
             }
         }
     }
-    installed(user, &mut entries);
     scan(&user.join("skills"), 3, &mut entries);
     let agents = project.join(".agents");
     if direct_directory(&agents) {
         scan(&agents.join("skills"), 4, &mut entries);
     }
+    installed(user, &mut entries);
     let user_disabled = disabled(&user.join("skills/.disabled"));
     let project_disabled = disabled(&project.join(".vesicle/disabled-skills"));
     entries.retain(|name, entry| match entry.scope {
@@ -162,9 +163,16 @@ fn scan(root: &Path, scope: usize, entries: &mut BTreeMap<String, Entry>) {
             let Ok(name) = file.file_name().into_string() else {
                 continue;
             };
-            if skill_name(&name)
-                && let Some(entry) = read(&file.path(), &name, scope)
+            let root = file.path();
+            if !skill_name(&name)
+                || !direct_directory(&root)
+                || !fs::symlink_metadata(root.join("SKILL.md"))
+                    .is_ok_and(|metadata| metadata.is_file() && !metadata.file_type().is_symlink())
             {
+                continue;
+            }
+            entries.remove(&name);
+            if let Some(entry) = read(&root, &name, scope) {
                 entries.insert(name, entry);
             }
         }
@@ -196,7 +204,8 @@ fn installed(user: &Path, entries: &mut BTreeMap<String, Entry>) {
             continue;
         }
         let family = root.join(name);
-        if direct_directory(&family)
+        if entries.get(name).is_none_or(|entry| entry.scope < 3)
+            && direct_directory(&family)
             && let Some(entry) = read(&family.join(version), name, 2)
         {
             entries.insert(name.into(), entry);
