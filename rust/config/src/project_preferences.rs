@@ -15,17 +15,18 @@ pub(super) fn preferences_file() -> Result<String, ConfigError> {
 #[cfg(unix)]
 pub(super) fn read_preferences(_path: &Path) -> Result<Option<String>, ConfigError> {
     use rustix::{
-        fs::{Mode, OFlags, openat},
+        fs::{CWD, Mode, OFlags, openat},
         io::Errno,
     };
 
-    let root = File::open(".").map_err(|_| "config.read_failed")?;
-    let directory = match openat(
-        &root,
-        ".vesicle",
-        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-        Mode::empty(),
-    ) {
+    #[cfg(target_os = "linux")]
+    let lookup = OFlags::PATH;
+    #[cfg(not(target_os = "linux"))]
+    let lookup = OFlags::RDONLY;
+    let directory_flags = lookup | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let root =
+        openat(CWD, ".", directory_flags, Mode::empty()).map_err(|_| "config.read_failed")?;
+    let directory = match openat(&root, ".vesicle", directory_flags, Mode::empty()) {
         Ok(directory) => directory,
         Err(Errno::NOENT) => return Ok(None),
         Err(Errno::LOOP | Errno::NOTDIR) => return Err("config.preferences_redirected".into()),
@@ -55,21 +56,18 @@ pub(super) fn read_preferences(path: &Path) -> Result<Option<String>, ConfigErro
     fn open(path: &Path, directory: bool) -> Result<Option<File>, ConfigError> {
         const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
         const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
-        const FILE_SHARE_READ_WRITE: u32 = 0x0000_0003;
+        const FILE_SHARE_READ: u32 = 0x0000_0001;
         const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
 
         let mut options = File::options();
-        options
-            .read(true)
-            .share_mode(FILE_SHARE_READ_WRITE)
-            .custom_flags(
-                FILE_FLAG_OPEN_REPARSE_POINT
-                    | if directory {
-                        FILE_FLAG_BACKUP_SEMANTICS
-                    } else {
-                        0
-                    },
-            );
+        options.read(true).share_mode(FILE_SHARE_READ).custom_flags(
+            FILE_FLAG_OPEN_REPARSE_POINT
+                | if directory {
+                    FILE_FLAG_BACKUP_SEMANTICS
+                } else {
+                    0
+                },
+        );
         let file = match options.open(path) {
             Ok(file) => file,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -87,8 +85,8 @@ pub(super) fn read_preferences(path: &Path) -> Result<Option<String>, ConfigErro
 
     let directory = path.parent().ok_or("config.invalid_path")?;
     let root = directory.parent().ok_or("config.invalid_path")?;
-    // Holding the real root and .vesicle handles without delete sharing
-    // prevents their names from being exchanged while opening the file.
+    // Holding the root and .vesicle handles limits changes to their names
+    // and reparse metadata while opening the file.
     let _root = open(root, true)?.ok_or("config.project_unavailable")?;
     let Some(_directory) = open(directory, true)? else {
         return Ok(None);
