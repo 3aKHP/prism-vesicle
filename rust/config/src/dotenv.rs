@@ -45,6 +45,10 @@ impl Dotenv {
         self.0.get(key).map(String::as_str)
     }
 
+    pub(super) fn count(&self) -> usize {
+        self.0.len()
+    }
+
     pub fn effective_value(&self, key: &str) -> Option<Cow<'_, str>> {
         self.file_value(key)
             .map(Cow::Borrowed)
@@ -65,7 +69,7 @@ pub(super) fn config_space(value: char) -> bool {
     value == '\u{feff}' || (value.is_whitespace() && value != '\u{0085}')
 }
 
-fn without_comment(line: &str) -> &str {
+pub(super) fn without_comment(line: &str) -> &str {
     let mut quote = None;
     let mut previous = None;
     for (index, byte) in line.bytes().enumerate() {
@@ -85,7 +89,7 @@ fn without_comment(line: &str) -> &str {
     line
 }
 
-fn unquote(value: &str) -> String {
+pub(super) fn unquote(value: &str) -> String {
     if let Some(inner) = quoted(value, '"') {
         return serde_json::from_str(value).unwrap_or_else(|_| inner.to_owned());
     }

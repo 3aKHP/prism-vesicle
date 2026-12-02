@@ -6,7 +6,7 @@ use std::{
 
 use crate::ConfigError;
 
-const FILE_LIMIT: usize = 4 * 1024 * 1024;
+pub(super) const FILE_LIMIT: usize = 4 * 1024 * 1024;
 
 pub(super) fn read_text(path: &Path) -> Result<Option<String>, ConfigError> {
     let metadata = match fs::metadata(path) {
@@ -18,6 +18,13 @@ pub(super) fn read_text(path: &Path) -> Result<Option<String>, ConfigError> {
         return Err("config.regular_file_required".into());
     }
     let file = File::open(path).map_err(|_| "config.read_failed")?;
+    read_open_file(file).map(Some)
+}
+
+pub(super) fn read_open_file(file: File) -> Result<String, ConfigError> {
+    if !file.metadata().map_err(|_| "config.read_failed")?.is_file() {
+        return Err("config.regular_file_required".into());
+    }
     let mut bytes = Vec::new();
     file.take(FILE_LIMIT as u64 + 1)
         .read_to_end(&mut bytes)
@@ -25,9 +32,7 @@ pub(super) fn read_text(path: &Path) -> Result<Option<String>, ConfigError> {
     if bytes.len() > FILE_LIMIT {
         return Err("config.file_too_large".into());
     }
-    String::from_utf8(bytes)
-        .map(Some)
-        .map_err(|_| "config.invalid_utf8".into())
+    String::from_utf8(bytes).map_err(|_| "config.invalid_utf8".into())
 }
 
 pub(super) fn lock_directory(directory: &Path) -> Result<File, ConfigError> {

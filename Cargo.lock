@@ -2229,6 +2229,7 @@ dependencies = [
 name = "vesicle-config"
 version = "2.0.0-dev.1"
 dependencies = [
+ "rustix",
  "serde",
  "serde_json",
  "tempfile",

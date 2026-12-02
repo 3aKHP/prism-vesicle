@@ -12,6 +12,10 @@
 
 - **Rust 离线 Harness 生命周期。** 开发 CLI 校验包兼容性和静态提示词计量，本地安装已解包的 Harness，激活或回退项目锁，并按需将生效资产复制为项目或用户覆盖。
 
+- **Rust 配置校验。** 开发 CLI 为七种配置文件分别报告校验结果，覆盖 MCP 环境变量引用和项目偏好字段。
+
+- **Rust 供应商配置读取。** 开发运行时校验供应商注册表字段、profile 组合和模型预算。原生 `config show` 也可按现有用户或项目路径查看六种配置文件。
+
 - **Rust Harness 清单校验。** 开发 CLI 检查内置和已解包 Harness 的清单结构、资产引用、完整文件清单及 SHA-256，拒绝重定向路径并报告包身份。
 
 - **Rust 环境配置。** 开发 CLI 新增 `config show env`、`config env-set-empty`、`config env-set-proxy` 和 `config env-remove`，操作用户级 `.env`。编辑保留无关行及其换行格式，暂存写入成功后才替换原文件。
