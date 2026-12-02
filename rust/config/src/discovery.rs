@@ -41,7 +41,7 @@ pub async fn discover_openai_models(
         .no_proxy();
     let selected_proxy = match proxy {
         Some(proxy) => Some(proxy::parse(proxy).ok_or("discovery.invalid_proxy")?),
-        None => proxy::discovery_proxy(&target),
+        None => proxy::discovery_proxy(&target)?,
     };
     if let Some(parsed) = selected_proxy {
         client = client.proxy(Proxy::all(parsed).map_err(|_| "discovery.invalid_proxy")?);

@@ -141,6 +141,17 @@ try {
   assert.deepEqual(JSON.parse(compressed.stdout), referenceDiscovery);
   assert.equal(proxyHits, 0);
   assert.deepEqual(received, [`/gateway/v1/models Bearer ${fileKey}`]);
+  received = [];
+  environment.http_proxy = "synthetic-invalid-inherited-proxy";
+  delete environment.NO_PROXY;
+  const invalidInherited = await native("config", "discover-models", "sample");
+  assert.equal(invalidInherited.exit, 1);
+  assert.equal(JSON.parse(invalidInherited.stderr).error, "discovery.invalid_proxy");
+  assert(!invalidInherited.stderr.includes("synthetic-invalid-inherited-proxy"));
+  assert.deepEqual(received, []);
+  environment.NO_PROXY = `127.0.0.1:${loopback.port}`;
+  assert.equal((await native("config", "discover-models", "sample")).exit, 0);
+  assert.deepEqual(received, [`/gateway/v1/models Bearer ${fileKey}`]);
   for (const [scenario, code] of [
     ["redirect", "discovery.redirect_refused"],
     ["large", "discovery.response_too_large"],

@@ -3,7 +3,7 @@ use std::env;
 use url::Url;
 
 use crate::{
-    Dotenv,
+    ConfigError, Dotenv,
     dotenv::{PROXY_KEY, config_space},
 };
 
@@ -22,54 +22,34 @@ pub(super) fn parse(value: &str) -> Option<Url> {
     Some(url)
 }
 
-pub(super) struct InheritedProxy {
-    pub url: Url,
-    variable: &'static str,
-    pub bypassed: bool,
-}
-
-fn inherited(destination: &Url, discovery: bool) -> Option<InheritedProxy> {
-    let host = destination
-        .host_str()?
-        .trim_matches(['[', ']'])
-        .to_ascii_lowercase();
-    let names = if matches!(destination.scheme(), "https" | "wss") {
+fn variables(destination: &Url) -> [&'static str; 2] {
+    if matches!(destination.scheme(), "https" | "wss") {
         ["https_proxy", "HTTPS_PROXY"]
     } else {
         ["http_proxy", "HTTP_PROXY"]
+    }
+}
+
+fn bypassed(destination: &Url, use_endpoint_port: bool) -> bool {
+    let Some(host) = destination.host_str() else {
+        return false;
     };
-    let (url, variable) = if discovery {
-        // Bun HTTP fetch chooses the first inherited variable before validating it.
-        let (value, variable) = names
-            .into_iter()
-            .find_map(|variable| read_env(variable).map(|value| (value, variable)))?;
-        (parse(&value)?, variable)
-    } else {
-        names.into_iter().find_map(|variable| {
-            read_env(variable)
-                .and_then(|value| parse(&value))
-                .map(|url| (url, variable))
-        })?
-    };
-    let bypassed = read_env("NO_PROXY")
+    let host = host.trim_matches(['[', ']']).to_ascii_lowercase();
+    read_env("NO_PROXY")
         .or_else(|| read_env("no_proxy"))
         .is_some_and(|value| {
             value.split(',').any(|entry| {
                 let entry = entry.trim_matches(config_space).to_ascii_lowercase();
                 entry == "*"
                     || host == entry
-                    || (discovery
-                        && endpoint_bypass(&entry, &host, destination.port_or_known_default()))
+                    || (use_endpoint_port
+                        && (host == entry.trim_matches(['[', ']'])
+                            || endpoint_bypass(&entry, &host, destination.port_or_known_default())))
                     || entry
                         .strip_prefix('.')
                         .is_some_and(|suffix| host == suffix || host.ends_with(&entry))
             })
-        });
-    Some(InheritedProxy {
-        url,
-        variable,
-        bypassed,
-    })
+        })
 }
 
 fn endpoint_bypass(entry: &str, host: &str, port: Option<u16>) -> bool {
@@ -80,10 +60,17 @@ fn endpoint_bypass(entry: &str, host: &str, port: Option<u16>) -> bool {
         && host == name.trim_matches(['[', ']'])
 }
 
-pub(super) fn discovery_proxy(destination: &Url) -> Option<Url> {
-    inherited(destination, true)
-        .filter(|route| !route.bypassed)
-        .map(|route| route.url)
+pub(super) fn discovery_proxy(destination: &Url) -> Result<Option<Url>, ConfigError> {
+    if bypassed(destination, true) {
+        return Ok(None);
+    }
+    // A configured route must be valid before an authenticated request starts.
+    // Bun HTTP chooses the first inherited variable, then validates it.
+    variables(destination)
+        .into_iter()
+        .find_map(read_env)
+        .map(|value| parse(&value).ok_or_else(|| "discovery.invalid_proxy".into()))
+        .transpose()
 }
 
 pub fn provider_proxy_diagnostic(destination: &str, environment: &Dotenv) -> String {
@@ -110,15 +97,14 @@ pub fn provider_proxy_diagnostic(destination: &str, environment: &Dotenv) -> Str
             authentication(&url)
         );
     }
-    let Some(InheritedProxy {
-        url,
-        variable,
-        bypassed,
-    }) = inherited(&destination, false)
-    else {
+    let Some((url, variable)) = variables(&destination).into_iter().find_map(|variable| {
+        read_env(variable)
+            .and_then(|value| parse(&value))
+            .map(|url| (url, variable))
+    }) else {
         return DIRECT.into();
     };
-    let state = if bypassed {
+    let state = if bypassed(&destination, false) {
         "inherited (bypassed for selected endpoint)"
     } else {
         "configured"
