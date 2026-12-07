@@ -70,7 +70,8 @@ pub(super) fn parse(value: &Value) -> Result<Reference<'_>, Error> {
     })
 }
 
-pub(super) fn media_type(header: &[u8]) -> Option<&'static str> {
+/// Detect a supported attachment media type from its leading bytes.
+pub fn media_type(header: &[u8]) -> Option<&'static str> {
     if header.starts_with(b"\x89PNG\r\n\x1a\n") {
         Some("image/png")
     } else if header.starts_with(&[0xff, 0xd8, 0xff]) {

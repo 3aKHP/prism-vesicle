@@ -8,6 +8,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ### Added
 
+- **Rust guarded filesystem tools.** The development CLI can list schemas and execute all 15 guarded tools with the active verified Harness. The filesystem crate owns project roots and the pre-mutation capture hook. A Linux and native Windows smoke compares results with TypeScript and checks the native path boundary.
+
 - **Rust Harness session migration.** The Rust development CLI adds offline `session migrate-preflight`, confirmed `session migrate` with a byte-exact archive and locked atomic rebind, and `session migrate-rollback` for Rust and TypeScript archives with newer-record and protected-path checks. The Linux and native Windows smoke verifies TypeScript replay, Skill catalog re-freeze, and all six migration fault lanes.
 
 - **Rust session persistence and projection.** The development CLI lists sessions, projects full snapshots and candidate trees, verifies image materialization, and appends JSONL with branch and compare-and-swap support. A migration smoke compares snapshots, pending interactions, candidate bundles, and attachment hashes with TypeScript across the synthetic corpus.

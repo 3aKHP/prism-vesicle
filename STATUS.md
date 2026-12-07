@@ -6,6 +6,8 @@ _Development snapshot date: 2026-09-05. Published package version: 1.1.0 (npm `l
 
 ## Experimental Rust Development
 
+The Rust development CLI exposes schemas and headless execution for all 15 guarded filesystem tools through `tool schemas` and `tool exec PROJECT TOOL_NAME --json ARGS`. The filesystem crate owns the project root taxonomy, uses the active verified Harness asset stack, and offers a pre-mutation capture hook for durable paths. Native grep uses ECMAScript regex syntax and reports truncation when a directory traversal reaches its bounds. Full text reads reject invalid UTF-8 and NUL bytes. The Linux and native Windows parity smoke checks tool results, attachments, scratch mutations, and the native filesystem boundary.
+
 A separate, non-published Cargo workspace provides `vesicle-rust-dev`. Its `session` commands read full JSONL snapshots and candidate trees, discover sessions, verify and materialize referenced images, and append records with a locked head check. The migration smoke compares native session output against every case in the synthetic TypeScript corpus on Linux and native Windows. The earlier `inspect-session` and `verify-attachments` commands retain their bounded read-only behavior. The TypeScript CLI remains the product entry point. See [Rust development](./docs/dev/RUST_DEVELOPMENT.md).
 
 `session snapshot --materialize-images` emits verified SHA-256 digests alongside the snapshot. The attachment library returns base64 to in-process callers. Both runtimes persist the same image reference fields. Full session commands cap JSONL reads and appends at 64 MiB. Appends share the TypeScript lockfile protocol and reject a stale expected head before touching the JSONL.

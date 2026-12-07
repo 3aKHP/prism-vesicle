@@ -8,8 +8,8 @@ use serde_json::Value;
 
 use crate::{
     FILE_LIMIT, Inventory, Layout, QualityMode, SourceState, bundled_root,
-    overlays::{layer_file, normalize},
-    read_regular, verify_inventory,
+    overlays::{normalize, read_layer_file},
+    verify_inventory,
 };
 
 use super::ledger::{LEDGER_PROTOCOL, verified_ledger};
@@ -250,8 +250,8 @@ fn external_assets(
     let mut remaining = super::INVENTORY_LIMIT;
     for name in &inventory.manifest().external_host_assets {
         let relative = normalize(name, false)?;
-        let file = layer_file(&host, &relative)?.ok_or("harness.external_asset_missing")?;
-        let bytes = read_regular(&file, remaining.min(FILE_LIMIT))?;
+        let bytes = read_layer_file(&host, &relative, remaining.min(FILE_LIMIT))?
+            .ok_or("harness.external_asset_missing")?;
         remaining -= bytes.len();
         assets.insert(name.clone(), bytes);
     }

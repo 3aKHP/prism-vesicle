@@ -2383,6 +2383,7 @@ dependencies = [
  "vesicle-config",
  "vesicle-harness",
  "vesicle-session",
+ "vesicle-tools",
 ]
 
 [[package]]
@@ -2470,6 +2471,23 @@ dependencies = [
  "tempfile",
  "tokio",
  "unicode-segmentation",
+]
+
+[[package]]
+name = "vesicle-tools"
+version = "2.0.0-dev.1"
+dependencies = [
+ "chrono",
+ "getrandom 0.4.3",
+ "icu_collator",
+ "regress",
+ "rustix",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "vesicle-attachments",
+ "vesicle-harness",
 ]
 
 [[package]]
