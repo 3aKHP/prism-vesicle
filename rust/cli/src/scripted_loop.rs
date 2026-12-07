@@ -10,7 +10,8 @@ use serde_json::{Value, json};
 use vesicle_agent_loop::{
     AgentLoop, LoopOptions, ResolveEngineSwitchResult,
     executor::{
-        GuardedFsToolExecutor, ToolExecutionContext, ToolExecutor, filesystem_tool_definitions,
+        GuardedFsToolExecutor, HostProcessToolExecutor, ToolExecutionContext, ToolExecutor,
+        filesystem_tool_definitions,
     },
     interactions::{ENGINE_IDS, GateDecision, GateResolution, interaction_tool_definitions},
     provider::{
@@ -22,9 +23,18 @@ use vesicle_agent_loop::{
 use vesicle_config::user_directory;
 use vesicle_harness::{AssetStack, bundled_root, load_selection};
 use vesicle_permissions::{
-    PermissionResolution, PermissionRuntimeOptions, ProcessExecutionPlan, ShellCommand, timestamp,
+    PermissionResolution, PermissionRuntimeOptions, ProcessExecutionPlan, ShellCommand,
+    ShellPlanResolver, timestamp,
 };
-use vesicle_session::{SessionError, SnapshotOptions, load_session_snapshot};
+use vesicle_process::{
+    delivery::track_background_process_completion,
+    runtime::ProcessCancellation,
+    shell_profile::{HostShellPlanResolver, resolve_shell_profile},
+    tools::{
+        create_shell_exec_tool_definition, shell_output_tool_definition, shell_stop_tool_definition,
+    },
+};
+use vesicle_session::{SessionError, SessionStore, SnapshotOptions, load_session_snapshot};
 use vesicle_tools::ToolExecutionResult;
 
 pub(super) const USAGE: &str = "\
@@ -36,6 +46,7 @@ Usage: vesicle-rust-dev loop run PROJECT --script FILE --engine ENGINE --prompt 
        vesicle-rust-dev loop regenerate PROJECT SESSION_ID USER_UUID --script FILE
 
 Options: --permission-mode MANUAL|INERTIA|MOMENTUM|YOLO, --dangerously-skip-permissions, --shell-exec
+Use --real-shell [--interpreter PREF] with --shell-exec for host execution.
 A script has a rounds array with response, events, or error entries. Approving the scripted shell requires --plan-hash HASH.\n";
 
 #[derive(Deserialize)]
@@ -87,6 +98,7 @@ impl ToolExecutor for ScriptedShell {
                 ok: true,
                 result: format!("Scripted shell completed: {}", plan.command),
                 file_event: None,
+                process_event: None,
                 images: None,
             },
             None => {
@@ -116,11 +128,13 @@ pub(super) fn run(args: &[OsString]) -> LoopResult<Value> {
     };
     let mut permission = PermissionRuntimeOptions::default();
     let mut flags = HashMap::new();
+    let mut real_shell = false;
     while let Some(arg) = args.next() {
         let flag = arg.to_str().ok_or_else(usage)?;
         match flag {
             "--dangerously-skip-permissions" => permission.dangerously_skip_permissions = true,
             "--shell-exec" => permission.shell_exec_enabled = true,
+            "--real-shell" => real_shell = true,
             _ if accepts_value(action, flag) => {
                 if flags.insert(flag, args.next().ok_or_else(usage)?).is_some() {
                     return Err(usage());
@@ -134,6 +148,9 @@ pub(super) fn run(args: &[OsString]) -> LoopResult<Value> {
         .map_err(|error| diagnostic("loop.script_read_failed", error.to_string()))?;
     let mut provider: Script = parse_json(&text)?;
     let get = |flag| flags.get(flag).and_then(|value| value.to_str());
+    if let Some(interpreter) = get("--interpreter") {
+        permission.shell_interpreter = interpreter.into();
+    }
     let permission_mode_override = get("--permission-mode")
         .map(|value| serde_json::from_value(json!(value)).map_err(|_| usage()))
         .transpose()?;
@@ -182,7 +199,25 @@ pub(super) fn run(args: &[OsString]) -> LoopResult<Value> {
     if engine != "stage"
         && (permission.shell_exec_enabled || permission.dangerously_skip_permissions)
     {
-        tools.push(shell_definition());
+        if real_shell {
+            let profile = resolve_shell_profile(
+                permission
+                    .shell_interpreter
+                    .parse()
+                    .map_err(|message| diagnostic("loop.invalid_shell_interpreter", message))?,
+            );
+            tools.extend(
+                [
+                    create_shell_exec_tool_definition(profile.as_ref()),
+                    shell_output_tool_definition(),
+                    shell_stop_tool_definition(),
+                ]
+                .into_iter()
+                .map(|schema| serde_json::from_value(schema).expect("host shell tool schema")),
+            );
+        } else {
+            tools.push(shell_definition());
+        }
     }
 
     let executable_path = provider
@@ -194,7 +229,16 @@ pub(super) fn run(args: &[OsString]) -> LoopResult<Value> {
         Ok(command.into_plan(id.into(), executable_path.clone()))
     };
     let mut stub = ScriptedShell;
-    let executor = GuardedFsToolExecutor::new(&assets, Some(&mut stub));
+    let mut host = real_shell
+        .then(|| HostProcessToolExecutor::new(root, ProcessCancellation::default()))
+        .transpose()
+        .map_err(|message| diagnostic("process.runtime_failed", message))?;
+    let host_resolver = HostShellPlanResolver;
+    let (extra, resolver): (&mut dyn ToolExecutor, &dyn ShellPlanResolver) = match host.as_mut() {
+        Some(host) => (host, &host_resolver),
+        None => (&mut stub, &shell),
+    };
+    let executor = GuardedFsToolExecutor::new(&assets, Some(extra));
     let mut events = Vec::new();
     let mut runner = AgentLoop {
         options: LoopOptions {
@@ -213,7 +257,7 @@ pub(super) fn run(args: &[OsString]) -> LoopResult<Value> {
         },
         provider: &mut provider,
         executor,
-        shell_resolver: Some(&shell),
+        shell_resolver: Some(resolver),
         on_event: &mut |event| events.push(event),
     };
 
@@ -230,55 +274,79 @@ pub(super) fn run(args: &[OsString]) -> LoopResult<Value> {
         _ => Err(usage()),
     };
     let id = || session_id.expect("continuation session ID");
-    let result = match action {
-        "run" => json!(runner.run_prompt(get("--session"), get("--prompt").ok_or_else(usage)?)?),
-        "resolve-permission" => {
-            let resolution = match get("--decision") {
-                Some("allow_once") => PermissionResolution::AllowOnce {
-                    resolved_at: timestamp(),
-                },
-                Some("reject") => PermissionResolution::Reject {
-                    feedback: feedback(),
-                    resolved_at: timestamp(),
-                },
-                _ => return Err(usage()),
-            };
-            json!(runner.resolve_permission(
-                id(),
-                get("--request-id").ok_or_else(usage)?,
-                get("--plan-hash"),
-                resolution
-            )?)
-        }
-        "resolve-gate" => json!(runner.resolve_gate(
-            id(),
-            get("--tool-call-id").ok_or_else(usage)?,
-            decision()?
-        )?),
-        "resolve-question" => {
-            json!(runner.resolve_user_question(
+    let result = (|| -> LoopResult<Value> {
+        Ok(match action {
+            "run" => {
+                json!(runner.run_prompt(get("--session"), get("--prompt").ok_or_else(usage)?)?)
+            }
+            "resolve-permission" => {
+                let resolution = match get("--decision") {
+                    Some("allow_once") => PermissionResolution::AllowOnce {
+                        resolved_at: timestamp(),
+                    },
+                    Some("reject") => PermissionResolution::Reject {
+                        feedback: feedback(),
+                        resolved_at: timestamp(),
+                    },
+                    _ => return Err(usage()),
+                };
+                json!(runner.resolve_permission(
+                    id(),
+                    get("--request-id").ok_or_else(usage)?,
+                    get("--plan-hash"),
+                    resolution
+                )?)
+            }
+            "resolve-gate" => json!(runner.resolve_gate(
                 id(),
                 get("--tool-call-id").ok_or_else(usage)?,
-                parse_json(get("--answer-json").ok_or_else(usage)?)?
-            )?)
+                decision()?
+            )?),
+            "resolve-question" => {
+                json!(runner.resolve_user_question(
+                    id(),
+                    get("--tool-call-id").ok_or_else(usage)?,
+                    parse_json(get("--answer-json").ok_or_else(usage)?)?
+                )?)
+            }
+            "resolve-engine-switch" => match runner.resolve_engine_switch(
+                id(),
+                get("--tool-call-id").ok_or_else(usage)?,
+                decision()?,
+            )? {
+                ResolveEngineSwitchResult::Continued { result } => json!(result),
+                switched => json!(switched),
+            },
+            "regenerate" => {
+                json!(runner.regenerate_turn(id(), fork.expect("regenerate fork UUID"))?)
+            }
+            _ => unreachable!("checked command"),
+        })
+    })();
+    if let Some(host) = &host {
+        host.shutdown()
+            .map_err(|message| diagnostic("process.runtime_failed", message))?;
+        let active_session = result
+            .as_ref()
+            .ok()
+            .and_then(|result| result["sessionId"].as_str());
+        if let Some(id) = active_session {
+            let store = SessionStore::open(root, id)?;
+            if let Some(head) = store.head_uuid()? {
+                track_background_process_completion(
+                    host.process_manager().expect("host manager"),
+                    &store,
+                    &head,
+                )?;
+            }
         }
-        "resolve-engine-switch" => match runner.resolve_engine_switch(
-            id(),
-            get("--tool-call-id").ok_or_else(usage)?,
-            decision()?,
-        )? {
-            ResolveEngineSwitchResult::Continued { result } => json!(result),
-            switched => json!(switched),
-        },
-        "regenerate" => json!(runner.regenerate_turn(id(), fork.expect("regenerate fork UUID"))?),
-        _ => unreachable!("checked command"),
-    };
-    Ok(json!({"result": result, "events": events}))
+    }
+    Ok(json!({"result": result?, "events": events}))
 }
 
 fn accepts_value(action: &str, flag: &str) -> bool {
     match flag {
-        "--script" | "--permission-mode" => true,
+        "--script" | "--permission-mode" | "--interpreter" => true,
         "--engine" | "--prompt" | "--session" => action == "run",
         "--decision" | "--feedback" => matches!(
             action,

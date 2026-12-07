@@ -11,6 +11,8 @@ workspace = true
 
 [dependencies]
 serde.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread"] }
+vesicle-process = { path = "../process" }
 serde_json.workspace = true
 vesicle-permissions = { path = "../permissions" }
 vesicle-session = { path = "../session" }

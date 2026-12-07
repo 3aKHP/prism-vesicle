@@ -335,6 +335,14 @@ impl Directory {
         Ok(file)
     }
 
+    pub fn try_lock_file(&self, name: &str) -> std::result::Result<File, String> {
+        let file = self
+            .open_file(name, FileAccess::Append { create: true }, name)
+            .map_err(|error| error.0)?;
+        file.try_lock().map_err(|error| error.to_string())?;
+        Ok(file)
+    }
+
     pub fn set_directory_mode(&self, name: &str, mode: u32) -> io::Result<()> {
         let child = self.child(name)?;
         #[cfg(unix)]

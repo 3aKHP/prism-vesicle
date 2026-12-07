@@ -47,6 +47,10 @@ impl SessionStore {
         })
     }
 
+    pub fn session_id(&self) -> &str {
+        &self.session_id
+    }
+
     pub fn head_uuid(&self) -> Result<Option<String>, SessionError> {
         match store::load_session_records(&self.root, &self.session_id) {
             Ok(records) => Ok(head(&records).map(str::to_owned)),
@@ -259,6 +263,22 @@ impl HeadWriter<'_> {
 
     pub fn head_uuid(&self) -> &str {
         head(&self.records).expect("locked existing head")
+    }
+
+    /// Publish a record by staged replacement while retaining head ownership.
+    pub fn append_staged(&mut self, value: Value) -> Result<(), SessionError> {
+        let head = self.head_uuid();
+        let appended = self.store.append_under_lock(
+            self.directory,
+            Parent::ExplicitBatch {
+                expected_head: head,
+                parents: &[head],
+            },
+            vec![value],
+            None,
+        )?;
+        self.records.extend(appended);
+        Ok(())
     }
 
     pub fn append(&mut self, value: Value) -> Result<(), SessionError> {

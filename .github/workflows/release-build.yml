@@ -160,6 +160,10 @@ jobs:
         if: steps.rust.outputs.enabled == 'true'
         timeout-minutes: 3
         run: bun scripts/smoke/migration/rust-agent-loop.ts
+      - name: Compare Rust process runtime and verify native process-tree cleanup
+        if: steps.rust.outputs.enabled == 'true'
+        timeout-minutes: 3
+        run: bun scripts/smoke/migration/rust-process-runtime.ts
       - name: Verify attachment integrity and native path rejection
         if: steps.rust.outputs.enabled == 'true'
         timeout-minutes: 2
