@@ -1,0 +1,82 @@
+[
+  {
+    "type": "function",
+    "function": {
+      "name": "shell_exec",
+      "description": "Execute one non-interactive host shell command from the project root. This tool may access files outside the project and the network with the current host user's authority. Every call is subject to the active Vesicle permission mode.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "command": {
+            "type": "string",
+            "description": "Complete shell command to execute."
+          },
+          "timeoutMs": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 600000,
+            "description": "Wall-clock timeout in milliseconds. Defaults to 120000."
+          },
+          "runInBackground": {
+            "type": "boolean",
+            "description": "Run the command in the background and return a task id immediately. Vesicle delivers progress in the TUI, and hands the completed result back to the conversation automatically — at the next round while a turn is active, or by opening a continuation between turns — so no polling is needed."
+          }
+        },
+        "required": [
+          "command"
+        ],
+        "additionalProperties": false
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "shell_output",
+      "description": "Read the current output and status of a background shell task. Vesicle also delivers completion to the conversation automatically — at the next round while a turn is active, or as a continuation between turns — so polling is unnecessary.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "taskId": {
+            "type": "string",
+            "description": "Background shell task id returned by shell_exec."
+          },
+          "wait": {
+            "type": "boolean",
+            "description": "Wait for completion before returning. Defaults to false."
+          },
+          "timeoutMs": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 120000,
+            "description": "Maximum wait when wait is true. Defaults to 30000."
+          }
+        },
+        "required": [
+          "taskId"
+        ],
+        "additionalProperties": false
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "shell_stop",
+      "description": "Stop a running background shell task by id.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "taskId": {
+            "type": "string",
+            "description": "Background shell task id returned by shell_exec."
+          }
+        },
+        "required": [
+          "taskId"
+        ],
+        "additionalProperties": false
+      }
+    }
+  }
+]

@@ -63,6 +63,8 @@ pub enum AgentLoopEvent {
         content: String,
         #[serde(skip_serializing_if = "Option::is_none")]
         file_event: Option<Value>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        process_event: Option<Value>,
     },
     PermissionPending {
         request: Box<PermissionRequest>,

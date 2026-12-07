@@ -33,6 +33,8 @@ pub struct ToolExecutionResult {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub file_event: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub process_event: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub images: Option<Vec<Value>>,
 }
 
@@ -42,6 +44,7 @@ impl ToolExecutionResult {
             ok: false,
             result: message.into(),
             file_event: None,
+            process_event: None,
             images: None,
         }
     }
@@ -54,6 +57,7 @@ impl ToolExecutionResult {
             ok: true,
             result,
             file_event: Some(fields),
+            process_event: None,
             images: None,
         }
     }

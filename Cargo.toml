@@ -1,5 +1,5 @@
 [workspace]
-members = ["rust/cli", "rust/checkpoints", "rust/permissions", "rust/agent-loop", "rust/config", "rust/session", "rust/attachments", "rust/harness", "rust/tools", "rust/mcp-probe", "rust/provider-probe", "rust/terminal-probe"]
+members = ["rust/cli", "rust/checkpoints", "rust/permissions", "rust/process", "rust/agent-loop", "rust/config", "rust/session", "rust/attachments", "rust/harness", "rust/tools", "rust/mcp-probe", "rust/provider-probe", "rust/terminal-probe"]
 resolver = "3"
 
 [workspace.package]

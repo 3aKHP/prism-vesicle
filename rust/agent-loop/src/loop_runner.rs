@@ -9,6 +9,10 @@ use vesicle_permissions::{
     PermissionDecisionSource, PermissionMode, PermissionRuntimeOptions, execution_plan_hash,
     request_for_plan, restore_permission_mode,
 };
+use vesicle_process::delivery::{
+    BackgroundMaterialization, materialize_background_process_notifications,
+    track_background_process_completion,
+};
 use vesicle_session::{
     HeadWriter, SessionError, SessionStore, SnapshotOptions, load_session_snapshot,
 };
@@ -42,6 +46,7 @@ pub(crate) struct Turn {
     pub checkpoint: Option<FileCheckpointManager>,
     pub permission: PermissionRuntimeOptions,
     pub tools: Vec<ToolDefinition>,
+    wire_notifications: Vec<(usize, String)>,
 }
 
 impl Turn {
@@ -204,6 +209,7 @@ impl AgentLoop<'_> {
             checkpoint: None,
             permission,
             tools,
+            wire_notifications: Vec::new(),
         }
     }
 
@@ -283,10 +289,19 @@ impl AgentLoop<'_> {
         let mut consecutive = 0;
         let mut iteration = 0;
         loop {
-            let mut response = self.complete_round(turn, iteration)?;
+            let (mut response, delivery) = self.complete_round(turn, iteration)?;
             let validated = validate_tool_call_arguments(&response.tool_calls);
             response.tool_calls = validated.replayable;
-            let assistant = self.record_assistant(turn, &response, &validated.malformed)?;
+            let assistant = self.record_assistant(turn, &response, &validated.malformed);
+            if let (Some(manager), Some(delivery)) = (self.executor.process_manager(), delivery) {
+                if assistant.is_ok() {
+                    manager.mark_notified(&delivery.wire_only_task_ids)
+                } else {
+                    manager.reset_notified(&delivery.task_ids)
+                }
+                .map_err(|message| error("process.store_failed", message))?;
+            }
+            let assistant = assistant?;
             (self.on_event)(AgentLoopEvent::AssistantResponse {
                 content: response.content.clone(),
                 reasoning_content: response.reasoning_content.clone(),
@@ -296,6 +311,7 @@ impl AgentLoop<'_> {
                 web_search: response.web_search.clone(),
             });
             if response.tool_calls.is_empty() {
+                self.track_processes(turn)?;
                 return Ok(self.finalize_turn(turn, response, Some(uuid(&assistant).into())));
             }
             let plan = plan_tool_round(
@@ -370,7 +386,57 @@ impl AgentLoop<'_> {
         }
     }
 
-    fn complete_round(&mut self, turn: &Turn, iteration: usize) -> LoopResult<VesicleResponse> {
+    fn complete_round(
+        &mut self,
+        turn: &mut Turn,
+        iteration: usize,
+    ) -> LoopResult<(VesicleResponse, Option<BackgroundMaterialization>)> {
+        self.track_processes(turn)?;
+        let materialized = self
+            .executor
+            .process_manager()
+            .map(|manager| {
+                materialize_background_process_notifications(
+                    manager,
+                    &turn.store,
+                    turn.expected_head(),
+                    turn.round.as_ref().map(|round| json!(round)),
+                )
+            })
+            .transpose()?;
+        if let Some(delivery) = &materialized {
+            turn.head = Some(delivery.head_uuid.clone());
+        }
+        let result = (|| {
+            if let (Some(manager), Some(delivery)) =
+                (self.executor.process_manager(), &materialized)
+            {
+                manager
+                    .mark_notified(&delivery.task_ids)
+                    .map_err(|message| error("process.store_failed", message))?;
+            }
+            let wire_only = materialized
+                .as_ref()
+                .and_then(|delivery| delivery.wire_only.as_deref());
+            self.send_round(turn, iteration, wire_only)
+        })();
+        if result.is_err()
+            && let (Some(manager), Some(delivery)) =
+                (self.executor.process_manager(), &materialized)
+        {
+            manager
+                .reset_notified(&delivery.task_ids)
+                .map_err(|message| error("process.store_failed", message))?;
+        }
+        Ok((result?, materialized))
+    }
+
+    fn send_round(
+        &mut self,
+        turn: &mut Turn,
+        iteration: usize,
+        wire_only: Option<&str>,
+    ) -> LoopResult<VesicleResponse> {
         let mut snapshot =
             load_session_snapshot(self.options.root, &turn.id, SnapshotOptions::default())?;
         if snapshot["headUuid"].as_str() != turn.head.as_deref() {
@@ -379,8 +445,22 @@ impl AgentLoop<'_> {
                 "The session head changed before the provider request.",
             ));
         }
+        let Value::Array(mut messages) = snapshot["messages"].take() else {
+            unreachable!("projected messages");
+        };
+        for (index, packet) in &turn.wire_notifications {
+            messages.insert(
+                (*index).min(messages.len()),
+                json!({"role": "user", "content": packet}),
+            );
+        }
+        if let Some(packet) = wire_only {
+            turn.wire_notifications
+                .push((messages.len(), packet.into()));
+            messages.push(json!({"role": "user", "content": packet}));
+        }
         let messages: Vec<crate::provider::VesicleMessage> =
-            serde_json::from_value(snapshot["messages"].take())
+            serde_json::from_value(Value::Array(messages))
                 .map_err(|err| error("loop.invalid_history", err.to_string()))?;
         let request = VesicleRequest {
             id: &turn.id,
@@ -395,13 +475,25 @@ impl AgentLoop<'_> {
         });
         let mut barrier = ProviderAttemptCommitBarrier::default();
         let failure = |message| error("loop.provider_failed", message);
-        if let Some(stream) = self.provider.stream(&request) {
-            return stream_response(stream, &mut barrier, self.on_event).map_err(failure);
+        let result = if let Some(stream) = self.provider.stream(&request) {
+            stream_response(stream, &mut barrier, self.on_event)
+        } else {
+            self.provider
+                .complete(&request)
+                .and_then(|response| barrier.commit(response, None))
+        };
+        result.map_err(failure)
+    }
+
+    fn track_processes(&self, turn: &mut Turn) -> LoopResult<()> {
+        if let Some(manager) = self.executor.process_manager() {
+            turn.head = Some(track_background_process_completion(
+                manager,
+                &turn.store,
+                turn.expected_head(),
+            )?);
         }
-        self.provider
-            .complete(&request)
-            .and_then(|response| barrier.commit(response, None))
-            .map_err(failure)
+        Ok(())
     }
 
     fn record_assistant(
@@ -493,6 +585,7 @@ impl AgentLoop<'_> {
                 root: self.options.root,
                 session_id: &turn.id,
                 engine: self.options.engine,
+                shell_interpreter: &turn.permission.shell_interpreter,
                 shell_plan: prepared.shell_plan.as_ref(),
                 before_mutation: hook.as_mut().map(|hook| hook as &mut dyn PreMutationHook),
             };
@@ -533,6 +626,9 @@ impl AgentLoop<'_> {
         if let Some(event) = &result.file_event {
             metadata["fileEvent"] = event.clone();
         }
+        if let Some(event) = &result.process_event {
+            metadata["processEvent"] = event.clone();
+        }
         if let Some(images) = result.images {
             metadata["images"] = json!(images);
         }
@@ -552,6 +648,7 @@ impl AgentLoop<'_> {
             ok: result.ok,
             content: result.result,
             file_event: result.file_event,
+            process_event: result.process_event,
         });
         Ok(!result.ok)
     }
