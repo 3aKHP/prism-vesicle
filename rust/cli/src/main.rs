@@ -20,12 +20,13 @@ mod process;
 mod prompt;
 mod scripted_loop;
 mod session;
+mod session_compaction;
 mod session_inspection;
 mod tools;
 
 const CONFIG_USAGE: &str =
     "Invalid config command or arguments. Use vesicle-rust-dev --help for configuration usage.";
-const HELP: &str = "vesicle-rust-dev — Rust development entry\n\nUsage: vesicle-rust-dev [--help | --version]\n       vesicle-rust-dev config path\n       vesicle-rust-dev config show <providers|env|permissions|mcp|quality|settings|preferences>\n       vesicle-rust-dev config validate\n       vesicle-rust-dev config discover-models PROVIDER\n       vesicle-rust-dev doctor\n       vesicle-rust-dev prompt dump|shape --engine ID\n       vesicle-rust-dev config set FILE KEY VALUE | unset FILE KEY\n       vesicle-rust-dev config add-provider --json ENTRY | remove-provider ID\n       vesicle-rust-dev config add-model PROVIDER --json ENTRY | remove-model PROVIDER ID\n       vesicle-rust-dev config add-mcp --json ENTRY | remove-mcp ID\n       vesicle-rust-dev config env-set-empty KEY | env-set-proxy URL | env-remove KEY\n       vesicle-rust-dev assets verify-inventory DIRECTORY [--bundled]\n       vesicle-rust-dev assets verify DIRECTORY | install DIRECTORY | use ID@VERSION\n       vesicle-rust-dev assets status | rollback | init [--global]\n       vesicle-rust-dev assets materialize assets/PATH [--global]\n       vesicle-rust-dev loop --help\n       vesicle-rust-dev process --help\n       vesicle-rust-dev tool schemas\n       vesicle-rust-dev tool exec PROJECT TOOL_NAME --json ARGS [--session SESSION_ID --message-id UUID]\n       vesicle-rust-dev inspect-session FILE [--head UUID]\n       vesicle-rust-dev verify-attachments PROJECT FILE [--head UUID]\n\n       vesicle-rust-dev restore-candidate SOURCE FIXTURE_COPY HEAD [--stage-only]\n\n       vesicle-rust-dev session list PROJECT [--include-subagents]\n       vesicle-rust-dev session snapshot PROJECT SESSION_ID [--head UUID] [--synthesize-dangling] [--materialize-images]\n       vesicle-rust-dev session candidate-tree PROJECT SESSION_ID\n       vesicle-rust-dev session rewind-points PROJECT SESSION_ID [--head UUID]\n       vesicle-rust-dev session rewind PROJECT SESSION_ID MESSAGE_ID --mode <conversation|code|both> [--head UUID]\n       vesicle-rust-dev session candidate-preview|candidate-switch PROJECT SESSION_ID TARGET_LEAF\n       vesicle-rust-dev session fork-baseline PROJECT SESSION_ID FORK_POINT_UUID\n       vesicle-rust-dev session init-checkpoint|taint-checkpoint PROJECT SESSION_ID MESSAGE_ID\n       vesicle-rust-dev session append PROJECT SESSION_ID --json RECORD [--parent UUID | --expected-head UUID]\n       vesicle-rust-dev session migrate-preflight PROJECT SESSION_ID\n       vesicle-rust-dev session migrate PROJECT SESSION_ID [--confirm] [--expected-head UUID] [--fault-after-archive]\n       vesicle-rust-dev session migrate-rollback PROJECT SESSION_ID ARCHIVE_PATH [--protect-path REL_PATH]...\n\nSession inspection is read-only. Restore applies to a separate candidate fixture copy.\nBy default, the scripted loop uses offline provider and shell fixtures.\nUse the existing vesicle command for supported workflows.\n";
+const HELP: &str = "vesicle-rust-dev — Rust development entry\n\nUsage: vesicle-rust-dev [--help | --version]\n       vesicle-rust-dev config path\n       vesicle-rust-dev config show <providers|env|permissions|mcp|quality|settings|preferences>\n       vesicle-rust-dev config validate\n       vesicle-rust-dev config discover-models PROVIDER\n       vesicle-rust-dev doctor\n       vesicle-rust-dev prompt dump|shape --engine ID\n       vesicle-rust-dev config set FILE KEY VALUE | unset FILE KEY\n       vesicle-rust-dev config add-provider --json ENTRY | remove-provider ID\n       vesicle-rust-dev config add-model PROVIDER --json ENTRY | remove-model PROVIDER ID\n       vesicle-rust-dev config add-mcp --json ENTRY | remove-mcp ID\n       vesicle-rust-dev config env-set-empty KEY | env-set-proxy URL | env-remove KEY\n       vesicle-rust-dev assets verify-inventory DIRECTORY [--bundled]\n       vesicle-rust-dev assets verify DIRECTORY | install DIRECTORY | use ID@VERSION\n       vesicle-rust-dev assets status | rollback | init [--global]\n       vesicle-rust-dev assets materialize assets/PATH [--global]\n       vesicle-rust-dev loop --help\n       vesicle-rust-dev process --help\n       vesicle-rust-dev tool schemas\n       vesicle-rust-dev tool exec PROJECT TOOL_NAME --json ARGS [--session SESSION_ID --message-id UUID]\n       vesicle-rust-dev inspect-session FILE [--head UUID]\n       vesicle-rust-dev verify-attachments PROJECT FILE [--head UUID]\n\n       vesicle-rust-dev restore-candidate SOURCE FIXTURE_COPY HEAD [--stage-only]\n\n       vesicle-rust-dev session --help\n       vesicle-rust-dev session list PROJECT [--include-subagents]\n       vesicle-rust-dev session snapshot PROJECT SESSION_ID [--head UUID] [--synthesize-dangling] [--materialize-images]\n       vesicle-rust-dev session candidate-tree PROJECT SESSION_ID\n       vesicle-rust-dev session rewind-points PROJECT SESSION_ID [--head UUID]\n       vesicle-rust-dev session rewind PROJECT SESSION_ID MESSAGE_ID --mode <conversation|code|both> [--head UUID]\n       vesicle-rust-dev session candidate-preview|candidate-switch PROJECT SESSION_ID TARGET_LEAF\n       vesicle-rust-dev session fork-baseline PROJECT SESSION_ID FORK_POINT_UUID\n       vesicle-rust-dev session init-checkpoint|taint-checkpoint PROJECT SESSION_ID MESSAGE_ID\n       vesicle-rust-dev session append PROJECT SESSION_ID --json RECORD [--parent UUID | --expected-head UUID]\n       vesicle-rust-dev session migrate-preflight PROJECT SESSION_ID\n       vesicle-rust-dev session migrate PROJECT SESSION_ID [--confirm] [--expected-head UUID] [--fault-after-archive]\n       vesicle-rust-dev session migrate-rollback PROJECT SESSION_ID ARCHIVE_PATH [--protect-path REL_PATH]...\n\nSession inspection is read-only. Restore applies to a separate candidate fixture copy.\nBy default, the scripted loop uses offline provider and shell fixtures.\nUse the existing vesicle command for supported workflows.\n";
 const VERSION: &str = concat!("vesicle-rust-dev ", env!("CARGO_PKG_VERSION"), "\n");
 
 fn config(args: &[OsString]) -> Option<Result<String, ConfigError>> {
@@ -134,7 +135,12 @@ fn main() -> ExitCode {
         if matches!(args, [help] if help == "--help" || help == "-h") {
             return write_output(scripted_loop::USAGE);
         }
-        return write_session_result(scripted_loop::run(args));
+        let mut events = Vec::new();
+        let result = scripted_loop::run(args, &mut events);
+        return match result {
+            Ok(result) => write_output(serde_json::json!({"result": result, "events": events})),
+            Err(error) => write_session_error(error, &events),
+        };
     }
     if let [command, args @ ..] = args.as_slice()
         && command == "process"
@@ -278,6 +284,9 @@ fn main() -> ExitCode {
 }
 
 fn run_session(args: &[OsString]) -> ExitCode {
+    if matches!(args, [help] if help == "--help" || help == "-h") {
+        return write_output(session_compaction::USAGE);
+    }
     write_session_result(session::run(args))
 }
 
@@ -293,17 +302,31 @@ fn write_session_result(
 ) -> ExitCode {
     match result {
         Ok(result) => write_output(result),
-        Err(error) => {
-            let mut diagnostic = serde_json::json!({
-                "error": error.code, "line": error.line, "message": error.message
-            });
-            if let Some(phase) = error.phase {
-                diagnostic["phase"] = serde_json::json!(phase);
-            }
-            let _ = writeln!(io::stderr().lock(), "{diagnostic}");
-            ExitCode::FAILURE
-        }
+        Err(error) => write_session_error(error, &[]),
     }
+}
+
+fn write_session_error(
+    error: vesicle_session::SessionError,
+    events: &[vesicle_agent_loop::AgentLoopEvent],
+) -> ExitCode {
+    let mut diagnostic = serde_json::json!({
+        "error": error.code, "line": error.line, "message": error.message
+    });
+    if let Some(phase) = error.phase {
+        diagnostic["phase"] = serde_json::json!(phase);
+    }
+    if events.iter().any(|event| {
+        matches!(
+            event,
+            vesicle_agent_loop::AgentLoopEvent::CompactCheck { .. }
+                | vesicle_agent_loop::AgentLoopEvent::CompactDeferred { .. }
+        )
+    }) {
+        diagnostic["events"] = serde_json::json!(events);
+    }
+    let _ = writeln!(io::stderr().lock(), "{diagnostic}");
+    ExitCode::FAILURE
 }
 
 fn run_validation() -> ExitCode {

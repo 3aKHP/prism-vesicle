@@ -32,6 +32,7 @@ pub struct LoopOptions<'a> {
 pub struct AgentLoop<'a> {
     pub options: LoopOptions<'a>,
     pub provider: &'a mut dyn ProviderAdapter,
+    pub auto_compact: Option<crate::AutoCompactOptions<'a>>,
     pub executor: GuardedFsToolExecutor<'a>,
     pub shell_resolver: Option<&'a dyn ShellPlanResolver>,
     pub on_event: &'a mut dyn FnMut(AgentLoopEvent),

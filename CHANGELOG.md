@@ -8,6 +8,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ### Added
 
+- **Rust portable compaction and session titles.** The development CLI segments session histories, installs portable checkpoints, compacts from a selected prompt, and reports context budgets and usage. The offline Agent Loop checks configured budgets before persisting an incoming prompt and before sending provider requests. Session titles support durable claims, cooldown, reset, and manual precedence. Compaction defers when active Skills need reattachment. Linux and native Windows smoke lanes compare replay and budget accounting with TypeScript.
+
 - **Rust bounded process runtime.** The development CLI reports native shell profiles and hashes and runs approved shell plans or structured argv with filtered environments, bounded output, and process-tree cleanup. The real-shell Agent Loop journals process events, checkpoint taint, and replayable background results across continuations. Replay acknowledgments follow the committed assistant response. The CLI also includes a Nushell startup probe. Linux and native Windows smoke lanes verify the native process behavior and TypeScript parity.
 
 - **Rust Agent Loop and tool permissions.** The offline development CLI runs bounded scripted turns with guarded file checkpoints, four permission modes, and interaction continuations bound to request IDs and the verified Harness identity. Regeneration can restore the departing conversation and preserved files after a failed continuation. Linux and native Windows smoke lanes verify terminal provider commit and TypeScript session replay.

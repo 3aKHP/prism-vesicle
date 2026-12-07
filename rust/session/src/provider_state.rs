@@ -3,7 +3,7 @@ use serde_json::Value;
 use crate::InspectError;
 
 // This is the shared durable envelope, not provider wire interpretation.
-pub(super) fn validate(state: &Value) -> Result<(), InspectError> {
+pub fn validate(state: &Value) -> Result<(), InspectError> {
     let Some(object) = state.as_object() else {
         return Err(InspectError::new("session.invalid_provider_state"));
     };

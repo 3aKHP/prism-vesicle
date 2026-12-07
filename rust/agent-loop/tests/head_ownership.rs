@@ -92,6 +92,7 @@ fn drive_with<T>(
             harness: Some(&selection.identity),
         },
         provider,
+        auto_compact: None,
         executor: GuardedFsToolExecutor::new(
             &assets,
             host.map(|host| host as &mut dyn ToolExecutor),

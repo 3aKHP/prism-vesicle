@@ -2369,6 +2369,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "vesicle-checkpoints",
+ "vesicle-compact",
  "vesicle-harness",
  "vesicle-permissions",
  "vesicle-process",
@@ -2413,12 +2414,23 @@ dependencies = [
  "vesicle-agent-loop",
  "vesicle-attachments",
  "vesicle-checkpoints",
+ "vesicle-compact",
  "vesicle-config",
  "vesicle-harness",
  "vesicle-permissions",
  "vesicle-process",
  "vesicle-session",
  "vesicle-tools",
+]
+
+[[package]]
+name = "vesicle-compact"
+version = "2.0.0-dev.1"
+dependencies = [
+ "serde",
+ "serde_json",
+ "tempfile",
+ "vesicle-session",
 ]
 
 [[package]]

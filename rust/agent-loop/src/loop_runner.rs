@@ -5,6 +5,7 @@ use vesicle_checkpoints::{
     file_history::{FileCheckpointManager, file_checkpointing_enabled, lock_file_history},
     rewind::is_selectable_user_record,
 };
+use vesicle_compact::{CompactionObservation, estimate_request_tokens, has_pending_interaction};
 use vesicle_permissions::{
     PermissionDecisionSource, PermissionMode, PermissionRuntimeOptions, execution_plan_hash,
     request_for_plan, restore_permission_mode,
@@ -46,7 +47,9 @@ pub(crate) struct Turn {
     pub checkpoint: Option<FileCheckpointManager>,
     pub permission: PermissionRuntimeOptions,
     pub tools: Vec<ToolDefinition>,
-    wire_notifications: Vec<(usize, String)>,
+    pub(crate) wire_notifications: Vec<(usize, String)>,
+    pub(crate) compaction_observation: CompactionObservation,
+    last_request_estimate: Option<usize>,
 }
 
 impl Turn {
@@ -116,6 +119,15 @@ impl Turn {
         json!({"role": role, "content": content, "metadata": metadata})
     }
 
+    pub(crate) fn insert_wire_notifications(&self, messages: &mut Vec<Value>) {
+        for (index, packet) in &self.wire_notifications {
+            messages.insert(
+                (*index).min(messages.len()),
+                json!({"role": "user", "content": packet}),
+            );
+        }
+    }
+
     pub(crate) fn advance(&mut self) -> LoopResult<()> {
         if let Some(round) = &mut self.round {
             round.advance()?;
@@ -145,9 +157,10 @@ impl AgentLoop<'_> {
         } else {
             Value::Null
         };
-        require_no_pending(&snapshot)?;
         self.require_session_identity(&snapshot)?;
         let mut turn = self.create_turn(store, &id, &snapshot);
+        self.pre_turn_compaction(&mut turn, &snapshot, input)?;
+        require_no_pending(&snapshot)?;
         turn.round = Some(ExecutionRound::fresh(None)?);
         if turn.head.is_none() {
             for failure in ensure_writable_roots(root) {
@@ -164,7 +177,10 @@ impl AgentLoop<'_> {
             turn.initialize_checkpoint(root)?;
             self.run_loop(&mut turn)
         })();
-        if result.is_err() {
+        if result
+            .as_ref()
+            .is_err_and(|error| !matches!(error.code, "compact.cancelled" | "loop.compact_blocked"))
+        {
             mark_failed_user_turn(root, &mut turn, uuid(&user));
         }
         result
@@ -198,18 +214,20 @@ impl AgentLoop<'_> {
             })
             .cloned()
             .collect();
-        let round = snapshot["records"]
+        let history = snapshot["records"]
             .as_array()
-            .and_then(|records| ExecutionRound::recover(records));
+            .map_or(&[][..], Vec::as_slice);
         Turn {
             store,
             id: id.into(),
             head: snapshot["headUuid"].as_str().map(str::to_owned),
-            round,
+            round: ExecutionRound::recover(history),
             checkpoint: None,
             permission,
             tools,
             wire_notifications: Vec::new(),
+            compaction_observation: CompactionObservation::from_history(history),
+            last_request_estimate: None,
         }
     }
 
@@ -288,8 +306,15 @@ impl AgentLoop<'_> {
     pub(crate) fn run_loop(&mut self, turn: &mut Turn) -> LoopResult<RunPromptResult> {
         let mut consecutive = 0;
         let mut iteration = 0;
+        let mut last_response = None;
         loop {
-            let (mut response, delivery) = self.complete_round(turn, iteration)?;
+            let (mut response, delivery) = match self.complete_round(turn, iteration) {
+                Err(error) if error.code == "loop.compact_blocked" => {
+                    return last_response
+                        .map_or(Err(error), |last| Ok(self.finalize_turn(turn, last, None)));
+                }
+                result => result?,
+            };
             let validated = validate_tool_call_arguments(&response.tool_calls);
             response.tool_calls = validated.replayable;
             let assistant = self.record_assistant(turn, &response, &validated.malformed);
@@ -381,6 +406,24 @@ impl AgentLoop<'_> {
             if consecutive == MAX_CONSECUTIVE_FAILED_TOOLS || iteration + 1 == MAX_TOOL_ITERATIONS {
                 return Ok(self.finalize_turn(turn, response, None));
             }
+            if self.compaction_enabled() {
+                turn.compaction_observation.update(
+                    response
+                        .usage
+                        .as_ref()
+                        .and_then(|usage| usage.context_input_tokens),
+                    turn.last_request_estimate.map(|estimate| estimate as f64),
+                );
+                let messages = self.compaction_messages(turn)?;
+                if let Err(error) = self.check_mid_turn_compaction(turn, &messages, false) {
+                    return if error.code == "loop.compact_blocked" {
+                        Ok(self.finalize_turn(turn, response, None))
+                    } else {
+                        Err(error)
+                    };
+                }
+            }
+            last_response = Some(response);
             turn.advance()?;
             iteration += 1;
         }
@@ -437,27 +480,29 @@ impl AgentLoop<'_> {
         iteration: usize,
         wire_only: Option<&str>,
     ) -> LoopResult<VesicleResponse> {
-        let mut snapshot =
-            load_session_snapshot(self.options.root, &turn.id, SnapshotOptions::default())?;
-        if snapshot["headUuid"].as_str() != turn.head.as_deref() {
-            return Err(error(
-                "session.head_changed",
-                "The session head changed before the provider request.",
-            ));
-        }
-        let Value::Array(mut messages) = snapshot["messages"].take() else {
-            unreachable!("projected messages");
-        };
-        for (index, packet) in &turn.wire_notifications {
-            messages.insert(
-                (*index).min(messages.len()),
-                json!({"role": "user", "content": packet}),
-            );
-        }
+        let mut messages = self.compaction_messages(turn)?;
         if let Some(packet) = wire_only {
             turn.wire_notifications
                 .push((messages.len(), packet.into()));
             messages.push(json!({"role": "user", "content": packet}));
+        }
+        let compacted = self.check_mid_turn_compaction(turn, &messages, true)?;
+        if compacted {
+            messages = self.compaction_messages(turn)?;
+        }
+        turn.last_request_estimate = self.auto_compact.as_ref().map(|_| {
+            estimate_request_tokens(
+                &messages,
+                Some(&self.options.system.join("\n\n")),
+                &turn.tools,
+            )
+        });
+        if compacted {
+            self.check_reloaded_request(
+                turn,
+                turn.last_request_estimate
+                    .expect("compaction is configured"),
+            )?;
         }
         let messages: Vec<crate::provider::VesicleMessage> =
             serde_json::from_value(Value::Array(messages))
@@ -468,6 +513,10 @@ impl AgentLoop<'_> {
             system: &self.options.system,
             messages: &messages,
             tools: &turn.tools,
+            generation: self
+                .auto_compact
+                .as_ref()
+                .and_then(|options| options.request_generation()),
         };
         (self.on_event)(AgentLoopEvent::ProviderRequest {
             iteration,
@@ -519,6 +568,9 @@ impl AgentLoop<'_> {
             if let Some(value) = fields.get(key) {
                 metadata[key] = value.clone();
             }
+        }
+        if let Some(estimate) = turn.last_request_estimate {
+            metadata["requestEstimateTokens"] = json!(estimate);
         }
         if !malformed.is_empty() {
             metadata["malformedToolArguments"] = json!(malformed);
@@ -871,19 +923,7 @@ pub(crate) fn lock_agent_loop(root: &Path) -> LoopResult<File> {
 }
 
 pub(crate) fn require_no_pending(snapshot: &Value) -> LoopResult<()> {
-    if [
-        "pendingPermission",
-        "pendingGate",
-        "pendingUserQuestion",
-        "pendingEngineSwitch",
-        "pendingQualityDecision",
-        "pendingQualityRewrite",
-        "pendingDelegationRetry",
-        "pendingDelegationDecisionRecovery",
-    ]
-    .iter()
-    .any(|key| snapshot.get(*key).is_some())
-    {
+    if has_pending_interaction(snapshot) {
         return Err(error(
             "loop.pending_interaction",
             "Resolve the pending interaction before starting another turn.",

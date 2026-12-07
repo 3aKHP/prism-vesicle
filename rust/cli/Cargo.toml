@@ -20,6 +20,7 @@ sha2.workspace = true
 tempfile.workspace = true
 tokio.workspace = true
 url.workspace = true
+vesicle-compact = { path = "../compact" }
 vesicle-session = { path = "../session" }
 vesicle-attachments = { path = "../attachments" }
 vesicle-config = { path = "../config" }

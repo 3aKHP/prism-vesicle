@@ -7,6 +7,7 @@ use vesicle_checkpoints::{
     },
     rewind::is_selectable_user_record,
 };
+use vesicle_compact::CompactionObservation;
 use vesicle_session::{
     SessionStore, SnapshotHead, SnapshotOptions, active_session_branch, append_candidate_selection,
     load_session_records, project_session_records, validate_candidate_leaf,
@@ -59,9 +60,12 @@ impl AgentLoop<'_> {
         let active = project_session_records(session_id, &existing, SnapshotOptions::default())?;
         self.require_session_identity(&active)?;
         require_no_pending(&active)?;
-        let user = records(&active)
+        let active_records = records(&active);
+        let fork_index = active_records
             .iter()
-            .find(|record| uuid(record) == user_record_uuid)
+            .position(|record| uuid(record) == user_record_uuid);
+        let user = fork_index
+            .map(|index| &active_records[index])
             .filter(|record| is_selectable_user_record(record))
             .ok_or_else(|| {
                 error(
@@ -70,6 +74,9 @@ impl AgentLoop<'_> {
                 )
             })?;
         let mut turn = self.create_turn(store, session_id, &active);
+        turn.compaction_observation = CompactionObservation::from_history(
+            &active_records[..=fork_index.expect("validated fork point")],
+        );
         turn.round = Some(ExecutionRound::fresh(metadata(user, "logicalTurnId"))?);
         let previous_leaf = turn.expected_head().to_owned();
         let mut expected = previous_leaf.clone();

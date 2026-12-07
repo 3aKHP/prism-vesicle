@@ -15,6 +15,7 @@ tokio = { workspace = true, features = ["rt-multi-thread"] }
 vesicle-process = { path = "../process" }
 serde_json.workspace = true
 vesicle-permissions = { path = "../permissions" }
+vesicle-compact = { path = "../compact" }
 vesicle-session = { path = "../session" }
 vesicle-checkpoints = { path = "../checkpoints" }
 vesicle-tools = { path = "../tools" }
