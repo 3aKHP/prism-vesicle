@@ -171,7 +171,7 @@ async function verifyNativeCheckpoint() {
     accounting: { beforeSource: "unknown" },
     nativeProjection: { sourceHeadUuid: source.uuid, state: providerState },
   };
-  const compact = await append(project, id, { role: "system", content: "", metadata: { kind: "compact-checkpoint-v1", checkpoint } });
+  await append(project, id, { role: "system", content: "", metadata: { kind: "compact-checkpoint-v1", checkpoint } });
   await append(project, id, { role: "user", content: "failed input" });
   await append(project, id, { role: "system", content: "process results", metadata: { kind: "background-process-results" } });
   const failed = await append(project, id, { role: "system", content: "", metadata: { kind: "failed-turn" } });
@@ -183,10 +183,10 @@ async function verifyNativeCheckpoint() {
     ["compact-summary", "provider-native-checkpoint"]);
 
   // The portable checkpoint is still authoritative when the optional state fails validation.
-  const optional = { ...checkpoint, sourceHeadUuid: compact.uuid,
-    nativeProjection: { sourceHeadUuid: compact.uuid, state: { ...providerState, version: 99 } },
+  const optional = { ...checkpoint, sourceHeadUuid: failed.uuid,
+    nativeProjection: { sourceHeadUuid: failed.uuid, state: { ...providerState, version: 99 } },
   };
-  await append(project, id, { role: "system", content: "", metadata: { kind: "compact-checkpoint-v1", checkpoint: optional } }, "--parent", compact.uuid);
+  await append(project, id, { role: "system", content: "", metadata: { kind: "compact-checkpoint-v1", checkpoint: optional } }, "--expected-head", failed.uuid);
   const fallback = await native(["snapshot", project, id]);
   assert.deepEqual(fallback, JSON.parse(JSON.stringify(await loadSessionSnapshot(project, id))));
   assert.deepEqual(fallback.messages, checkpoint.replacementMessages);

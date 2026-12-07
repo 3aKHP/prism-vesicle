@@ -1,6 +1,6 @@
 use std::{
     collections::HashSet,
-    fs::{self, File, OpenOptions},
+    fs::{self, File},
     io::{Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     thread,
@@ -13,7 +13,8 @@ use serde_json::{Value, json};
 use crate::{
     SessionError,
     compact_checkpoint::{self, COMPACT_CHECKPOINT_KIND},
-    identity, records, session_paths as paths,
+    identity, provider_state, records,
+    session_paths::{self as paths, Directory, FileAccess},
     store::{self, MAX_SESSION_BYTES},
 };
 
@@ -33,8 +34,8 @@ impl SessionStore {
     /// Prepare a session directory. The JSONL file is published by the first append.
     pub fn create(root: &Path, session_id: &str) -> Result<Self, SessionError> {
         let store = Self::at(root, session_id)?;
-        let directory = paths::directory(&store.root, true)?;
-        paths::check(&paths::file(&directory, session_id), false)?;
+        let directory = Directory::open(&store.root, true)?;
+        directory.check_file(&format!("{session_id}.jsonl"))?;
         Ok(store)
     }
 
@@ -91,11 +92,10 @@ impl SessionStore {
         if inputs.is_empty() {
             return Ok(Vec::new());
         }
-        let directory = paths::directory(&self.root, false)?;
-        let path = paths::file(&directory, &self.session_id);
-        let lock_path = directory.join(format!("{}.jsonl.lock", self.session_id));
-        let _lock = SessionLock::acquire(lock_path)?;
-        let mut file = match paths::open_file(&path, OpenOptions::new().read(true).write(true)) {
+        let directory = Directory::open(&self.root, false)?;
+        let name = format!("{}.jsonl", self.session_id);
+        let _lock = SessionLock::acquire(&directory, format!("{name}.lock"))?;
+        let mut file = match directory.open_file(&name, FileAccess::Update) {
             Ok(file) => Some(file),
             Err(error) if error.code == "session.not_found" => None,
             Err(error) => return Err(error),
@@ -111,26 +111,22 @@ impl SessionStore {
         let created = file.is_none();
         let mut file = match file {
             Some(file) => file,
-            None => paths::open_file(&path, OpenOptions::new().write(true).create_new(true))?,
+            None => directory.open_file(&name, FileAccess::Create)?,
         };
         let original_len = file.seek(SeekFrom::End(0)).map_err(SessionError::io)?;
         if original_len + bytes.len() as u64 > MAX_SESSION_BYTES {
             return Err(SessionError::input_too_large());
         }
         if let Err(error) = file.write_all(&bytes) {
-            let _ = file.set_len(original_len).and_then(|()| file.sync_data());
+            file.set_len(original_len)
+                .and_then(|()| file.sync_data())
+                .map_err(SessionError::commit_uncertain)?;
             return Err(SessionError::new("session.io_failed", error.to_string()));
         }
         file.sync_data().map_err(SessionError::commit_uncertain)?;
         #[cfg(unix)]
         if created {
-            use std::os::unix::fs::OpenOptionsExt;
-            File::options()
-                .read(true)
-                .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY)
-                .open(&directory)
-                .and_then(|directory| directory.sync_all())
-                .map_err(SessionError::commit_uncertain)?;
+            directory.sync().map_err(SessionError::commit_uncertain)?;
         }
         Ok(appended)
     }
@@ -160,15 +156,20 @@ impl<'a> Parent<'a> {
                     actual.unwrap_or("empty")
                 ),
             )),
-            Self::Explicit(parent) => {
-                if parent.is_some_and(|id| !records.iter().any(|record| record["uuid"] == id)) {
-                    return Err(SessionError::new(
-                        "session.invalid_parent",
-                        "The requested parent is absent from the session.",
-                    ));
-                }
-                Ok(parent)
+            Self::Explicit(Some(parent)) => {
+                records::branch(records, Some(parent)).map_err(|error| {
+                    if error.code == "session.head_not_found" {
+                        SessionError::new(
+                            "session.invalid_parent",
+                            "The requested parent is absent from the session.",
+                        )
+                    } else {
+                        error.into()
+                    }
+                })?;
+                Ok(Some(parent))
             }
+            Self::Explicit(None) => Ok(None),
         }
     }
 }
@@ -191,7 +192,7 @@ fn prepare_append(
         bytes.push(b'\n');
     }
     for mut record in inputs {
-        validate_resume_payloads(&record)?;
+        validate_resume_payloads(&record, parent.as_str(), head(records))?;
         let fields = record.as_object_mut().ok_or_else(|| {
             SessionError::new(
                 "session.invalid_record",
@@ -230,9 +231,18 @@ fn prepare_append(
     Ok((appended, bytes))
 }
 
-fn validate_resume_payloads(record: &Value) -> Result<(), SessionError> {
+fn validate_resume_payloads(
+    record: &Value,
+    parent: Option<&str>,
+    head: Option<&str>,
+) -> Result<(), SessionError> {
     let metadata = &record["metadata"];
     validate_images(metadata)?;
+    if record["role"] == "assistant"
+        && let Some(state) = metadata.get("providerState")
+    {
+        provider_state::validate_for_projection(state, "Assistant provider state")?;
+    }
     let checkpoint = &metadata["checkpoint"];
     if let Some(messages) = checkpoint["replacementMessages"].as_array() {
         for message in messages {
@@ -249,7 +259,14 @@ fn validate_resume_payloads(record: &Value) -> Result<(), SessionError> {
                     .map_err(|message| SessionError::new("session.invalid_migration", message))?;
             }
             Some(COMPACT_CHECKPOINT_KIND) => {
-                compact_checkpoint::parse_compact_checkpoint(checkpoint)?;
+                let checkpoint = compact_checkpoint::parse_compact_checkpoint(checkpoint)?;
+                let source_head = checkpoint["sourceHeadUuid"].as_str();
+                if source_head != parent || source_head != head {
+                    return Err(SessionError::new(
+                        "session.head_changed",
+                        "The compact checkpoint source must match the current session head and append parent.",
+                    ));
+                }
             }
             _ => {}
         }
@@ -274,38 +291,32 @@ fn validate_images(message: &Value) -> Result<(), SessionError> {
 
 // Use the same create-exclusive protocol as TypeScript so both runtimes
 // serialize the head read and write on the same path.
-struct SessionLock {
-    path: PathBuf,
-    #[cfg(unix)]
-    handle: File,
-    #[cfg(not(unix))]
+struct SessionLock<'a> {
+    directory: &'a Directory,
+    name: String,
     handle: Option<File>,
 }
 
-impl SessionLock {
-    fn acquire(path: PathBuf) -> Result<Self, SessionError> {
+impl<'a> SessionLock<'a> {
+    fn acquire(directory: &'a Directory, name: String) -> Result<Self, SessionError> {
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
-            let mut options = OpenOptions::new();
-            options.write(true).create_new(true);
-            match paths::open_file(&path, &mut options) {
+            match directory.open_file(&name, FileAccess::Lock) {
                 Ok(handle) => {
                     return Ok(Self {
-                        path,
-                        #[cfg(unix)]
-                        handle,
-                        #[cfg(not(unix))]
+                        directory,
+                        name,
                         handle: Some(handle),
                     });
                 }
                 Err(error) if error.code == "session.already_exists" => {
-                    paths::check(&path, false)?;
+                    #[cfg(unix)]
+                    directory.check_file(&name)?;
                     if Instant::now() >= deadline {
                         return Err(SessionError::new(
                             "session.lock_timeout",
                             format!(
-                                "Timed out waiting for {}. Verify that no writer is active before removing a stale lock.",
-                                path.display()
+                                "Timed out waiting for {name}. Verify that no writer is active before removing a stale lock.",
                             ),
                         ));
                     }
@@ -317,22 +328,10 @@ impl SessionLock {
     }
 }
 
-impl Drop for SessionLock {
+impl Drop for SessionLock<'_> {
     fn drop(&mut self) {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt;
-            if let (Ok(held), Ok(current)) =
-                (self.handle.metadata(), fs::symlink_metadata(&self.path))
-                && (held.dev(), held.ino()) == (current.dev(), current.ino())
-            {
-                let _ = fs::remove_file(&self.path);
-            }
-        }
-        #[cfg(not(unix))]
-        {
-            drop(self.handle.take());
-            let _ = fs::remove_file(&self.path);
+        if let Some(handle) = self.handle.take() {
+            self.directory.remove_lock(&self.name, handle);
         }
     }
 }
@@ -352,4 +351,43 @@ fn new_uuid() -> Result<String, SessionError> {
         (value >> 48) as u16,
         value & 0xffff_ffff_ffff
     ))
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn locked_io_stays_in_the_opened_sessions_directory_after_rename() {
+        let project = tempfile::tempdir().unwrap();
+        let directory = Directory::open(project.path(), true).unwrap();
+        let lock = SessionLock::acquire(&directory, "test.jsonl.lock".into()).unwrap();
+        let sessions = project.path().join(".vesicle/sessions");
+        let moved = sessions.with_file_name("moved");
+        fs::rename(&sessions, &moved).unwrap();
+        fs::create_dir(&sessions).unwrap();
+        fs::write(sessions.join("test.jsonl.lock"), b"other writer").unwrap();
+        fs::write(sessions.join("test.jsonl"), b"other transcript").unwrap();
+
+        directory
+            .open_file("test.jsonl", FileAccess::Create)
+            .unwrap()
+            .write_all(b"locked transcript")
+            .unwrap();
+        drop(lock);
+
+        assert_eq!(
+            fs::read(moved.join("test.jsonl")).unwrap(),
+            b"locked transcript"
+        );
+        assert!(!moved.join("test.jsonl.lock").exists());
+        assert_eq!(
+            fs::read(sessions.join("test.jsonl")).unwrap(),
+            b"other transcript"
+        );
+        assert_eq!(
+            fs::read(sessions.join("test.jsonl.lock")).unwrap(),
+            b"other writer"
+        );
+    }
 }

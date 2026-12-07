@@ -1,9 +1,4 @@
-use std::{
-    collections::HashSet,
-    fs::{self, File},
-    io::Read,
-    path::Path,
-};
+use std::{collections::HashSet, fs::File, io::Read, path::Path};
 
 use serde_json::{Map, Value, json};
 
@@ -32,9 +27,15 @@ pub struct SnapshotOptions<'a> {
 
 pub fn load_session_records(root: &Path, session_id: &str) -> Result<Vec<Value>, SessionError> {
     paths::validate_id(session_id)?;
-    let directory = paths::directory(root, false)?;
-    let path = paths::file(&directory, session_id);
-    let mut file = paths::open_file(&path, File::options().read(true))?;
+    let directory = paths::Directory::open(root, false)?;
+    load_records(&directory, session_id)
+}
+
+fn load_records(
+    directory: &paths::Directory,
+    session_id: &str,
+) -> Result<Vec<Value>, SessionError> {
+    let mut file = directory.open_file(&format!("{session_id}.jsonl"), paths::FileAccess::Read)?;
     let text = read_session_text(&mut file)?;
     parse_session(&text, session_id)
 }
@@ -136,20 +137,13 @@ pub fn load_session_snapshot(
 }
 
 pub fn list_sessions(root: &Path, include_subagents: bool) -> Result<Vec<Value>, SessionError> {
-    let directory = match paths::directory(root, false) {
+    let directory = match paths::Directory::open(root, false) {
         Ok(directory) => directory,
         Err(error) if error.code == "session.not_found" => return Ok(Vec::new()),
         Err(error) => return Err(error),
     };
     let mut summaries = Vec::new();
-    let mut files = fs::read_dir(directory)
-        .map_err(SessionError::io)?
-        .map(|entry| {
-            entry
-                .map(|entry| entry.file_name())
-                .map_err(SessionError::io)
-        })
-        .collect::<Result<Vec<_>, _>>()?;
+    let mut files = directory.file_names()?;
     files.sort();
     for filename in files {
         let Some(id) = filename
@@ -158,7 +152,8 @@ pub fn list_sessions(root: &Path, include_subagents: bool) -> Result<Vec<Value>,
         else {
             continue;
         };
-        let records = load_session_records(root, id)?;
+        paths::validate_id(id)?;
+        let records = load_records(&directory, id)?;
         if !include_subagents
             && records
                 .first()

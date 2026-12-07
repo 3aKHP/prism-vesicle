@@ -2449,7 +2449,7 @@ version = "2.0.0-dev.1"
 dependencies = [
  "chrono",
  "getrandom 0.4.3",
- "libc",
+ "rustix",
  "serde_json",
  "sha2",
  "tempfile",

@@ -24,6 +24,7 @@ pub fn build_candidate_tree(records: &[Value]) -> Result<Vec<Value>, SessionErro
         siblings.sort_by_key(|record| timestamp(record));
     }
     let tree = CandidateTree { children, active };
+    tree.validate_acyclic(records)?;
     Ok(tree.fork_below(first).into_iter().collect())
 }
 
@@ -35,6 +36,36 @@ struct CandidateTree<'a> {
 impl<'a> CandidateTree<'a> {
     fn children(&self, record: &Value) -> &[&'a Value] {
         self.children.get(uuid(record)).map_or(&[], Vec::as_slice)
+    }
+
+    // Check the child index once before projecting overlapping subtrees. Every
+    // acyclic chain reaches a root, even if it ends at a missing parent.
+    fn validate_acyclic(&self, records: &'a [Value]) -> Result<(), SessionError> {
+        let mut unvisited: HashSet<_> = records.iter().map(uuid).collect();
+        let mut stack: Vec<_> = records
+            .iter()
+            .filter(|record| {
+                record["parentUuid"]
+                    .as_str()
+                    .is_none_or(|parent| !unvisited.contains(parent))
+            })
+            .collect();
+        let cycle = || {
+            SessionError::new(
+                "session.parent_cycle",
+                "Candidate tree contains a parent cycle.",
+            )
+        };
+        while let Some(record) = stack.pop() {
+            if !unvisited.remove(uuid(record)) {
+                return Err(cycle());
+            }
+            stack.extend(self.children(record));
+        }
+        if !unvisited.is_empty() {
+            return Err(cycle());
+        }
+        Ok(())
     }
 
     fn roots(&self, parent: &Value) -> Vec<&'a Value> {

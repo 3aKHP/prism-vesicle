@@ -28,10 +28,19 @@ pub(super) fn parse(input: &str, scope: Scope) -> Result<Vec<Value>, InspectErro
             .is_empty()
         })
         .map(|(line, text)| {
-            let value = crate::json::parse(text, 0).map_err(|mut error| {
-                error.line = Some(line + 1);
-                error
-            })?;
+            let value = crate::json::parse(text, 0)
+                .or_else(|error| {
+                    if matches!(scope, Scope::Full)
+                        && let Some(repaired) = replace_lone_surrogates(text)
+                    {
+                        return crate::json::parse(&repaired, 0);
+                    }
+                    Err(error)
+                })
+                .map_err(|mut error| {
+                    error.line = Some(line + 1);
+                    error
+                })?;
             Ok((line, value))
         });
     // TypeScript parses all JSON lines before normalizing records. Preserve
@@ -80,6 +89,56 @@ pub(super) fn parse(input: &str, scope: Scope) -> Result<Vec<Value>, InspectErro
         return Err(InspectError::new("session.empty"));
     }
     Ok(records)
+}
+
+// JSON.stringify can emit a lone surrogate after truncating a UTF-16 string.
+fn replace_lone_surrogates(text: &str) -> Option<String> {
+    let bytes = text.as_bytes();
+    let mut repaired = String::new();
+    let mut copied = 0;
+    let mut in_string = false;
+    let mut index = 0;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'"' => in_string = !in_string,
+            b'\\' if in_string => {
+                if let Some(high) = surrogate_escape(&bytes[index..]) {
+                    if high && surrogate_escape(&bytes[index + 6..]) == Some(false) {
+                        index += 12;
+                        continue;
+                    }
+                    repaired.push_str(&text[copied..index]);
+                    repaired.push_str(r"\uFFFD");
+                    index += 6;
+                    copied = index;
+                    continue;
+                }
+                index += 1;
+            }
+            _ => {}
+        }
+        index += 1;
+    }
+    (copied != 0).then(|| {
+        repaired.push_str(&text[copied..]);
+        repaired
+    })
+}
+
+// Some(true) is a high surrogate, Some(false) a low surrogate.
+fn surrogate_escape(bytes: &[u8]) -> Option<bool> {
+    match bytes {
+        [b'\\', b'u', b'd' | b'D', digit, a, b, ..]
+            if a.is_ascii_hexdigit() && b.is_ascii_hexdigit() =>
+        {
+            match digit.to_ascii_lowercase() {
+                b'8'..=b'b' => Some(true),
+                b'c'..=b'f' => Some(false),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
 }
 
 pub(super) fn normalize(

@@ -38,7 +38,7 @@ impl SessionError {
         Self::new(
             "session.commit_uncertain",
             format!(
-                "Session bytes were written but could not be synced ({error}). Check the session head before retrying."
+                "The session append or its rollback could not be confirmed on disk ({error}). Check the session head before retrying."
             ),
         )
     }
