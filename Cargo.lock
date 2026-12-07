@@ -2378,6 +2378,7 @@ dependencies = [
  "sha2",
  "tempfile",
  "tokio",
+ "url",
  "vesicle-attachments",
  "vesicle-config",
  "vesicle-harness",

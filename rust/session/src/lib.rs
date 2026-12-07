@@ -7,6 +7,7 @@ mod fields;
 mod interaction_payloads;
 mod interactions;
 mod message_fields;
+mod migration;
 mod projector;
 mod quality_state;
 mod repair;
@@ -26,9 +27,11 @@ mod recovery;
 
 pub use append_store::SessionStore;
 pub use error::SessionError;
+pub use migration::{MigrationPlan, migrate_session, rollback_session_migration};
 pub use selection::{build_candidate_tree, candidate_post_states};
 pub use store::{
     SnapshotHead, SnapshotOptions, list_sessions, load_session_records, load_session_snapshot,
+    project_session_records,
 };
 /// Parse JSON with the same opaque-map handling as durable records.
 pub fn parse_session_json(text: &str) -> Result<Value, SessionError> {

@@ -10,6 +10,8 @@ A separate, non-published Cargo workspace provides `vesicle-rust-dev`. Its `sess
 
 `session snapshot --materialize-images` emits verified SHA-256 digests alongside the snapshot. The attachment library returns base64 to in-process callers. Both runtimes persist the same image reference fields. Full session commands cap JSONL reads and appends at 64 MiB. Appends share the TypeScript lockfile protocol and reject a stale expected head before touching the JSONL.
 
+The Rust development CLI preflights offline Harness migrations, verifies all transcript attachments, and previews a Skill catalog re-freeze. Confirmed migration publishes a byte-exact archive before rebinding the live JSONL under the shared append lock. Rollback verifies the archived bytes and refuses newer session records or existing protected paths. The Linux and native Windows smoke reads the migrated transcript in TypeScript and covers six failure lanes.
+
 The Rust development CLI also exercises [candidate recovery on a separate legacy fixture copy](./docs/dev/RUST_DEVELOPMENT.md#candidate-recovery-fixture), including a staged interruption and retry.
 
 The native [`assets verify-inventory`](./docs/dev/RUST_DEVELOPMENT.md#harness-inventory) command checks the exact bundled or extracted Harness file inventory, manifest binding references, and SHA-256 values. It reports pack identity and inventory integrity.

@@ -6,6 +6,7 @@ use crate::InspectError;
 pub struct SessionError {
     pub code: &'static str,
     pub line: Option<usize>,
+    pub phase: Option<&'static str>,
     pub message: String,
 }
 
@@ -14,8 +15,14 @@ impl SessionError {
         Self {
             code,
             line: None,
+            phase: None,
             message: message.into(),
         }
+    }
+
+    pub fn in_phase(mut self, phase: &'static str) -> Self {
+        self.phase = Some(phase);
+        self
     }
 
     pub(crate) fn io(error: std::io::Error) -> Self {
@@ -61,6 +68,7 @@ impl From<InspectError> for SessionError {
         Self {
             code: error.code,
             line: error.line,
+            phase: None,
             message: error.code.into(),
         }
     }

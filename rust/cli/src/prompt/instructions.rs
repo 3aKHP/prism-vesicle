@@ -19,7 +19,7 @@ struct Diagnostic {
     detail: String,
 }
 
-pub(super) fn resolve(engine: &str, user: &Path, project: &Path) -> (String, String) {
+pub(crate) fn resolve(engine: &str, user: &Path, project: &Path) -> (String, String) {
     let mut diagnostics = Vec::new();
     let mut user = selection(engine, "user", user, &mut diagnostics);
     let project = selection(engine, "project", project, &mut diagnostics);

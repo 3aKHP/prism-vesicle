@@ -74,10 +74,21 @@ pub fn load_session_snapshot(
     session_id: &str,
     options: SnapshotOptions<'_>,
 ) -> Result<Value, SessionError> {
-    let all = load_session_records(root, session_id)?;
+    project_session_records(
+        session_id,
+        &load_session_records(root, session_id)?,
+        options,
+    )
+}
+
+pub fn project_session_records(
+    session_id: &str,
+    all: &[Value],
+    options: SnapshotOptions<'_>,
+) -> Result<Value, SessionError> {
     let active = match options.head {
-        SnapshotHead::Latest => records::branch(&all, None)?,
-        SnapshotHead::At(uuid) => records::branch(&all, Some(uuid))?,
+        SnapshotHead::Latest => records::branch(all, None)?,
+        SnapshotHead::At(uuid) => records::branch(all, Some(uuid))?,
         SnapshotHead::Empty => Vec::new(),
     };
     let projector::History {
@@ -85,13 +96,13 @@ pub fn load_session_snapshot(
         assets,
         harness,
     } = projector::project(&active)?;
-    let mut snapshot = object(host_state::project_full(&all)?);
+    let mut snapshot = object(host_state::project_full(all)?);
     if !snapshot.contains_key("harness") {
         put(&mut snapshot, "harness", harness);
     }
     put(&mut snapshot, "assets", assets);
-    put(&mut snapshot, "title", title::project_session_title(&all));
-    let usage = title::project_session_title_usage(&all);
+    put(&mut snapshot, "title", title::project_session_title(all));
+    let usage = title::project_session_title_usage(all);
     put(
         &mut snapshot,
         "auxiliaryUsage",
@@ -153,7 +164,10 @@ pub fn list_sessions(root: &Path, include_subagents: bool) -> Result<Vec<Value>,
             continue;
         };
         paths::validate_id(id)?;
+        #[cfg(unix)]
         let records = load_records(&directory, id)?;
+        #[cfg(not(unix))]
+        let records = load_session_records(root, id)?;
         if !include_subagents
             && records
                 .first()
