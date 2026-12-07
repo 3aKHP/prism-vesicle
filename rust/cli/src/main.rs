@@ -15,11 +15,12 @@ mod doctor;
 mod harness_inventory;
 mod harness_lifecycle;
 mod prompt;
+mod session;
 mod session_inspection;
 
 const CONFIG_USAGE: &str =
     "Invalid config command or arguments. Use vesicle-rust-dev --help for configuration usage.";
-const HELP: &str = "vesicle-rust-dev — Rust development entry\n\nUsage: vesicle-rust-dev [--help | --version]\n       vesicle-rust-dev config path\n       vesicle-rust-dev config show <providers|env|permissions|mcp|quality|settings|preferences>\n       vesicle-rust-dev config validate\n       vesicle-rust-dev config discover-models PROVIDER\n       vesicle-rust-dev doctor\n       vesicle-rust-dev prompt dump|shape --engine ID\n       vesicle-rust-dev config set FILE KEY VALUE | unset FILE KEY\n       vesicle-rust-dev config add-provider --json ENTRY | remove-provider ID\n       vesicle-rust-dev config add-model PROVIDER --json ENTRY | remove-model PROVIDER ID\n       vesicle-rust-dev config add-mcp --json ENTRY | remove-mcp ID\n       vesicle-rust-dev config env-set-empty KEY | env-set-proxy URL | env-remove KEY\n       vesicle-rust-dev assets verify-inventory DIRECTORY [--bundled]\n       vesicle-rust-dev assets verify DIRECTORY | install DIRECTORY | use ID@VERSION\n       vesicle-rust-dev assets status | rollback | init [--global]\n       vesicle-rust-dev assets materialize assets/PATH [--global]\n       vesicle-rust-dev inspect-session FILE [--head UUID]\n       vesicle-rust-dev verify-attachments PROJECT FILE [--head UUID]\n\n       vesicle-rust-dev restore-candidate SOURCE FIXTURE_COPY HEAD [--stage-only]\n\nSession inspection is read-only. Restore applies to a separate candidate fixture copy.\nThis prototype has no interactive or provider runtime yet.\nUse the existing vesicle command for supported workflows.\n";
+const HELP: &str = "vesicle-rust-dev — Rust development entry\n\nUsage: vesicle-rust-dev [--help | --version]\n       vesicle-rust-dev config path\n       vesicle-rust-dev config show <providers|env|permissions|mcp|quality|settings|preferences>\n       vesicle-rust-dev config validate\n       vesicle-rust-dev config discover-models PROVIDER\n       vesicle-rust-dev doctor\n       vesicle-rust-dev prompt dump|shape --engine ID\n       vesicle-rust-dev config set FILE KEY VALUE | unset FILE KEY\n       vesicle-rust-dev config add-provider --json ENTRY | remove-provider ID\n       vesicle-rust-dev config add-model PROVIDER --json ENTRY | remove-model PROVIDER ID\n       vesicle-rust-dev config add-mcp --json ENTRY | remove-mcp ID\n       vesicle-rust-dev config env-set-empty KEY | env-set-proxy URL | env-remove KEY\n       vesicle-rust-dev assets verify-inventory DIRECTORY [--bundled]\n       vesicle-rust-dev assets verify DIRECTORY | install DIRECTORY | use ID@VERSION\n       vesicle-rust-dev assets status | rollback | init [--global]\n       vesicle-rust-dev assets materialize assets/PATH [--global]\n       vesicle-rust-dev inspect-session FILE [--head UUID]\n       vesicle-rust-dev verify-attachments PROJECT FILE [--head UUID]\n\n       vesicle-rust-dev restore-candidate SOURCE FIXTURE_COPY HEAD [--stage-only]\n\n       vesicle-rust-dev session list PROJECT [--include-subagents]\n       vesicle-rust-dev session snapshot PROJECT SESSION_ID [--head UUID] [--synthesize-dangling] [--materialize-images]\n       vesicle-rust-dev session candidate-tree PROJECT SESSION_ID\n       vesicle-rust-dev session append PROJECT SESSION_ID --json RECORD [--parent UUID | --expected-head UUID]\n\nSession inspection is read-only. Restore applies to a separate candidate fixture copy.\nThis prototype has no interactive or provider runtime yet.\nUse the existing vesicle command for supported workflows.\n";
 const VERSION: &str = concat!("vesicle-rust-dev ", env!("CARGO_PKG_VERSION"), "\n");
 
 fn config(args: &[OsString]) -> Option<Result<String, ConfigError>> {
@@ -116,6 +117,11 @@ fn main() -> ExitCode {
     let args: Vec<_> = env::args_os().skip(1).collect();
     if matches!(args.as_slice(), [command, action] if command == "config" && action == "validate") {
         return run_validation();
+    }
+    if let [command, args @ ..] = args.as_slice()
+        && command == "session"
+    {
+        return run_session(args);
     }
     let output = match args.as_slice() {
         [] => Ok(HELP.to_owned()),
@@ -220,6 +226,25 @@ fn main() -> ExitCode {
     match io::stdout().lock().write_all(output.as_bytes()) {
         Ok(()) => ExitCode::SUCCESS,
         Err(_) => ExitCode::FAILURE,
+    }
+}
+
+fn run_session(args: &[OsString]) -> ExitCode {
+    match session::run(args) {
+        Ok(result) => match writeln!(io::stdout().lock(), "{result}") {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(_) => ExitCode::FAILURE,
+        },
+        Err(error) => {
+            let _ = writeln!(
+                io::stderr().lock(),
+                "{}",
+                serde_json::json!({
+                    "error": error.code, "line": error.line, "message": error.message
+                })
+            );
+            ExitCode::FAILURE
+        }
     }
 }
 

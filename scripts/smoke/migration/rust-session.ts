@@ -5,7 +5,7 @@ import { join, resolve } from "node:path";
 import { buildActiveSessionBranch, normalizeSessionRecords } from "../../../src/core/session/record-model";
 import { treeManifest } from "./harness";
 
-const binary = resolve("target/debug", process.platform === "win32" ? "vesicle-rust-dev.exe" : "vesicle-rust-dev");
+const binary = resolve(process.env.CARGO_TARGET_DIR ?? "target", "debug", process.platform === "win32" ? "vesicle-rust-dev.exe" : "vesicle-rust-dev");
 const corpus = resolve("tests/fixtures/migration/corpus");
 const before = await treeManifest(corpus);
 const results: Array<{ scenario: string; status: "passed" }> = [];

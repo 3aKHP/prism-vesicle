@@ -2362,8 +2362,11 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 name = "vesicle-attachments"
 version = "2.0.0-dev.1"
 dependencies = [
+ "base64",
+ "libc",
  "serde_json",
  "sha2",
+ "tempfile",
 ]
 
 [[package]]
@@ -2444,8 +2447,13 @@ dependencies = [
 name = "vesicle-session"
 version = "2.0.0-dev.1"
 dependencies = [
+ "chrono",
+ "getrandom 0.4.3",
+ "libc",
  "serde_json",
  "sha2",
+ "tempfile",
+ "vesicle-attachments",
 ]
 
 [[package]]

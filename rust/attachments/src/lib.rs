@@ -1,6 +1,9 @@
-//! Bounded, read-only verification of content-addressed attachment references.
-//! This checks a quiescent store, not an atomic capability against concurrent
-//! directory replacement. It never materializes provider data or writes files.
+//! Content-addressed image storage and bounded attachment verification.
+
+mod storage;
+
+pub use Error as AttachmentError;
+pub use storage::{MaterializedImage, materialize_message_images, store_attachment};
 
 mod reference;
 
@@ -24,6 +27,12 @@ impl Error {
     fn new(code: &'static str) -> Self {
         Self { code }
     }
+}
+
+/// Validate a durable image reference without reading the stored file.
+pub fn validate_reference(value: &Value) -> Result<(), Error> {
+    reference::parse(value)?;
+    Ok(())
 }
 
 /// Verify metadata.images across all physical records, including inactive
@@ -64,9 +73,6 @@ pub fn verify(project_root: &Path, records: &[Value]) -> Result<Value, Error> {
             }
             let path = checked_path(&root, reference.path)?;
             verify_file(&path, &reference, MAX_TOTAL_BYTES - total)?;
-            // Reject persistent path changes during the read. This is still a
-            // local inspection, not a race-free sandbox or restore authority.
-            checked_path(&root, reference.path)?;
             files.insert(reference.path.to_owned(), reference.bytes);
             total += reference.bytes;
         }
@@ -106,18 +112,41 @@ fn redirected(metadata: &Metadata) -> bool {
     }
 }
 
+fn open_attachment(path: &Path) -> Result<(File, Metadata), Error> {
+    let read_failed = || Error::new("attachment.read_failed");
+    let mut options = File::options();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let file = options.open(path).map_err(|_error| {
+        #[cfg(unix)]
+        if _error.raw_os_error() == Some(libc::ELOOP) {
+            return Error::new("attachment.unsafe_path");
+        }
+        read_failed()
+    })?;
+    let metadata = file.metadata().map_err(|_| read_failed())?;
+    if redirected(&metadata) || !metadata.is_file() {
+        return Err(Error::new("attachment.unsafe_path"));
+    }
+    Ok((file, metadata))
+}
+
 fn verify_file(
     path: &Path,
     reference: &reference::Reference<'_>,
     remaining: u64,
 ) -> Result<(), Error> {
-    let file = File::open(path).map_err(|_| Error::new("attachment.read_failed"))?;
-    let metadata = file
-        .metadata()
-        .map_err(|_| Error::new("attachment.read_failed"))?;
-    if !metadata.is_file() {
-        return Err(Error::new("attachment.unsafe_path"));
-    }
+    let (file, metadata) = open_attachment(path)?;
     if metadata.len() != reference.bytes {
         return Err(Error::new("attachment.size_mismatch"));
     }

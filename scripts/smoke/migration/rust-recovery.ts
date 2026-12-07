@@ -10,7 +10,7 @@ const selection = ".vesicle/candidate-recovery.json";
 const note = "workspace/candidate.txt";
 const stagedNote = "workspace/.candidate-recovery.stage";
 const beta = "f5cd158a-acd7-49c3-a8d2-9caa972ff67a";
-const binary = resolve("target/debug", process.platform === "win32" ? "vesicle-rust-dev.exe" : "vesicle-rust-dev");
+const binary = resolve(process.env.CARGO_TARGET_DIR ?? "target", "debug", process.platform === "win32" ? "vesicle-rust-dev.exe" : "vesicle-rust-dev");
 const sandbox = await mkdtemp(join(tmpdir(), "vesicle-rust-recovery-"));
 const before = await treeManifest(corpus);
 

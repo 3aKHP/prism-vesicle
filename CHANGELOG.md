@@ -8,6 +8,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ### Added
 
+- **Rust session persistence and projection.** The development CLI lists sessions, projects full snapshots and candidate trees, verifies image materialization, and appends JSONL with branch and compare-and-swap support. A migration smoke compares snapshots, pending interactions, candidate bundles, and attachment hashes with TypeScript across the synthetic corpus.
+
 - **Rust CLI diagnostics.** The development CLI adds an offline `doctor`, local prompt composition and shape views, and bounded OpenAI-compatible model discovery.
 
 - **Rust configuration editing.** The development CLI adds `config set`, `config unset`, and structured provider, model, and MCP entry management. Edits preserve unrelated YAML and secret slots, and validate staged configuration before publication.

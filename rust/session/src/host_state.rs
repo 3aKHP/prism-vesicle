@@ -1,6 +1,10 @@
 use serde_json::{Value, json};
 
-use crate::{InspectError, identity};
+use crate::{
+    InspectError, SessionError,
+    fields::{integer, pick},
+    identity,
+};
 
 /// Effective identity and optional frozen catalog follow the physical stream,
 /// independent of the selected conversation head. No installed assets or Skill
@@ -19,7 +23,8 @@ pub(super) fn project(records: &[Value], mut state: Value) -> Result<Value, Insp
         if record["role"] == "system" && metadata["kind"] == "session-migration" {
             // Validate the whole required envelope before rebinding any state.
             // The caller emits nothing until every physical record is valid.
-            let target = migration_target(&metadata["migration"])?;
+            let target = identity::validate_migration(&metadata["migration"])
+                .map_err(|_| InspectError::new("session.invalid_migration"))?;
             state["harness"] = target.clone();
         }
         if let Some(snapshot) = skill_snapshot(&metadata["skills"]) {
@@ -27,49 +32,6 @@ pub(super) fn project(records: &[Value], mut state: Value) -> Result<Value, Insp
         }
     }
     Ok(state)
-}
-
-fn migration_target(value: &Value) -> Result<&Value, InspectError> {
-    let invalid = || InspectError::new("session.invalid_migration");
-    let object = value.as_object().ok_or_else(invalid)?;
-    for key in ["migratedAt", "archivePath"] {
-        if object
-            .get(key)
-            .and_then(Value::as_str)
-            .is_none_or(str::is_empty)
-        {
-            return Err(invalid());
-        }
-    }
-    let from = object.get("from").ok_or_else(invalid)?;
-    if !from.is_null() {
-        identity::validate(from).map_err(|_| invalid())?;
-    }
-    let target = object.get("to").ok_or_else(invalid)?;
-    identity::validate(target).map_err(|_| invalid())?;
-    let preflight = object
-        .get("preflight")
-        .and_then(Value::as_object)
-        .ok_or_else(invalid)?;
-    if !matches!(
-        preflight.get("verdict").and_then(Value::as_str),
-        Some("clean" | "warning")
-    ) || !nonnegative_integer(preflight.get("warningCount"))
-        || !preflight
-            .get("layers")
-            .and_then(Value::as_array)
-            .is_some_and(|layers| {
-                layers.iter().all(|layer| {
-                    matches!(
-                        layer.as_str(),
-                        Some("resume" | "serializer" | "invariant" | "budget")
-                    )
-                })
-            })
-    {
-        return Err(invalid());
-    }
-    Ok(target)
 }
 
 // Optional snapshot mismatches are ignored exactly as in the TS parser. A
@@ -80,9 +42,7 @@ fn skill_snapshot(value: &Value) -> Option<Value> {
         .get("catalogHash")?
         .as_str()
         .filter(|value| !value.is_empty())?;
-    if !nonnegative_integer(source.get("omittedCount"))
-        || !nonnegative_integer(source.get("diagnosticsCount"))
-    {
+    if !integer(&source["omittedCount"], 0.0) || !integer(&source["diagnosticsCount"], 0.0) {
         return None;
     }
     let mut entries = Vec::new();
@@ -104,8 +64,29 @@ fn skill_snapshot(value: &Value) -> Option<Value> {
     )
 }
 
-fn nonnegative_integer(value: Option<&Value>) -> bool {
-    value
-        .and_then(Value::as_f64)
-        .is_some_and(|number| number.is_finite() && number >= 0.0 && number.fract() == 0.0)
+/// The full snapshot gets the header identity from its selected branch. Only
+/// migration records can override that identity across branches.
+pub(crate) fn project_full(records: &[Value]) -> Result<Value, SessionError> {
+    let mut state = crate::preferences::project(records);
+    for record in records {
+        let metadata = &record["metadata"];
+        if let Some(snapshot) = skill_snapshot(&metadata["skills"]) {
+            state["skillCatalogSnapshot"] = snapshot;
+        }
+        if metadata["kind"] == "session-migration" {
+            let migration = &metadata["migration"];
+            let target = identity::validate_migration(migration)
+                .map_err(|message| SessionError::new("session.invalid_migration", message))?;
+            let normalized = json!({
+                "migratedAt": migration["migratedAt"], "from": migration["from"], "to": target,
+                "archivePath": migration["archivePath"],
+                "preflight": pick(&migration["preflight"], &["verdict", "warningCount", "layers"])
+            });
+            state["lastMigration"] = normalized;
+            if record["role"] == "system" {
+                state["harness"] = target.clone();
+            }
+        }
+    }
+    Ok(state)
 }

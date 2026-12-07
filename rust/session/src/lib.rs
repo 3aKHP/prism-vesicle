@@ -1,5 +1,20 @@
-//! Read-only inspection of a deliberately limited subset of durable JSONL.
-//! This is not provider history, a resume operation, or file restoration.
+//! Durable session JSONL, history projection, and S1 inspection.
+
+mod append_store;
+mod compact_checkpoint;
+mod error;
+mod fields;
+mod interaction_payloads;
+mod interactions;
+mod message_fields;
+mod projector;
+mod quality_state;
+mod repair;
+mod selection;
+mod session_paths;
+mod stage;
+mod store;
+mod title;
 
 mod host_state;
 mod identity;
@@ -8,6 +23,17 @@ mod preferences;
 mod provider_state;
 mod records;
 mod recovery;
+
+pub use append_store::SessionStore;
+pub use error::SessionError;
+pub use selection::{build_candidate_tree, candidate_post_states};
+pub use store::{
+    SnapshotHead, SnapshotOptions, list_sessions, load_session_records, load_session_snapshot,
+};
+/// Parse JSON with the same opaque-map handling as durable records.
+pub fn parse_session_json(text: &str) -> Result<Value, SessionError> {
+    Ok(json::parse(text, 0)?)
+}
 
 pub use recovery::{CandidatePlan, plan_candidate_recovery};
 

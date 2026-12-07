@@ -137,6 +137,10 @@ jobs:
         if: steps.rust.outputs.enabled == 'true'
         timeout-minutes: 2
         run: bun scripts/smoke/migration/rust-session.ts
+      - name: Compare Rust session projection and persistence with TS
+        if: steps.rust.outputs.enabled == 'true'
+        timeout-minutes: 3
+        run: bun scripts/smoke/migration/rust-session-projection.ts
       - name: Verify attachment integrity and native path rejection
         if: steps.rust.outputs.enabled == 'true'
         timeout-minutes: 2
