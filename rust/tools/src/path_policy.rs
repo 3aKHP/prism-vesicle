@@ -1,4 +1,4 @@
-mod directory;
+pub(crate) mod directory;
 
 use std::{
     fs::File,
@@ -229,6 +229,12 @@ fn persistent_instruction(path: &str) -> bool {
         || stem
             .strip_prefix("vesicle.")
             .is_some_and(|engine| !engine.is_empty() && !engine.contains('.'))
+}
+
+pub fn valid_native_component(part: &str) -> bool {
+    !matches!(part, "" | "." | "..")
+        && !part.contains(['/', '\\', '\0'])
+        && !invalid_native_component(part)
 }
 
 fn invalid_native_component(part: &str) -> bool {

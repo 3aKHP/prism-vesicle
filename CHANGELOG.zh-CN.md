@@ -10,6 +10,8 @@
 
 ### 新增
 
+- **Rust 文件检查点、候选切换与回退。** 开发 CLI 可在提示词提交时初始化检查点，并在受保护的文件变更前记录每轮备份，支持预览和切换完整清单候选、还原重新生成的基线、记录宿主进程污染，以及回退文件或对话。Linux 和原生 Windows 冒烟测试对比 TypeScript 结果，并验证还原中途失败后的重试。
+
 - **Rust 受保护的文件系统工具。** 开发 CLI 可列出工具模式，并使用已验证的当前 Harness 执行全部 15 个受保护工具。文件系统 crate 维护项目根目录和变更前捕获钩子。Linux 和原生 Windows 冒烟测试对比 TypeScript 结果并检查原生路径边界。
 
 - **Rust Harness 会话迁移。** Rust 开发 CLI 新增离线 `session migrate-preflight`、经确认后逐字节归档并在锁内原子重绑定的 `session migrate`，以及支持 Rust 和 TypeScript 归档并检查较新记录和受保护路径的 `session migrate-rollback`。Linux 和原生 Windows 冒烟验证 TypeScript 回放、Skill 目录重新冻结和全部六条迁移故障场景。

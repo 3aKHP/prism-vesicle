@@ -1,6 +1,7 @@
 //! Durable session JSONL, history projection, and S1 inspection.
 
 mod append_store;
+mod checkpoint_state;
 mod compact_checkpoint;
 mod error;
 mod fields;
@@ -26,12 +27,20 @@ mod records;
 mod recovery;
 
 pub use append_store::SessionStore;
+pub use checkpoint_state::{
+    CandidateFileState, CheckpointEntries, EntryKind, FileCheckpointEntry, is_checkpoint_hash,
+    parse_candidate_file_state,
+};
 pub use error::SessionError;
+pub use message_fields::images as parse_image_attachments;
 pub use migration::{MigrationPlan, migrate_session, rollback_session_migration};
-pub use selection::{build_candidate_tree, candidate_post_states};
+pub use selection::{
+    append_candidate_selection, build_candidate_tree, candidate_post_states,
+    enumerate_candidate_leaves, owner_fork_of_leaf, validate_candidate_leaf,
+};
 pub use store::{
-    SnapshotHead, SnapshotOptions, list_sessions, load_session_records, load_session_snapshot,
-    project_session_records,
+    SnapshotHead, SnapshotOptions, active_session_branch, list_sessions, load_session_records,
+    load_session_snapshot, project_session_records,
 };
 /// Parse JSON with the same opaque-map handling as durable records.
 pub fn parse_session_json(text: &str) -> Result<Value, SessionError> {

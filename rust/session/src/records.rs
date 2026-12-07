@@ -290,8 +290,15 @@ fn validate_selection(
 }
 
 pub(super) fn branch(records: &[Value], head: Option<&str>) -> Result<Vec<Value>, InspectError> {
+    Ok(branch_refs(records, head)?.into_iter().cloned().collect())
+}
+
+pub(super) fn branch_refs<'a>(
+    records: &'a [Value],
+    head: Option<&str>,
+) -> Result<Vec<&'a Value>, InspectError> {
     let mut selected = Vec::new();
-    walk_ancestry(records, head, |record| selected.push(record.clone()))?;
+    walk_ancestry(records, head, |record| selected.push(record))?;
     selected.reverse();
     Ok(selected)
 }
@@ -300,10 +307,10 @@ pub(super) fn validate_ancestry(records: &[Value], head: Option<&str>) -> Result
     walk_ancestry(records, head, |_| {})
 }
 
-fn walk_ancestry(
-    records: &[Value],
+fn walk_ancestry<'a>(
+    records: &'a [Value],
     head: Option<&str>,
-    mut visit: impl FnMut(&Value),
+    mut visit: impl FnMut(&'a Value),
 ) -> Result<(), InspectError> {
     let by_id: HashMap<&str, &Value> = records
         .iter()

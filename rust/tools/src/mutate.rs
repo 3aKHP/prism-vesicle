@@ -399,9 +399,13 @@ struct Stage {
 
 impl Stage {
     fn new(parent: Directory) -> Result<Self> {
+        Self::with_create_mode(parent, 0o600)
+    }
+
+    fn with_create_mode(parent: Directory, mode: u32) -> Result<Self> {
         let nonce = getrandom::u64().map_err(|_| "Could not generate a staging filename.")?;
         let name = format!(".vesicle-stage-{nonce:016x}");
-        let file = parent.open_file(&name, FileAccess::Stage, &name)?;
+        let file = parent.open_file(&name, FileAccess::Stage(mode), &name)?;
         Ok(Self {
             parent,
             name: Some(name),
@@ -410,21 +414,12 @@ impl Stage {
     }
 
     fn publish(
-        mut self,
+        self,
         target: &ProjectPath,
         overwrite: bool,
         mode_source: Option<&EntryInfo>,
     ) -> Result<()> {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            if let Some(mode) = mode_source.and_then(|info| info.mode) {
-                self.file
-                    .set_permissions(std::fs::Permissions::from_mode(mode))?;
-            }
-        }
-        #[cfg(not(unix))]
-        let _ = mode_source;
+        self.set_mode(mode_source.and_then(EntryInfo::mode))?;
         self.file.sync_all()?;
         let name = self.name.as_deref().expect("unpublished stage");
         if overwrite {
@@ -432,17 +427,96 @@ impl Stage {
             self.parent
                 .rename(name, &self.parent, target.name(), true)?;
         } else {
-            self.parent.link(name, &self.parent, target.name())?;
-            self.parent.remove(name, false).map_err(|error| {
-                format!("Target was published but the staging file could not be removed: {error}")
-            })?;
+            self.link_new(target.name())?;
+            self.unlink_stage()?;
         }
+        self.finish()
+    }
+
+    fn link_new(&self, target: &str) -> io::Result<()> {
+        self.parent.link(
+            self.name.as_deref().expect("unpublished stage"),
+            &self.parent,
+            target,
+        )
+    }
+
+    fn unlink_stage(&self) -> Result<()> {
+        self.parent
+            .remove(self.name.as_deref().expect("unpublished stage"), false)
+            .map_err(|error| {
+                format!("Target was published but the staging file could not be removed: {error}")
+                    .into()
+            })
+    }
+
+    fn set_mode(&self, mode: Option<u32>) -> Result<()> {
+        #[cfg(unix)]
+        if let Some(mode) = mode {
+            use std::os::unix::fs::PermissionsExt;
+            self.file
+                .set_permissions(std::fs::Permissions::from_mode(mode & 0o7777))?;
+        }
+        #[cfg(not(unix))]
+        let _ = mode;
+        Ok(())
+    }
+
+    fn finish(mut self) -> Result<()> {
         self.name = None;
         self.parent.sync().map_err(|error| {
             format!("Target was published but the parent directory could not be synced: {error}")
                 .into()
         })
     }
+}
+
+#[cfg(unix)]
+pub(crate) fn publish_checkpoint_backup(parent: Directory, name: &str, bytes: &[u8]) -> Result<()> {
+    let mut stage = Stage::new(parent)?;
+    stage.file.write_all(bytes)?;
+    stage.file.sync_all()?;
+    match stage.link_new(name) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(error) => return Err(error.into()),
+    }
+    stage.unlink_stage()?;
+    stage.finish()
+}
+
+pub(crate) fn write_checkpoint_file(
+    parent: Directory,
+    name: &str,
+    bytes: &[u8],
+    mode: Option<u32>,
+) -> Result<()> {
+    // Legacy entries have no mode and use the normal file creation mask.
+    let mut stage = Stage::with_create_mode(parent, if mode.is_some() { 0o600 } else { 0o666 })?;
+    stage.file.write_all(bytes)?;
+    stage.set_mode(mode)?;
+    stage.file.sync_all()?;
+    if stage
+        .parent
+        .info(name)?
+        .is_some_and(|info| info.kind != Kind::File)
+    {
+        return Err("Checkpoint target exists and is not a regular file.".into());
+    }
+    #[cfg(windows)]
+    stage.parent.make_file_writable(name)?;
+    stage.parent.rename(
+        stage.name.as_deref().expect("unpublished stage"),
+        &stage.parent,
+        name,
+        true,
+    )?;
+    #[cfg(windows)]
+    if let Some(mode) = mode {
+        crate::path_policy::directory::set_file_readonly(&stage.file, mode & 0o200 == 0)?;
+        stage.file.sync_all()?;
+    }
+    stage.finish()
 }
 
 impl Drop for Stage {

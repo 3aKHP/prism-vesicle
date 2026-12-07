@@ -261,3 +261,88 @@ fn candidate_tree_rejects_a_cycle_outside_the_active_branch() {
         "session.parent_cycle"
     );
 }
+
+#[test]
+fn marker_batches_keep_a_readers_snapshot_and_reject_a_stale_head() {
+    let project = tempfile::tempdir().unwrap();
+    let store = SessionStore::create(project.path(), "markers").unwrap();
+    let first = store
+        .append(json!({"role": "system", "content": "First"}))
+        .unwrap();
+    let second = store
+        .append(json!({"role": "user", "content": "Second"}))
+        .unwrap();
+    let first_id = first["uuid"].as_str().unwrap();
+    let second_id = second["uuid"].as_str().unwrap();
+    let path = project.path().join(".vesicle/sessions/markers.jsonl");
+    let before = fs::read(&path).unwrap();
+    #[cfg(unix)]
+    let mut reader = fs::File::open(&path).unwrap();
+    let markers = || {
+        vec![
+            (
+                first_id,
+                json!({"role": "system", "content": "First marker"}),
+            ),
+            (
+                second_id,
+                json!({"role": "system", "content": "Second marker"}),
+            ),
+        ]
+    };
+    assert_eq!(
+        store
+            .append_at_parents_if_head(first_id, markers())
+            .unwrap_err()
+            .code,
+        "session.head_changed"
+    );
+    assert_eq!(fs::read(&path).unwrap(), before);
+    let batch = store
+        .append_at_parents_if_head(second_id, markers())
+        .unwrap();
+    #[cfg(unix)]
+    {
+        use std::io::Read;
+        let mut old_snapshot = Vec::new();
+        reader.read_to_end(&mut old_snapshot).unwrap();
+        assert_eq!(old_snapshot, before);
+    }
+    assert_eq!(batch[0]["parentUuid"], first_id);
+    assert_eq!(batch[1]["parentUuid"], second_id);
+    assert_eq!(
+        load_session_records(project.path(), "markers").unwrap(),
+        [first, second, batch[0].clone(), batch[1].clone()]
+    );
+}
+
+#[test]
+fn candidate_endpoint_skips_an_unanswered_continuation() {
+    use vesicle_session::{enumerate_candidate_leaves, validate_candidate_leaf};
+
+    let project = tempfile::tempdir().unwrap();
+    let store = SessionStore::create(project.path(), "candidates").unwrap();
+    let fork = store
+        .append(json!({"role": "user", "content": "Fork"}))
+        .unwrap();
+    let reply = store
+        .append(json!({"role": "assistant", "content": "Reply"}))
+        .unwrap();
+    let trailing = store
+        .append(json!({"role": "user", "content": "Unanswered"}))
+        .unwrap();
+    let records = load_session_records(project.path(), "candidates").unwrap();
+    let fork = fork["uuid"].as_str().unwrap();
+    let leaves = enumerate_candidate_leaves(&records, fork).unwrap();
+    assert_eq!(leaves, vec![&reply]);
+    assert_eq!(
+        validate_candidate_leaf(&records, reply["uuid"].as_str().unwrap()).unwrap(),
+        fork
+    );
+    assert_eq!(
+        validate_candidate_leaf(&records, trailing["uuid"].as_str().unwrap())
+            .unwrap_err()
+            .code,
+        "session.invalid_candidate"
+    );
+}

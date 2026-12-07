@@ -8,6 +8,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ### Added
 
+- **Rust file checkpoints, candidate switching, and rewind.** The development CLI can initialize a checkpoint at prompt start and captures per-turn backups before guarded mutations. It can preview and switch full-manifest candidates, restore the regeneration baseline, mark host-process taint, and rewind files or conversation. The Linux and native Windows smoke compares TypeScript results and verifies recovery after a partial restore.
+
 - **Rust guarded filesystem tools.** The development CLI can list schemas and execute all 15 guarded tools with the active verified Harness. The filesystem crate owns project roots and the pre-mutation capture hook. A Linux and native Windows smoke compares results with TypeScript and checks the native path boundary.
 
 - **Rust Harness session migration.** The Rust development CLI adds offline `session migrate-preflight`, confirmed `session migrate` with a byte-exact archive and locked atomic rebind, and `session migrate-rollback` for Rust and TypeScript archives with newer-record and protected-path checks. The Linux and native Windows smoke verifies TypeScript replay, Skill catalog re-freeze, and all six migration fault lanes.

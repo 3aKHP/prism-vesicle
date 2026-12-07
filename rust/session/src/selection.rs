@@ -3,9 +3,9 @@ use std::collections::{HashMap, HashSet};
 use serde_json::{Value, json};
 
 use crate::{
-    SessionError,
-    fields::{array, array_of, kind, trim},
-    identity, records,
+    CandidateFileState, SessionError, SessionStore, SnapshotHead, active_session_branch,
+    fields::{kind, trim},
+    parse_candidate_file_state, records,
 };
 
 pub fn build_candidate_tree(records: &[Value]) -> Result<Vec<Value>, SessionError> {
@@ -14,16 +14,7 @@ pub fn build_candidate_tree(records: &[Value]) -> Result<Vec<Value>, SessionErro
     };
     let branch = records::branch(records, None)?;
     let active = branch.iter().map(uuid).collect();
-    let mut children: HashMap<&str, Vec<&Value>> = HashMap::new();
-    for record in records {
-        if let Some(parent) = record["parentUuid"].as_str() {
-            children.entry(parent).or_default().push(record);
-        }
-    }
-    for siblings in children.values_mut() {
-        siblings.sort_by_key(|record| timestamp(record));
-    }
-    let tree = CandidateTree { children, active };
+    let tree = CandidateTree::new(records, active);
     tree.validate_acyclic(records)?;
     Ok(tree.fork_below(first).into_iter().collect())
 }
@@ -34,6 +25,59 @@ struct CandidateTree<'a> {
 }
 
 impl<'a> CandidateTree<'a> {
+    fn new(records: &'a [Value], active: HashSet<&'a str>) -> Self {
+        let mut children: HashMap<&str, Vec<&Value>> = HashMap::new();
+        for record in records {
+            if let Some(parent) = record["parentUuid"].as_str() {
+                children.entry(parent).or_default().push(record);
+            }
+        }
+        for siblings in children.values_mut() {
+            siblings.sort_by_key(|record| timestamp(record));
+        }
+        Self { children, active }
+    }
+
+    fn subtree_endpoint(&self, root: &'a Value, turn: Turn<'a>) -> Option<&'a Value> {
+        // Newest-first postorder, with the owning turn carried down each
+        // branch. An unanswered continuation cannot become a switch endpoint.
+        let mut stack = vec![(root, turn, false)];
+        while let Some((record, turn, visited)) = stack.pop() {
+            if visited {
+                if self.switch_owner(record, turn).is_some() {
+                    return Some(record);
+                }
+                continue;
+            }
+            let turn = turn.advance(record);
+            stack.push((record, turn, true));
+            stack.extend(
+                self.children(record)
+                    .iter()
+                    .map(|child| (*child, turn, false)),
+            );
+        }
+        None
+    }
+
+    fn switch_owner(&self, record: &Value, turn: Turn<'a>) -> Option<&'a str> {
+        if turn.replied && is_content(record) && self.reply_leaf(record) == record {
+            return turn.owner;
+        }
+        None
+    }
+
+    fn reply_leaf(&self, root: &'a Value) -> &'a Value {
+        let mut endpoint = root;
+        while let [next] = self.roots(endpoint).as_slice() {
+            if is_authored_prompt(next) {
+                break;
+            }
+            endpoint = next;
+        }
+        endpoint
+    }
+
     fn children(&self, record: &Value) -> &[&'a Value] {
         self.children.get(uuid(record)).map_or(&[], Vec::as_slice)
     }
@@ -143,13 +187,7 @@ impl<'a> CandidateTree<'a> {
     }
 
     fn branch_node(&self, root: &'a Value) -> Value {
-        let mut endpoint = root;
-        while let [next] = self.roots(endpoint).as_slice() {
-            if is_authored_prompt(next) {
-                break;
-            }
-            endpoint = next;
-        }
+        let endpoint = self.reply_leaf(root);
         let (reply, turns) = self.first_reply_and_turns(root);
         let excerpt = if root["role"] == "user" {
             root
@@ -181,7 +219,10 @@ fn timestamp(record: &Value) -> &str {
 }
 
 /// Latest usable bundle per leaf, in physical order of the selected bundles.
-pub fn candidate_post_states(records: &[Value]) -> Vec<Value> {
+pub fn candidate_post_states(
+    records: &[Value],
+    valid_path: impl Fn(&str) -> bool,
+) -> Vec<CandidateFileState> {
     let mut leaves = HashSet::new();
     let mut bundles: Vec<_> = records
         .iter()
@@ -192,7 +233,7 @@ pub fn candidate_post_states(records: &[Value]) -> Vec<Value> {
             if leaves.contains(leaf) {
                 return None;
             }
-            let parsed = bundle(metadata)?;
+            let parsed = parse_candidate_file_state(metadata, &valid_path)?;
             leaves.insert(leaf);
             Some(parsed)
         })
@@ -201,61 +242,29 @@ pub fn candidate_post_states(records: &[Value]) -> Vec<Value> {
     bundles
 }
 
-fn bundle(metadata: &Value) -> Option<Value> {
-    if metadata["kind"] != "candidate-file-state" || metadata["version"].as_f64() != Some(2.0) {
-        return None;
-    }
-    let fork = metadata["forkPointUuid"].as_str()?;
-    let leaf = metadata["leafUuid"].as_str()?;
-    // TS accepts an empty array as an empty object via Object.entries.
-    let files = if metadata["files"].as_array().is_some_and(Vec::is_empty) {
-        json!({})
-    } else {
-        let files = metadata["files"].as_object()?;
-        if !files.iter().all(|(path, entry)| {
-            valid_path(path)
-                && entry
-                    .get("backup")
-                    .is_some_and(|backup| backup.is_null() || identity::hash(backup))
-        }) {
-            return None;
-        }
-        metadata["files"].clone()
-    };
-    let mut parsed = json!({
-        "kind": "candidate-file-state", "version": 2, "forkPointUuid": fork, "leafUuid": leaf,
-        "files": files, "timestamp": metadata["timestamp"].as_str().unwrap_or_default()
-    });
-    if let Some(untracked) = metadata.get("untracked") {
-        if !array_of(untracked, |path| path.as_str().is_some_and(valid_path)) {
-            return None;
-        }
-        if !array(untracked).is_empty() {
-            parsed["untracked"] = untracked.clone();
-        }
-    }
-    if metadata["taintedByHostProcess"] == true {
-        parsed["taintedByHostProcess"] = json!(true);
-    }
-    Some(parsed)
+#[derive(Clone, Copy, Default)]
+struct Turn<'a> {
+    owner: Option<&'a str>,
+    replied: bool,
 }
 
-fn valid_path(path: &str) -> bool {
-    !path.contains('\\')
-        && path
-            .split('/')
-            .all(|segment| !["", ".", ".."].contains(&segment))
-        && path.split('/').next().is_some_and(|root| {
-            [
-                "source_materials",
-                "workspace",
-                "novels",
-                "reports",
-                "test_runs",
-                "tmp",
-            ]
-            .contains(&root)
-        })
+impl<'a> Turn<'a> {
+    fn advance(self, record: &'a Value) -> Self {
+        if is_authored_prompt(record) {
+            return Self {
+                owner: Some(uuid(record)),
+                replied: false,
+            };
+        }
+        Self {
+            replied: self.replied || record["role"] == "assistant",
+            ..self
+        }
+    }
+
+    fn from_branch(branch: Vec<&'a Value>) -> Self {
+        branch.into_iter().fold(Self::default(), Self::advance)
+    }
 }
 
 fn is_authored_prompt(record: &Value) -> bool {
@@ -274,4 +283,80 @@ fn is_authored_prompt(record: &Value) -> bool {
         && record["content"]
             .as_str()
             .is_some_and(|text| !trim(text).is_empty())
+}
+
+/// Exposed candidate endpoints in the order their subtrees were created.
+pub fn enumerate_candidate_leaves<'a>(
+    records: &'a [Value],
+    fork: &str,
+) -> Result<Vec<&'a Value>, SessionError> {
+    let tree = CandidateTree::new(records, HashSet::new());
+    tree.validate_acyclic(records)?;
+    let Some(record) = records.iter().find(|record| uuid(record) == fork) else {
+        return Ok(Vec::new());
+    };
+    let turn = Turn::from_branch(active_session_branch(records, SnapshotHead::At(fork))?);
+    Ok(tree
+        .roots(record)
+        .into_iter()
+        .filter_map(|root| tree.subtree_endpoint(root, turn))
+        .collect())
+}
+
+/// The closest authored user turn in the candidate's ancestry.
+pub fn owner_fork_of_leaf<'a>(
+    records: &'a [Value],
+    leaf: &str,
+) -> Result<Option<&'a str>, SessionError> {
+    Ok(active_session_branch(records, SnapshotHead::At(leaf))?
+        .into_iter()
+        .rev()
+        .find(|record| is_authored_prompt(record))
+        .map(uuid))
+}
+
+/// Accept both a display reply endpoint and the deepest continuation endpoint.
+pub fn validate_candidate_leaf<'a>(
+    records: &'a [Value],
+    leaf: &str,
+) -> Result<&'a str, SessionError> {
+    let invalid = || {
+        SessionError::new(
+            "session.invalid_candidate",
+            format!("No completed candidate owns leaf {leaf}."),
+        )
+    };
+    let branch = active_session_branch(records, SnapshotHead::At(leaf))?;
+    let record = *branch.last().ok_or_else(invalid)?;
+    let turn = Turn::from_branch(branch);
+    let tree = CandidateTree::new(records, HashSet::new());
+    tree.validate_acyclic(records)?;
+    tree.switch_owner(record, turn).ok_or_else(invalid)
+}
+
+pub fn append_candidate_selection<'a>(
+    store: &SessionStore,
+    records: &[Value],
+    expected_head: &str,
+    fork: &str,
+    leaf: &'a str,
+    mut file_events: Vec<(&'a str, Value)>,
+) -> Result<Value, SessionError> {
+    if validate_candidate_leaf(records, leaf)? != fork {
+        return Err(SessionError::new(
+            "session.invalid_candidate",
+            "The selected leaf belongs to another fork.",
+        ));
+    }
+    file_events.push((
+        leaf,
+        json!({
+            "role": "system", "content": "",
+            "metadata": {
+                "kind": "candidate-selection", "forkPointUuid": fork, "selectedLeafUuid": leaf
+            }
+        }),
+    ));
+    let mut appended = store.append_at_parents_if_head(expected_head, file_events)?;
+    Ok(appended.pop().expect("appended selection"))
 }

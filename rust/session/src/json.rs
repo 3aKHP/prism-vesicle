@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use indexmap::IndexMap;
 
 use serde_json::{Value, value::RawValue};
 
@@ -15,7 +15,7 @@ pub(super) fn parse(text: &str, depth: usize) -> Result<Value, InspectError> {
     }
     match text.trim_start().as_bytes().first() {
         Some(b'{') => {
-            let fields: BTreeMap<String, &RawValue> =
+            let fields: IndexMap<String, &RawValue> =
                 serde_json::from_str(text).map_err(|_| invalid())?;
             let fields = fields
                 .into_iter()
