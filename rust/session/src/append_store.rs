@@ -63,6 +63,14 @@ impl SessionStore {
         self.append_with(Parent::Tail, records)
     }
 
+    pub fn append_many_if_head(
+        &self,
+        expected_head: Option<&str>,
+        records: Vec<Value>,
+    ) -> Result<Vec<Value>, SessionError> {
+        self.append_with(Parent::Compare(expected_head), records)
+    }
+
     pub fn append_at_parent(
         &self,
         parent: Option<&str>,
@@ -95,11 +103,25 @@ impl SessionStore {
         expected: &str,
         operation: impl FnOnce() -> Result<T, SessionError>,
     ) -> Result<T, SessionError> {
+        self.with_expected_head_writer(expected, |_| operation())
+    }
+
+    /// Keep the physical head pinned through an operation that may journal
+    /// its own records, such as a guarded mutation with a checkpoint hook.
+    pub fn with_expected_head_writer<T>(
+        &self,
+        expected: &str,
+        operation: impl FnOnce(&mut HeadWriter<'_>) -> Result<T, SessionError>,
+    ) -> Result<T, SessionError> {
         let directory = Directory::open(&self.root, false)?;
         let _lock = SessionLock::acquire(&directory, format!("{}.jsonl.lock", self.session_id))?;
         let records = store::load_records(&directory, &self.session_id)?;
         require_head(Some(expected), head(&records))?;
-        operation()
+        operation(&mut HeadWriter {
+            store: self,
+            directory: &directory,
+            records,
+        })
     }
 
     pub fn append_if_head(
@@ -152,8 +174,18 @@ impl SessionStore {
         inputs: Vec<Value>,
         archived_source: Option<&str>,
     ) -> Result<Vec<Value>, SessionError> {
+        let _lock = SessionLock::acquire(directory, format!("{}.jsonl.lock", self.session_id))?;
+        self.append_under_lock(directory, parent, inputs, archived_source)
+    }
+
+    fn append_under_lock(
+        &self,
+        directory: &Directory,
+        parent: Parent<'_>,
+        inputs: Vec<Value>,
+        archived_source: Option<&str>,
+    ) -> Result<Vec<Value>, SessionError> {
         let name = format!("{}.jsonl", self.session_id);
-        let _lock = SessionLock::acquire(directory, format!("{name}.lock"))?;
         let mut file = match directory.open_file(&name, FileAccess::Update) {
             Ok(file) => Some(file),
             Err(error) if error.code == "session.not_found" => None,
@@ -210,6 +242,34 @@ impl SessionStore {
             directory.sync().map_err(SessionError::commit_uncertain)?;
         }
         Ok(appended)
+    }
+}
+
+/// Scoped journal access owned by the session append lock.
+pub struct HeadWriter<'a> {
+    store: &'a SessionStore,
+    directory: &'a Directory,
+    records: Vec<Value>,
+}
+
+impl HeadWriter<'_> {
+    pub fn records(&self) -> &[Value] {
+        &self.records
+    }
+
+    pub fn head_uuid(&self) -> &str {
+        head(&self.records).expect("locked existing head")
+    }
+
+    pub fn append(&mut self, value: Value) -> Result<(), SessionError> {
+        let appended = self.store.append_under_lock(
+            self.directory,
+            Parent::Compare(Some(self.head_uuid())),
+            vec![value],
+            None,
+        )?;
+        self.records.extend(appended);
+        Ok(())
     }
 }
 
@@ -455,20 +515,8 @@ impl Drop for SessionLock<'_> {
 }
 
 pub(crate) fn new_uuid() -> Result<String, SessionError> {
-    let mut bytes = [0; 16];
-    getrandom::fill(&mut bytes)
-        .map_err(|error| SessionError::new("session.random_failed", error.to_string()))?;
-    bytes[6] = (bytes[6] & 0x0f) | 0x40;
-    bytes[8] = (bytes[8] & 0x3f) | 0x80;
-    let value = u128::from_be_bytes(bytes);
-    Ok(format!(
-        "{:08x}-{:04x}-{:04x}-{:04x}-{:012x}",
-        value >> 96,
-        (value >> 80) as u16,
-        (value >> 64) as u16,
-        (value >> 48) as u16,
-        value & 0xffff_ffff_ffff
-    ))
+    vesicle_permissions::new_uuid()
+        .map_err(|error| SessionError::new("session.random_failed", error.to_string()))
 }
 
 #[cfg(all(test, unix))]

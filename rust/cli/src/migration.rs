@@ -158,12 +158,7 @@ fn report<'a>(root: &Path, id: &'a str, records: Result<&[Value], &str>) -> Repo
             return report;
         }
     };
-    let identity = &selection.identity;
-    report.to = json!({
-        "packId": identity.pack_id, "packVersion": identity.pack_version,
-        "sourceCommit": identity.source_commit, "manifestSha256": identity.manifest_sha256,
-        "adapterId": identity.adapter_id, "adapterVersion": identity.adapter_version, "adapterHash": identity.adapter_hash,
-    });
+    report.to = selection.identity.session_identity();
     let records = match records {
         Ok(records) => records,
         Err(error) => {

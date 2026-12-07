@@ -29,7 +29,8 @@ fn help_discloses_prototype_scope() {
         assert!(output.status.success());
         assert!(output.stderr.is_empty());
         let stdout = String::from_utf8(output.stdout).unwrap();
-        assert!(stdout.contains("no interactive or provider runtime"));
+        assert!(stdout.contains("loop --help"));
+        assert!(stdout.contains("offline provider and shell fixtures"));
         assert!(stdout.contains("--version"));
     }
 }

@@ -26,7 +26,7 @@ mod provider_state;
 mod records;
 mod recovery;
 
-pub use append_store::SessionStore;
+pub use append_store::{HeadWriter, SessionStore};
 pub use checkpoint_state::{
     CandidateFileState, CheckpointEntries, EntryKind, FileCheckpointEntry, is_checkpoint_hash,
     parse_candidate_file_state,

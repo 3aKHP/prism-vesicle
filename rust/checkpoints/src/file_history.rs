@@ -2,8 +2,8 @@ use std::{fs::File, path::Path};
 
 use serde_json::{Value, json};
 use vesicle_session::{
-    SessionError, SessionStore, SnapshotHead, active_session_branch, enumerate_candidate_leaves,
-    load_session_records,
+    HeadWriter, SessionError, SessionStore, SnapshotHead, active_session_branch,
+    enumerate_candidate_leaves,
 };
 use vesicle_tools::{PreMutationHook, guarded_fs::Kind, roots::is_scratch_project_path};
 
@@ -47,11 +47,14 @@ impl FileCheckpointManager {
         })
     }
 
-    /// Start the turn ledger if needed, re-reading its branch so a long-lived
-    /// hook can follow intervening assistant and tool-result appends.
-    fn begin(&self) -> Result<(String, Snapshot)> {
-        let records = load_session_records(self.disk.root(), &self.session)?;
-        let branch = active_session_branch(&records, SnapshotHead::Latest)?;
+    // Start the turn ledger under the same append lock as the guarded write.
+    pub fn initialize_locked(&self, writer: &mut HeadWriter<'_>) -> Result<()> {
+        self.begin(writer).map(|_| ())
+    }
+
+    fn begin(&self, writer: &mut HeadWriter<'_>) -> Result<Snapshot> {
+        let records = writer.records();
+        let branch = active_session_branch(records, SnapshotHead::Latest)?;
         if branch
             .iter()
             .rev()
@@ -67,12 +70,9 @@ impl FileCheckpointManager {
                 "The checkpoint message must be the active user turn.",
             ));
         }
-        let head = branch.last().expect("active turn")["uuid"]
-            .as_str()
-            .expect("normalized UUID");
         let ledger = Ledger::from_branch(&branch)?;
         if let Some(current) = ledger.snapshot(&self.message) {
-            return Ok((head.to_owned(), current.clone()));
+            return Ok(current.clone());
         }
         let mut current = Snapshot {
             message_id: self.message.clone(),
@@ -81,7 +81,7 @@ impl FileCheckpointManager {
             tainted_by_host_process: false,
         };
         let prior = Ledger::from_branch(&active_session_branch(
-            &records,
+            records,
             SnapshotHead::At(&self.message),
         )?)?;
         if let Some(prior) = prior.0.last() {
@@ -91,33 +91,55 @@ impl FileCheckpointManager {
                     .insert(path.clone(), capture_path(&self.disk, &self.session, path)?);
             }
         }
-        let head = self.persist(head, &current, false)?;
-        Ok((head, current))
+        Self::persist(writer, &current, false)?;
+        Ok(current)
+    }
+
+    fn with_current_head<T>(
+        &self,
+        apply: impl FnOnce(&mut HeadWriter<'_>) -> Result<T>,
+    ) -> Result<T> {
+        let head = self.store.head_uuid()?.ok_or_else(|| {
+            error(
+                "checkpoint.invalid_turn",
+                "A checkpoint requires an active user turn.",
+            )
+        })?;
+        self.store.with_expected_head_writer(&head, apply)
     }
 
     pub fn initialize(&self) -> Result<()> {
         if file_checkpointing_enabled() {
-            self.begin()?;
+            self.with_current_head(|writer| self.initialize_locked(writer))?;
         }
         Ok(())
     }
 
     pub fn mark_tainted_by_host_process(&self) -> Result<()> {
         if file_checkpointing_enabled() {
-            let (head, mut snapshot) = self.begin()?;
-            if !snapshot.tainted_by_host_process {
-                snapshot.tainted_by_host_process = true;
-                self.persist(&head, &snapshot, true)?;
-            }
+            self.with_current_head(|writer| self.mark_tainted_locked(writer))?;
         }
         Ok(())
     }
 
-    fn track_before_mutation(&self, paths: &[String]) -> Result<()> {
-        if !file_checkpointing_enabled() || paths.iter().all(|path| is_scratch_project_path(path)) {
+    pub fn mark_tainted_locked(&self, writer: &mut HeadWriter<'_>) -> Result<()> {
+        let mut snapshot = self.begin(writer)?;
+        if !snapshot.tainted_by_host_process {
+            snapshot.tainted_by_host_process = true;
+            Self::persist(writer, &snapshot, true)?;
+        }
+        Ok(())
+    }
+
+    pub fn track_before_mutation(
+        &self,
+        writer: &mut HeadWriter<'_>,
+        paths: &[String],
+    ) -> Result<()> {
+        if paths.iter().all(|path| is_scratch_project_path(path)) {
             return Ok(());
         }
-        let (head, mut snapshot) = self.begin()?;
+        let mut snapshot = self.begin(writer)?;
         let initial_count = snapshot.files.len();
         for path in paths {
             if is_scratch_project_path(path) || snapshot.files.contains_key(path) {
@@ -141,22 +163,24 @@ impl FileCheckpointManager {
             }
         }
         if snapshot.files.len() != initial_count {
-            self.persist(&head, &snapshot, true)?;
+            Self::persist(writer, &snapshot, true)?;
         }
         Ok(())
     }
 
-    fn persist(&self, head: &str, snapshot: &Snapshot, update: bool) -> Result<String> {
-        let record = self.store.append_if_head(Some(head), system_record(json!({
+    fn persist(writer: &mut HeadWriter<'_>, snapshot: &Snapshot, update: bool) -> Result<()> {
+        writer.append(system_record(json!({
             "kind": SNAPSHOT_KIND, "messageId": snapshot.message_id, "snapshot": snapshot, "isSnapshotUpdate": update,
-        })))?;
-        Ok(record["uuid"].as_str().expect("appended UUID").into())
+        })))
     }
 }
 
 impl PreMutationHook for FileCheckpointManager {
     fn before_mutate(&mut self, paths: &[String]) -> std::result::Result<(), String> {
-        self.track_before_mutation(paths)
+        if !file_checkpointing_enabled() || paths.iter().all(|path| is_scratch_project_path(path)) {
+            return Ok(());
+        }
+        self.with_current_head(|writer| self.track_before_mutation(writer, paths))
             .map_err(|error| error.to_string())
     }
 }

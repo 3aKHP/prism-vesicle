@@ -1,0 +1,328 @@
+use std::{
+    collections::{HashMap, VecDeque},
+    ffi::{OsStr, OsString},
+    fs,
+    path::Path,
+};
+
+use serde::Deserialize;
+use serde_json::{Value, json};
+use vesicle_agent_loop::{
+    AgentLoop, LoopOptions, ResolveEngineSwitchResult,
+    executor::{
+        GuardedFsToolExecutor, ToolExecutionContext, ToolExecutor, filesystem_tool_definitions,
+    },
+    interactions::{ENGINE_IDS, GateDecision, GateResolution, interaction_tool_definitions},
+    provider::{
+        ModelRef, ProviderAdapter, ProviderStream, ProviderStreamEvent, ToolCall, ToolDefinition,
+        VesicleRequest, VesicleResponse,
+    },
+    types::LoopResult,
+};
+use vesicle_config::user_directory;
+use vesicle_harness::{AssetStack, bundled_root, load_selection};
+use vesicle_permissions::{
+    PermissionResolution, PermissionRuntimeOptions, ProcessExecutionPlan, ShellCommand, timestamp,
+};
+use vesicle_session::{SessionError, SnapshotOptions, load_session_snapshot};
+use vesicle_tools::ToolExecutionResult;
+
+pub(super) const USAGE: &str = "\
+Usage: vesicle-rust-dev loop run PROJECT --script FILE --engine ENGINE --prompt TEXT [--session ID]
+       vesicle-rust-dev loop resolve-permission PROJECT SESSION_ID --script FILE --request-id ID --decision allow_once|reject [--plan-hash HASH] [--feedback TEXT]
+       vesicle-rust-dev loop resolve-gate PROJECT SESSION_ID --script FILE --tool-call-id ID --decision confirm|reject [--feedback TEXT]
+       vesicle-rust-dev loop resolve-question PROJECT SESSION_ID --script FILE --tool-call-id ID --answer-json JSON
+       vesicle-rust-dev loop resolve-engine-switch PROJECT SESSION_ID --script FILE --tool-call-id ID --decision confirm|reject [--feedback TEXT]
+       vesicle-rust-dev loop regenerate PROJECT SESSION_ID USER_UUID --script FILE
+
+Options: --permission-mode MANUAL|INERTIA|MOMENTUM|YOLO, --dangerously-skip-permissions, --shell-exec
+A script has a rounds array with response, events, or error entries. Approving the scripted shell requires --plan-hash HASH.\n";
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Script {
+    rounds: VecDeque<ScriptRound>,
+    shell_executable_path: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum ScriptRound {
+    Response(Box<VesicleResponse>),
+    Events(Vec<ProviderStreamEvent>),
+    Error(String),
+}
+
+impl ProviderAdapter for Script {
+    fn complete(&mut self, _: &VesicleRequest<'_>) -> Result<VesicleResponse, String> {
+        match self.rounds.pop_front() {
+            Some(ScriptRound::Response(response)) => Ok(*response),
+            Some(ScriptRound::Error(message)) => Err(message),
+            Some(ScriptRound::Events(_)) => unreachable!("stream rounds are consumed by stream"),
+            None => Err("Scripted provider transcript exhausted.".into()),
+        }
+    }
+
+    fn stream<'a>(&'a mut self, _: &'a VesicleRequest<'_>) -> Option<ProviderStream<'a>> {
+        if !matches!(self.rounds.front(), Some(ScriptRound::Events(_))) {
+            return None;
+        }
+        let Some(ScriptRound::Events(events)) = self.rounds.pop_front() else {
+            unreachable!("front is a stream round");
+        };
+        Some(Box::new(events.into_iter().map(Ok)))
+    }
+}
+
+struct ScriptedShell;
+
+impl ToolExecutor for ScriptedShell {
+    fn execute(
+        &mut self,
+        call: &ToolCall,
+        context: ToolExecutionContext<'_>,
+    ) -> ToolExecutionResult {
+        match context.shell_plan {
+            Some(plan) => ToolExecutionResult {
+                ok: true,
+                result: format!("Scripted shell completed: {}", plan.command),
+                file_event: None,
+                images: None,
+            },
+            None => {
+                ToolExecutionResult::failure(format!("No scripted executor for {}.", call.name))
+            }
+        }
+    }
+}
+
+pub(super) fn run(args: &[OsString]) -> LoopResult<Value> {
+    let mut args = args.iter().map(OsString::as_os_str);
+    let action = args.next().and_then(OsStr::to_str).ok_or_else(usage)?;
+    let root = Path::new(args.next().ok_or_else(usage)?);
+    let session_id = match action {
+        "run" => None,
+        "resolve-permission"
+        | "resolve-gate"
+        | "resolve-question"
+        | "resolve-engine-switch"
+        | "regenerate" => Some(args.next().and_then(OsStr::to_str).ok_or_else(usage)?),
+        _ => return Err(usage()),
+    };
+    let fork = if action == "regenerate" {
+        Some(args.next().and_then(OsStr::to_str).ok_or_else(usage)?)
+    } else {
+        None
+    };
+    let mut permission = PermissionRuntimeOptions::default();
+    let mut flags = HashMap::new();
+    while let Some(arg) = args.next() {
+        let flag = arg.to_str().ok_or_else(usage)?;
+        match flag {
+            "--dangerously-skip-permissions" => permission.dangerously_skip_permissions = true,
+            "--shell-exec" => permission.shell_exec_enabled = true,
+            _ if accepts_value(action, flag) => {
+                if flags.insert(flag, args.next().ok_or_else(usage)?).is_some() {
+                    return Err(usage());
+                }
+            }
+            _ => return Err(usage()),
+        }
+    }
+    let script = flags.get("--script").ok_or_else(usage)?;
+    let text = fs::read_to_string(script)
+        .map_err(|error| diagnostic("loop.script_read_failed", error.to_string()))?;
+    let mut provider: Script = parse_json(&text)?;
+    let get = |flag| flags.get(flag).and_then(|value| value.to_str());
+    let permission_mode_override = get("--permission-mode")
+        .map(|value| serde_json::from_value(json!(value)).map_err(|_| usage()))
+        .transpose()?;
+
+    let run_engine = if action == "run" {
+        Some(
+            get("--engine")
+                .filter(|engine| ENGINE_IDS.contains(engine))
+                .ok_or_else(usage)?,
+        )
+    } else {
+        None
+    };
+    let snapshot = if let Some(id) = session_id.or_else(|| get("--session")) {
+        match load_session_snapshot(root, id, SnapshotOptions::default()) {
+            Ok(snapshot) => snapshot,
+            Err(error) if action == "run" && error.code == "session.not_found" => Value::Null,
+            Err(error) => return Err(error),
+        }
+    } else {
+        Value::Null
+    };
+    let engine = snapshot["engine"]
+        .as_str()
+        .or(run_engine)
+        .ok_or_else(|| diagnostic("loop.engine_required", "Session has no active Engine."))?;
+    let config = user_directory().map_err(|error| diagnostic(error, error))?;
+    let config = Path::new(&config);
+    let bundle = bundled_root().map_err(|error| diagnostic(error, error))?;
+    let selection =
+        load_selection(root, config, &bundle).map_err(|error| diagnostic(error, error))?;
+    let assets = AssetStack::new(&selection, root, config, &bundle);
+    let (profile, system, _) =
+        crate::prompt::load_engine_prompt(&assets, engine).map_err(SessionError::from)?;
+
+    let mut tools = filesystem_tool_definitions();
+    tools.retain(|tool| profile.default_tools.iter().any(|name| name == tool.name()));
+    tools.extend(
+        interaction_tool_definitions()
+            .into_iter()
+            .filter(|tool| match tool.name() {
+                "request_confirmation" => !profile.stop_gates.is_empty(),
+                _ => engine != "stage",
+            }),
+    );
+    if engine != "stage"
+        && (permission.shell_exec_enabled || permission.dangerously_skip_permissions)
+    {
+        tools.push(shell_definition());
+    }
+
+    let executable_path = provider
+        .shell_executable_path
+        .clone()
+        .unwrap_or_else(|| "scripted-shell".into());
+    let shell = |command: ShellCommand, _: &str| -> Result<ProcessExecutionPlan, String> {
+        let id = if cfg!(windows) { "cmd" } else { "posix-sh" };
+        Ok(command.into_plan(id.into(), executable_path.clone()))
+    };
+    let mut stub = ScriptedShell;
+    let executor = GuardedFsToolExecutor::new(&assets, Some(&mut stub));
+    let mut events = Vec::new();
+    let mut runner = AgentLoop {
+        options: LoopOptions {
+            root,
+            engine,
+            stop_gates: &profile.stop_gates,
+            model: ModelRef {
+                provider: "scripted".into(),
+                model: "fixture".into(),
+            },
+            system: vec![system],
+            tools,
+            permission,
+            permission_mode_override,
+            harness: Some(&selection.identity),
+        },
+        provider: &mut provider,
+        executor,
+        shell_resolver: Some(&shell),
+        on_event: &mut |event| events.push(event),
+    };
+
+    let feedback = || get("--feedback").map(str::to_owned);
+    let decision = || match get("--decision") {
+        Some("confirm") => Ok(GateResolution {
+            decision: GateDecision::Confirm,
+            feedback: feedback(),
+        }),
+        Some("reject") => Ok(GateResolution {
+            decision: GateDecision::Reject,
+            feedback: feedback(),
+        }),
+        _ => Err(usage()),
+    };
+    let id = || session_id.expect("continuation session ID");
+    let result = match action {
+        "run" => json!(runner.run_prompt(get("--session"), get("--prompt").ok_or_else(usage)?)?),
+        "resolve-permission" => {
+            let resolution = match get("--decision") {
+                Some("allow_once") => PermissionResolution::AllowOnce {
+                    resolved_at: timestamp(),
+                },
+                Some("reject") => PermissionResolution::Reject {
+                    feedback: feedback(),
+                    resolved_at: timestamp(),
+                },
+                _ => return Err(usage()),
+            };
+            json!(runner.resolve_permission(
+                id(),
+                get("--request-id").ok_or_else(usage)?,
+                get("--plan-hash"),
+                resolution
+            )?)
+        }
+        "resolve-gate" => json!(runner.resolve_gate(
+            id(),
+            get("--tool-call-id").ok_or_else(usage)?,
+            decision()?
+        )?),
+        "resolve-question" => {
+            json!(runner.resolve_user_question(
+                id(),
+                get("--tool-call-id").ok_or_else(usage)?,
+                parse_json(get("--answer-json").ok_or_else(usage)?)?
+            )?)
+        }
+        "resolve-engine-switch" => match runner.resolve_engine_switch(
+            id(),
+            get("--tool-call-id").ok_or_else(usage)?,
+            decision()?,
+        )? {
+            ResolveEngineSwitchResult::Continued { result } => json!(result),
+            switched => json!(switched),
+        },
+        "regenerate" => json!(runner.regenerate_turn(id(), fork.expect("regenerate fork UUID"))?),
+        _ => unreachable!("checked command"),
+    };
+    Ok(json!({"result": result, "events": events}))
+}
+
+fn accepts_value(action: &str, flag: &str) -> bool {
+    match flag {
+        "--script" | "--permission-mode" => true,
+        "--engine" | "--prompt" | "--session" => action == "run",
+        "--decision" | "--feedback" => matches!(
+            action,
+            "resolve-gate" | "resolve-permission" | "resolve-engine-switch"
+        ),
+        "--answer-json" => action == "resolve-question",
+        "--request-id" | "--plan-hash" => action == "resolve-permission",
+        "--tool-call-id" => matches!(
+            action,
+            "resolve-gate" | "resolve-question" | "resolve-engine-switch"
+        ),
+        _ => false,
+    }
+}
+
+fn shell_definition() -> ToolDefinition {
+    serde_json::from_value(json!({
+        "type": "function",
+        "function": {
+            "name": "shell_exec",
+            "description": "Exercise the scripted shell stub.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "command": {"type": "string"},
+                    "timeoutMs": {"type": "integer", "minimum": 1, "maximum": 600000},
+                    "runInBackground": {"type": "boolean"},
+                },
+                "required": ["command"],
+                "additionalProperties": false,
+            },
+        },
+    }))
+    .expect("scripted shell schema")
+}
+
+fn parse_json<T: serde::de::DeserializeOwned>(text: &str) -> LoopResult<T> {
+    serde_json::from_str(text).map_err(|error| diagnostic("loop.invalid_json", error.to_string()))
+}
+
+fn usage() -> SessionError {
+    diagnostic("loop.invalid_arguments", USAGE)
+}
+
+fn diagnostic(code: &'static str, message: impl Into<String>) -> SessionError {
+    SessionError::new(code, message)
+}

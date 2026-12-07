@@ -156,6 +156,10 @@ jobs:
         if: steps.rust.outputs.enabled == 'true'
         timeout-minutes: 3
         run: bun scripts/smoke/migration/rust-checkpoints-rewind.ts
+      - name: Verify Rust Agent Loop and cross-process interactions against TS
+        if: steps.rust.outputs.enabled == 'true'
+        timeout-minutes: 3
+        run: bun scripts/smoke/migration/rust-agent-loop.ts
       - name: Verify attachment integrity and native path rejection
         if: steps.rust.outputs.enabled == 'true'
         timeout-minutes: 2

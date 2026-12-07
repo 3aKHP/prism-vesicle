@@ -44,6 +44,15 @@ impl PackIdentity {
             adapter_hash: manifest.driver.adapter_hash.clone(),
         }
     }
+
+    pub fn session_identity(&self) -> serde_json::Value {
+        serde_json::json!({
+            "packId": self.pack_id, "packVersion": self.pack_version,
+            "sourceCommit": self.source_commit, "manifestSha256": self.manifest_sha256,
+            "adapterId": self.adapter_id, "adapterVersion": self.adapter_version,
+            "adapterHash": self.adapter_hash,
+        })
+    }
 }
 
 pub struct Selection {
