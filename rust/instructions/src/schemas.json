@@ -1,0 +1,98 @@
+[
+  {
+    "type": "function",
+    "function": {
+      "name": "read_instructions",
+      "description": "Read one Persistent Instruction target (VESICLE.md or VESICLE.<engine>.md at the project root, or the same names beside the user provider config). Use scope=user|project and engine=all|<engine>. Returns the content, size, and hash, and whether it is selected for the active Engine. An absent target returns exists=false. Use this for explicit, user-requested persistent workflow management — not for ordinary play.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "scope": {
+            "type": "string",
+            "enum": [
+              "user",
+              "project"
+            ]
+          },
+          "engine": {
+            "type": "string",
+            "enum": [
+              "all",
+              "etl",
+              "runtime",
+              "evaluate",
+              "weaver",
+              "weaver-orch",
+              "dyad",
+              "stage"
+            ]
+          }
+        },
+        "required": [
+          "scope",
+          "engine"
+        ],
+        "additionalProperties": false
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "update_instructions",
+      "description": "Write or delete one Persistent Instruction target (scope=user|project, engine=all|<engine>). Replaces or removes the whole target file; an empty content string is an explicit empty override. Optional ifMatchSha256 ('absent' or a 64-hex hash) guards concurrent edits; omit it for an intentional overwrite. A successful mutation records one previous state under instruction-backups, but /rewind does not restore Persistent Instructions; recovery from that backup is manual. The summary is a one-line human reason. Use this only for explicit, user-requested persistent workflow management — not to change host capabilities or modify ordinary play.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "scope": {
+            "type": "string",
+            "enum": [
+              "user",
+              "project"
+            ]
+          },
+          "engine": {
+            "type": "string",
+            "enum": [
+              "all",
+              "etl",
+              "runtime",
+              "evaluate",
+              "weaver",
+              "weaver-orch",
+              "dyad",
+              "stage"
+            ]
+          },
+          "action": {
+            "type": "string",
+            "enum": [
+              "write",
+              "delete"
+            ]
+          },
+          "content": {
+            "type": "string",
+            "description": "Required for write; forbidden for delete."
+          },
+          "ifMatchSha256": {
+            "type": "string",
+            "pattern": "^(absent|[a-f0-9]{64})$"
+          },
+          "summary": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 160
+          }
+        },
+        "required": [
+          "scope",
+          "engine",
+          "action",
+          "summary"
+        ],
+        "additionalProperties": false
+      }
+    }
+  }
+]

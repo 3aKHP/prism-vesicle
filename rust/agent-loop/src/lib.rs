@@ -17,3 +17,6 @@ pub use continuations::validate_durable_permission_request;
 pub use events::AgentLoopEvent;
 pub use loop_runner::{MAX_CONSECUTIVE_FAILED_TOOLS, MAX_TOOL_ITERATIONS};
 pub use types::{AgentLoop, LoopOptions, ResolveEngineSwitchResult, RunPromptResult};
+
+mod turn_prompt;
+pub use turn_prompt::TurnPromptCache;

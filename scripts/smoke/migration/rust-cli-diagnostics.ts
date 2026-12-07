@@ -5,7 +5,7 @@ import { join, resolve } from "node:path";
 import { discoverOpenAIModels } from "../../../src/setup/model-discovery";
 import { treeManifest } from "./harness";
 
-const runtime = resolve("target/debug", process.platform === "win32" ? "vesicle-rust-dev.exe" : "vesicle-rust-dev");
+const runtime = resolve(process.env.CARGO_TARGET_DIR ?? "target", "debug", process.platform === "win32" ? "vesicle-rust-dev.exe" : "vesicle-rust-dev");
 const reference = resolve(process.argv[2] ?? ".", "src/cli/main.ts");
 const sandbox = await mkdtemp(join(tmpdir(), "vesicle-cli-diagnostics-"));
 const project = join(sandbox, "project");

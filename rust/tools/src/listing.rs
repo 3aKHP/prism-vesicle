@@ -84,6 +84,7 @@ pub(crate) fn list(
             entries: 500,
             directories: 2_000,
             depth: 8,
+            project_state: false,
         },
     )?;
     observation.sort_paths();
@@ -127,6 +128,60 @@ fn list_result(
     )
 }
 
+pub struct ProjectRootObservation {
+    pub files: usize,
+    pub non_files: usize,
+    pub truncated: bool,
+}
+
+/// Observe one canonical root with the same bounded, sorted traversal used by
+/// the file tools. A failed lookup inside a visible root makes it incomplete.
+pub fn observe_project_state_root(
+    project: &Directory,
+    assets: &AssetStack<'_>,
+    root: &str,
+) -> std::result::Result<Option<ProjectRootObservation>, String> {
+    let is_asset = root == "assets";
+    let directory = if is_asset {
+        let Some(info) = assets.stat(root).map_err(str::to_owned)? else {
+            return Ok(None);
+        };
+        if !info.is_dir() {
+            return Err("Asset root is not a directory.".into());
+        }
+        WalkDirectory::Assets(assets)
+    } else {
+        if !MODEL_READABLE_ROOTS.contains(&root) {
+            return Err("Unknown project-state root.".into());
+        }
+        let Some(info) = project.info(root).map_err(|err| err.to_string())? else {
+            return Ok(None);
+        };
+        if info.kind != Kind::Directory {
+            return Err("Project root is not a directory.".into());
+        }
+        WalkDirectory::Project(project.child(root).map_err(|err| err.to_string())?)
+    };
+    let observed = directory
+        .observe(
+            root,
+            Bounds {
+                recursive: true,
+                files_only: is_asset,
+                entries: if is_asset { 1001 } else { 1024 },
+                directories: 64,
+                depth: 4,
+                project_state: true,
+            },
+        )
+        .map_err(|err| err.0)?;
+    Ok(Some(ProjectRootObservation {
+        files: observed.file_count,
+        non_files: observed.directory_count + observed.other_count,
+        truncated: observed.truncated,
+    }))
+}
+
 pub(crate) enum WalkDirectory<'a> {
     Project(Directory),
     Assets(&'a AssetStack<'a>),
@@ -138,6 +193,7 @@ pub(crate) struct Bounds {
     pub entries: usize,
     pub directories: usize,
     pub depth: usize,
+    pub project_state: bool,
 }
 
 pub(crate) struct Entry {
@@ -186,27 +242,44 @@ impl<'a> WalkDirectory<'a> {
         visited: &mut usize,
         observed: &mut Observation,
     ) -> Result<bool> {
-        if *visited == bounds.directories {
-            observed.truncated = true;
-            return Ok(false);
-        }
         *visited += 1;
+        let partial = bounds.project_state;
+        let tolerate_directory_error = partial && depth > 0;
         let mut children = match self {
             Self::Project(directory) => {
+                let names = match directory.names() {
+                    Ok(names) => names,
+                    Err(_) if tolerate_directory_error => {
+                        observed.truncated = true;
+                        return Ok(false);
+                    }
+                    Err(error) => return Err(error.into()),
+                };
                 let mut children = Vec::new();
-                for name in directory.names()? {
-                    if let Some(info) = directory.info(&name)? {
-                        children.push((name, info));
+                for name in names {
+                    if partial && matches!(name.as_str(), ".gitkeep" | ".vesicle") {
+                        continue;
+                    }
+                    match directory.info(&name) {
+                        Ok(Some(info)) => children.push((name, info)),
+                        Ok(None) | Err(_) if partial => observed.truncated = true,
+                        Ok(None) => {}
+                        Err(error) => return Err(error.into()),
                     }
                 }
                 children
             }
-            Self::Assets(stack) => stack
-                .directory_children(path)
-                .map_err(|code| asset_error(path, code))?
-                .into_iter()
-                .map(|(name, info)| (name, EntryInfo::from_asset(info)))
-                .collect(),
+            Self::Assets(stack) => match stack.directory_children(path) {
+                Ok(children) => children
+                    .into_iter()
+                    .map(|(name, info)| (name, EntryInfo::from_asset(info)))
+                    .collect(),
+                Err(_) if tolerate_directory_error => {
+                    observed.truncated = true;
+                    return Ok(false);
+                }
+                Err(code) => return Err(asset_error(path, code)),
+            },
         };
         let collator = Collator::try_new(Default::default(), Default::default())
             .expect("compiled collation data");
@@ -231,16 +304,23 @@ impl<'a> WalkDirectory<'a> {
                 });
             }
             if bounds.recursive && kind == Kind::Directory {
-                if depth == bounds.depth {
+                if depth == bounds.depth || *visited == bounds.directories {
                     observed.truncated = true;
-                } else {
-                    let child = match self {
-                        Self::Project(directory) => Self::Project(directory.child(&name)?),
-                        Self::Assets(stack) => Self::Assets(stack),
-                    };
-                    if child.visit(&path, depth + 1, bounds, visited, observed)? {
-                        return Ok(true);
-                    }
+                    continue;
+                }
+                let child = match self {
+                    Self::Project(directory) => match directory.child(&name) {
+                        Ok(child) => Self::Project(child),
+                        Err(_) if partial => {
+                            observed.truncated = true;
+                            continue;
+                        }
+                        Err(error) => return Err(error.into()),
+                    },
+                    Self::Assets(stack) => Self::Assets(stack),
+                };
+                if child.visit(&path, depth + 1, bounds, visited, observed)? {
+                    return Ok(true);
                 }
             }
         }

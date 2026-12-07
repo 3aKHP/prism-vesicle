@@ -98,6 +98,8 @@ pub enum AgentLoopEvent {
         file_event: Option<Value>,
         #[serde(skip_serializing_if = "Option::is_none")]
         process_event: Option<Value>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        instruction_event: Option<vesicle_instructions::InstructionToolEvent>,
     },
     PermissionPending {
         request: Box<PermissionRequest>,
@@ -110,6 +112,12 @@ pub enum AgentLoopEvent {
     },
     EngineSwitchPending {
         target_engine: String,
+    },
+    Validation {
+        ok: bool,
+    },
+    ValidationRecordFailed {
+        message: String,
     },
     NoProgressBreaker {
         consecutive_failures: usize,

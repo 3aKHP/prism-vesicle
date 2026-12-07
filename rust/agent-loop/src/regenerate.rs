@@ -73,7 +73,7 @@ impl AgentLoop<'_> {
                     "The target must be an authored user prompt on the active branch.",
                 )
             })?;
-        let mut turn = self.create_turn(store, session_id, &active);
+        let mut turn = self.create_turn(store, session_id, &active, false);
         turn.compaction_observation = CompactionObservation::from_history(
             &active_records[..=fork_index.expect("validated fork point")],
         );

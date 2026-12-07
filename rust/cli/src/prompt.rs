@@ -5,14 +5,15 @@ use vesicle_config::{Dotenv, PermissionSettings, permission_settings, user_direc
 use vesicle_harness::{
     AssetStack, EngineProfile, bundled_root, load_selection, parse_engine_profile,
 };
+use vesicle_instructions::{
+    EffectiveInstructionSelection, INSTRUCTION_COMBINED_BUDGET_BYTES, InstructionEngine,
+    InstructionRoots, compose_project_state_block, compose_system_prompt_with_instructions,
+};
 use vesicle_session::InspectError;
 
 use crate::doctor::{config_error, error};
 
 pub(super) mod catalog;
-mod instructions;
-pub(super) use instructions::resolve as resolve_instructions;
-mod project_state;
 
 const PROMPT_LIMIT: usize = 4 * 1024 * 1024;
 const PROFILE_LIMIT: usize = 128 * 1024;
@@ -37,12 +38,7 @@ pub(super) fn run(args: &[OsString]) -> Result<String, InspectError> {
         }
     }
     let engine = engine.ok_or_else(|| error("prompt.engine_required"))?;
-    if !matches!(
-        engine,
-        "etl" | "runtime" | "evaluate" | "weaver" | "weaver-orch" | "dyad" | "stage"
-    ) {
-        return Err(error("prompt.unknown_engine"));
-    }
+    let active = InstructionEngine::active(engine).ok_or_else(|| error("prompt.unknown_engine"))?;
     let project = env::current_dir().map_err(|_| error("harness.project_unavailable"))?;
     let user = user_directory().map_err(error)?;
     let user = Path::new(&user);
@@ -50,19 +46,24 @@ pub(super) fn run(args: &[OsString]) -> Result<String, InspectError> {
     let selected = load_selection(&project, user, &bundle).map_err(error)?;
     let stack = AssetStack::new(&selected, &project, user, &bundle);
     let (profile, initial, summaries) = load_engine_prompt(&stack, engine)?;
-    let (instructions, instruction_shape) = instructions::resolve(engine, user, &project);
+    let roots = InstructionRoots {
+        user,
+        project: &project,
+    };
+    let (mut composed, instructions) =
+        compose_system_prompt_with_instructions(&initial, roots, active);
+    let instruction_shape = instruction_shape(&instructions);
     let skill_catalog = catalog::resolve(engine, &stack, &project, user, &bundle, None);
     let project_state = if profile
         .default_tools
         .iter()
         .any(|tool| tool == "list_directory")
     {
-        project_state::compose(&project, &stack)
+        compose_project_state_block(&project, &stack)
     } else {
         String::new()
     };
-    let mut composed = initial;
-    for block in [&instructions, &skill_catalog.block, &project_state] {
+    for block in [&skill_catalog.block, &project_state] {
         if !block.is_empty() {
             composed.push_str("\n\n");
             composed.push_str(block);
@@ -254,6 +255,43 @@ pub(super) fn tools<'a>(
         push(name);
     }
     names
+}
+
+fn instruction_shape(selection: &EffectiveInstructionSelection) -> String {
+    let mut description = "Persistent instructions:\n".to_owned();
+    if selection.files().next().is_none() && selection.diagnostics.is_empty() {
+        description.push_str("  (none)\n");
+        return description;
+    }
+    for file in selection.files() {
+        let scope = file.target.scope;
+        let override_text = if file.target.engine != InstructionEngine::All {
+            format!(", engine override {}", file.target.engine)
+        } else {
+            String::new()
+        };
+        let empty = if file.empty { ", empty override" } else { "" };
+        let _ = writeln!(
+            description,
+            "  - {} [{scope}{override_text}] ({} bytes{empty}, sha256 {})",
+            file.logical_name,
+            file.bytes,
+            &file.sha256[..8]
+        );
+    }
+    let _ = writeln!(
+        description,
+        "Persistent instruction budget: {} / {INSTRUCTION_COMBINED_BUDGET_BYTES} bytes",
+        selection.combined_bytes
+    );
+    for diagnostic in &selection.diagnostics {
+        let _ = writeln!(
+            description,
+            "  ! {} [{}]: {} — {}",
+            diagnostic.logical_name, diagnostic.target.scope, diagnostic.kind, diagnostic.message
+        );
+    }
+    description
 }
 
 fn ledger(stack: &AssetStack<'_>, engine: &str, output: &mut String) {

@@ -391,7 +391,7 @@ impl Mutation<'_, '_> {
     }
 }
 
-struct Stage {
+pub struct Stage {
     parent: Directory,
     name: Option<String>,
     file: File,
@@ -485,38 +485,72 @@ pub(crate) fn publish_checkpoint_backup(parent: Directory, name: &str, bytes: &[
     stage.finish()
 }
 
-pub(crate) fn write_checkpoint_file(
+pub(crate) fn publish_new_regular(
+    parent: Directory,
+    name: &str,
+    bytes: &[u8],
+    mode: u32,
+) -> Result<()> {
+    let mut stage = Stage::with_create_mode(parent, mode)?;
+    stage.file.write_all(bytes)?;
+    stage.file.sync_all()?;
+    stage.link_new(name)?;
+    stage.unlink_stage()?;
+    stage.finish()
+}
+
+pub(crate) fn replace_regular(
     parent: Directory,
     name: &str,
     bytes: &[u8],
     mode: Option<u32>,
+    expected: Option<&EntryInfo>,
 ) -> Result<()> {
-    // Legacy entries have no mode and use the normal file creation mask.
-    let mut stage = Stage::with_create_mode(parent, if mode.is_some() { 0o600 } else { 0o666 })?;
-    stage.file.write_all(bytes)?;
-    stage.set_mode(mode)?;
-    stage.file.sync_all()?;
-    if stage
-        .parent
-        .info(name)?
-        .is_some_and(|info| info.kind != Kind::File)
-    {
-        return Err("Checkpoint target exists and is not a regular file.".into());
-    }
-    #[cfg(windows)]
-    stage.parent.make_file_writable(name)?;
-    stage.parent.rename(
-        stage.name.as_deref().expect("unpublished stage"),
-        &stage.parent,
-        name,
-        true,
-    )?;
-    #[cfg(windows)]
-    if let Some(mode) = mode {
-        crate::path_policy::directory::set_file_readonly(&stage.file, mode & 0o200 == 0)?;
+    Stage::prepared(parent, bytes, mode)?.replace(name, mode, expected)
+}
+
+impl Stage {
+    pub(crate) fn prepared(parent: Directory, bytes: &[u8], mode: Option<u32>) -> Result<Self> {
+        // Legacy entries have no mode and use the normal file creation mask.
+        let mut stage = Self::with_create_mode(parent, if mode.is_some() { 0o600 } else { 0o666 })?;
+        stage.file.write_all(bytes)?;
+        stage.set_mode(mode)?;
         stage.file.sync_all()?;
+        Ok(stage)
     }
-    stage.finish()
+
+    /// Promote a staged host backup relative to its verified parent directory.
+    pub fn promote(self, name: &str) -> std::result::Result<(), String> {
+        self.replace(name, None, None).map_err(|err| err.0)
+    }
+
+    fn replace(self, name: &str, mode: Option<u32>, expected: Option<&EntryInfo>) -> Result<()> {
+        #[cfg(not(windows))]
+        let _ = mode;
+        let current = self.parent.info(name)?;
+        if let Some(expected) = expected
+            && current.as_ref() != Some(expected)
+        {
+            return Err(format!("{name} changed while preparing its replacement.").into());
+        }
+        if current.is_some_and(|info| info.kind != Kind::File) {
+            return Err("Checkpoint target exists and is not a regular file.".into());
+        }
+        #[cfg(windows)]
+        self.parent.make_file_writable(name)?;
+        self.parent.rename(
+            self.name.as_deref().expect("unpublished stage"),
+            &self.parent,
+            name,
+            true,
+        )?;
+        #[cfg(windows)]
+        if let Some(mode) = mode {
+            crate::path_policy::directory::set_file_readonly(&self.file, mode & 0o200 == 0)?;
+            self.file.sync_all()?;
+        }
+        self.finish()
+    }
 }
 
 impl Drop for Stage {

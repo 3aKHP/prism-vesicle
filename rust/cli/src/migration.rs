@@ -253,7 +253,20 @@ fn report<'a>(root: &Path, id: &'a str, records: Result<&[Value], &str>) -> Repo
     skills::record_drift(&mut report, persisted, fresh.snapshot(), active);
     quality_findings(&mut report, &selection, &snapshot);
 
-    let (instructions, _) = prompt::resolve_instructions(engine, user, root);
+    let system = vesicle_instructions::InstructionEngine::active(engine).map_or_else(
+        || system.clone(),
+        |engine| {
+            vesicle_instructions::compose_system_prompt_with_instructions(
+                &system,
+                vesicle_instructions::InstructionRoots {
+                    user,
+                    project: root,
+                },
+                engine,
+            )
+            .0
+        },
+    );
     let Some(provider) = provider else {
         report.warn(
             "serializer",
@@ -298,7 +311,7 @@ fn report<'a>(root: &Path, id: &'a str, records: Result<&[Value], &str>) -> Repo
     for message in violations {
         report.block(layer, message);
     }
-    let prompt_bytes = system.len() + instructions.len() + fresh.block.len();
+    let prompt_bytes = system.len() + fresh.block.len();
     if let Some(warning) = history::budget_warning(provider.model, messages, prompt_bytes) {
         report.warn("budget", warning);
     }

@@ -67,6 +67,36 @@ struct AutoCompactScript {
 struct Script {
     rounds: VecDeque<ScriptRound>,
     shell_executable_path: Option<String>,
+    #[serde(default)]
+    expected_requests: VecDeque<RequestExpectation>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RequestExpectation {
+    system: Option<String>,
+    #[serde(default)]
+    includes: Vec<String>,
+    #[serde(default)]
+    excludes: Vec<String>,
+    #[serde(default)]
+    present_tools: Vec<String>,
+    #[serde(default)]
+    absent_tools: Vec<String>,
+}
+
+impl RequestExpectation {
+    fn matches(&self, request: &VesicleRequest<'_>) -> bool {
+        let system = request.system.join("\n\n");
+        let has_tool = |name: &String| request.tools.iter().any(|tool| tool.name() == name);
+        self.system
+            .as_ref()
+            .is_none_or(|expected| *expected == system)
+            && self.includes.iter().all(|text| system.contains(text))
+            && self.excludes.iter().all(|text| !system.contains(text))
+            && self.present_tools.iter().all(has_tool)
+            && !self.absent_tools.iter().any(has_tool)
+    }
 }
 
 #[derive(Deserialize)]
@@ -87,7 +117,16 @@ impl ProviderAdapter for Script {
         }
     }
 
-    fn stream<'a>(&'a mut self, _: &'a VesicleRequest<'_>) -> Option<ProviderStream<'a>> {
+    fn stream<'a>(&'a mut self, request: &'a VesicleRequest<'_>) -> Option<ProviderStream<'a>> {
+        if self
+            .expected_requests
+            .pop_front()
+            .is_some_and(|expected| !expected.matches(request))
+        {
+            return Some(Box::new(std::iter::once(Err(
+                "Provider request did not match the scripted system or tool expectations.".into(),
+            ))));
+        }
         if !matches!(self.rounds.front(), Some(ScriptRound::Events(_))) {
             return None;
         }
@@ -270,22 +309,39 @@ pub(super) fn run(args: &[OsString], events: &mut Vec<AgentLoopEvent>) -> LoopRe
         },
         cancellation: Cancellation::default(),
     });
+    let catalog = crate::prompt::catalog::resolve(engine, &assets, root, config, &bundle, None)
+        .restore(&snapshot["skillCatalogSnapshot"]);
+    let skill_catalog_snapshot = catalog.meaningful_snapshot();
+    let system_suffix = if engine == "stage" {
+        snapshot["stageBootstrap"]["renderedCharacterContext"]
+            .as_str()
+            .map(str::to_owned)
+            .into_iter()
+            .collect()
+    } else {
+        vec![catalog.block]
+    };
     let mut runner = AgentLoop {
         options: LoopOptions {
             root,
             engine,
             stop_gates: &profile.stop_gates,
+            validators: &profile.validators,
+            user_config: config,
             model: ModelRef {
                 provider: "scripted".into(),
                 model: "fixture".into(),
             },
             system: vec![system],
+            system_suffix,
+            skill_catalog_snapshot,
             tools,
             permission,
             permission_mode_override,
             harness: Some(&selection.identity),
         },
         provider: &mut provider,
+        prompt_cache: Default::default(),
         auto_compact,
         executor,
         shell_resolver: Some(resolver),

@@ -10,6 +10,8 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+vesicle-instructions = { path = "../instructions" }
+vesicle-validators = { path = "../validators" }
 serde.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread"] }
 vesicle-process = { path = "../process" }

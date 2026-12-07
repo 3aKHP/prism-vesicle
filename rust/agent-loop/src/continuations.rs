@@ -342,6 +342,7 @@ impl AgentLoop<'_> {
         let outcome = (|| {
             turn.append_batch(records)?;
             if confirmed {
+                self.prompt_cache.0.remove(&turn.id);
                 let mut context = self.turn_context(&turn);
                 context.engine = request.target_engine;
                 return Ok(ResolveEngineSwitchResult::EngineSwitched {
@@ -376,7 +377,7 @@ impl AgentLoop<'_> {
         let snapshot = load_session_snapshot(root, session_id, SnapshotOptions::default())?;
         self.require_session_identity(&snapshot)?;
         let regeneration = Regeneration::recover(records(&snapshot))?;
-        let mut turn = self.create_turn(store, session_id, &snapshot);
+        let mut turn = self.create_turn(store, session_id, &snapshot, true);
         if let Some(user) = active_user(records(&snapshot)) {
             turn.checkpoint = self.checkpoint(session_id, user)?;
         }
@@ -389,11 +390,14 @@ impl AgentLoop<'_> {
     }
 
     fn settle_prompt(
-        &self,
+        &mut self,
         turn: &Turn,
         regeneration: Option<&Regeneration>,
         result: LoopResult<RunPromptResult>,
     ) -> LoopResult<RunPromptResult> {
+        if result.is_err() {
+            self.prompt_cache.0.remove(&turn.id);
+        }
         self.settle_regeneration(turn, regeneration, result, |result| {
             matches!(result, RunPromptResult::Complete { .. })
         })

@@ -21,8 +21,12 @@ pub struct LoopOptions<'a> {
     pub root: &'a Path,
     pub engine: &'a str,
     pub stop_gates: &'a [String],
+    pub validators: &'a [String],
+    pub user_config: &'a Path,
     pub model: ModelRef,
     pub system: Vec<String>,
+    pub system_suffix: Vec<String>,
+    pub skill_catalog_snapshot: Option<Value>,
     pub tools: Vec<ToolDefinition>,
     pub permission: PermissionRuntimeOptions,
     pub permission_mode_override: Option<PermissionMode>,
@@ -32,6 +36,7 @@ pub struct LoopOptions<'a> {
 pub struct AgentLoop<'a> {
     pub options: LoopOptions<'a>,
     pub provider: &'a mut dyn ProviderAdapter,
+    pub prompt_cache: crate::TurnPromptCache,
     pub auto_compact: Option<crate::AutoCompactOptions<'a>>,
     pub executor: GuardedFsToolExecutor<'a>,
     pub shell_resolver: Option<&'a dyn ShellPlanResolver>,
@@ -68,6 +73,8 @@ pub enum RunPromptResult {
         turn: TurnContext,
         assistant_record_uuid: Option<String>,
         response: Box<VesicleResponse>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        validation: Option<vesicle_validators::ValidationOutcome>,
     },
     NeedsPermission {
         #[serde(flatten)]
