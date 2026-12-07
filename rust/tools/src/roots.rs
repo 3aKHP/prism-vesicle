@@ -22,6 +22,16 @@ pub const PROJECT_CONTENT_ROOTS: [&str; 5] = concat(SOURCE_ROOTS, ARTIFACT_ROOTS
 pub const MODEL_WRITABLE_ROOTS: [&str; 6] = concat(PROJECT_CONTENT_ROOTS, SCRATCH_ROOTS);
 pub const MODEL_READABLE_ROOTS: [&str; 7] = concat(["assets"], MODEL_WRITABLE_ROOTS);
 
+/// Check a persisted, slash-separated path against the writable roots.
+pub fn is_writable_project_path(path: &str) -> bool {
+    path.split('/')
+        .all(crate::path_policy::valid_native_component)
+        && path
+            .split('/')
+            .next()
+            .is_some_and(|root| MODEL_WRITABLE_ROOTS.contains(&root))
+}
+
 /// First segment of an unambiguous project-relative path.
 pub fn project_path_root(path: &str) -> Option<&str> {
     let mut parts = path.split(['/', '\\']);

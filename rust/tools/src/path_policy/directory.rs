@@ -13,7 +13,7 @@ use std::{fs, path::PathBuf};
 use crate::{Result, path_policy::link_error};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Kind {
+pub enum Kind {
     File,
     Directory,
     Symlink,
@@ -31,12 +31,12 @@ impl Kind {
     }
 }
 
-pub(crate) struct EntryInfo {
+pub struct EntryInfo {
     pub kind: Kind,
-    pub bytes: u64,
-    pub modified: chrono::DateTime<chrono::Utc>,
-    #[cfg(unix)]
-    pub mode: Option<u32>,
+    pub(crate) bytes: u64,
+    pub(crate) modified: chrono::DateTime<chrono::Utc>,
+    #[cfg(any(unix, windows))]
+    pub(crate) mode: Option<u32>,
     #[cfg(unix)]
     identity: Option<(u64, u64)>,
 }
@@ -44,14 +44,39 @@ pub(crate) struct EntryInfo {
 impl EntryInfo {
     #[cfg(not(unix))]
     fn from_metadata(info: &Metadata) -> io::Result<Self> {
+        let kind = metadata_kind(info);
+        // Bun's Windows lstat uses libuv, which derives the same permission
+        // bits for both file types from the read-only attribute.
+        #[cfg(windows)]
+        let mode = match kind {
+            Kind::File => Some(0o100000),
+            Kind::Directory => Some(0o040000),
+            _ => None,
+        }
+        .map(|kind| {
+            kind | if info.permissions().readonly() {
+                0o444
+            } else {
+                0o666
+            }
+        });
         Ok(Self {
-            kind: metadata_kind(info),
+            kind,
             bytes: info.len(),
             modified: info.modified()?.into(),
+            #[cfg(windows)]
+            mode,
         })
     }
 
-    pub fn from_asset(info: vesicle_harness::AssetMetadata) -> Self {
+    pub fn mode(&self) -> Option<u32> {
+        #[cfg(any(unix, windows))]
+        return self.mode;
+        #[cfg(not(any(unix, windows)))]
+        None
+    }
+
+    pub(crate) fn from_asset(info: vesicle_harness::AssetMetadata) -> Self {
         Self {
             kind: if info.is_dir() {
                 Kind::Directory
@@ -60,7 +85,7 @@ impl EntryInfo {
             },
             bytes: info.size,
             modified: info.modified.into(),
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             mode: None,
             #[cfg(unix)]
             identity: None,
@@ -111,7 +136,7 @@ pub(crate) fn real_directory(info: &Metadata) -> bool {
 }
 
 #[derive(Clone)]
-pub(crate) struct Directory(Arc<Handle>);
+pub struct Directory(Arc<Handle>);
 
 struct Handle {
     #[cfg(unix)]
@@ -214,7 +239,7 @@ impl Directory {
             .collect()
     }
 
-    pub fn open_file(&self, name: &str, access: FileAccess, logical: &str) -> Result<File> {
+    pub(crate) fn open_file(&self, name: &str, access: FileAccess, logical: &str) -> Result<File> {
         #[cfg(unix)]
         let file = {
             let flags = match access {
@@ -228,16 +253,15 @@ impl Directory {
                             OFlags::empty()
                         }
                 }
-                FileAccess::Stage => OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL,
+                FileAccess::Stage(_) => OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL,
             };
             File::from(sys(fs::openat(
                 &self.0.file,
                 name,
                 flags | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
-                Mode::from_raw_mode(if matches!(access, FileAccess::Stage) {
-                    0o600
-                } else {
-                    0o666
+                Mode::from_raw_mode(match access {
+                    FileAccess::Stage(mode) => mode,
+                    _ => 0o666,
                 }),
             ))?)
         };
@@ -247,7 +271,7 @@ impl Directory {
             match access {
                 FileAccess::Read => options.read(true),
                 FileAccess::Append { create } => options.read(true).append(true).create(create),
-                FileAccess::Stage => options.write(true).create_new(true),
+                FileAccess::Stage(_mode) => options.write(true).create_new(true),
             };
             #[cfg(windows)]
             {
@@ -261,6 +285,75 @@ impl Directory {
             Kind::Symlink => Err(link_error(logical)),
             _ => Err("Path must be a file.".into()),
         }
+    }
+
+    pub fn read_regular(&self, name: &str) -> std::result::Result<File, String> {
+        self.open_file(name, FileAccess::Read, name)
+            .map_err(|error| error.0)
+    }
+
+    pub fn write_regular(
+        &self,
+        name: &str,
+        bytes: &[u8],
+        mode: Option<u32>,
+    ) -> std::result::Result<(), String> {
+        crate::mutate::write_checkpoint_file(self.clone(), name, bytes, mode)
+            .map_err(|error| error.0)
+    }
+
+    #[cfg(unix)]
+    pub fn publish_backup(&self, name: &str, bytes: &[u8]) -> std::result::Result<(), String> {
+        crate::mutate::publish_checkpoint_backup(self.clone(), name, bytes).map_err(|error| error.0)
+    }
+
+    #[cfg(windows)]
+    pub fn make_file_writable(&self, name: &str) -> io::Result<()> {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        if self.info(name)?.is_none_or(|info| {
+            info.kind != Kind::File || info.mode().is_none_or(|mode| mode & 0o200 != 0)
+        }) {
+            return Ok(());
+        }
+        const FILE_ATTRIBUTES_ACCESS: u32 = 0x0180; // FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES
+        let file = File::options()
+            .access_mode(FILE_ATTRIBUTES_ACCESS)
+            .custom_flags(OPEN_REPARSE_POINT)
+            .open(self.0.path.join(name))?;
+        if metadata_kind(&file.metadata()?) != Kind::File {
+            return Err(ErrorKind::InvalidData.into());
+        }
+        set_file_readonly(&file, false)
+    }
+
+    pub fn lock_file(&self, name: &str) -> std::result::Result<File, String> {
+        let file = self
+            .open_file(name, FileAccess::Append { create: true }, name)
+            .map_err(|error| error.0)?;
+        file.lock().map_err(|error| error.to_string())?;
+        Ok(file)
+    }
+
+    pub fn set_directory_mode(&self, name: &str, mode: u32) -> io::Result<()> {
+        let child = self.child(name)?;
+        #[cfg(unix)]
+        {
+            sys(fs::fchmod(
+                &child.0.file,
+                Mode::from_raw_mode(mode & 0o7777),
+            ))?;
+            child.sync()?;
+        }
+        #[cfg(windows)]
+        {
+            let mut permissions = child.0._file.metadata()?.permissions();
+            permissions.set_readonly(mode & 0o200 == 0);
+            fs::set_permissions(&child.0.path, permissions)?;
+        }
+        #[cfg(not(any(unix, windows)))]
+        let _ = (child, mode);
+        Ok(())
     }
 
     pub fn create(&self, name: &str) -> io::Result<()> {
@@ -289,7 +382,7 @@ impl Directory {
         }
     }
 
-    pub fn link(&self, name: &str, dest: &Self, target: &str) -> io::Result<()> {
+    pub(crate) fn link(&self, name: &str, dest: &Self, target: &str) -> io::Result<()> {
         #[cfg(unix)]
         return sys(fs::linkat(
             &self.0.file,
@@ -302,7 +395,13 @@ impl Directory {
         fs::hard_link(self.0.path.join(name), dest.0.path.join(target))
     }
 
-    pub fn rename(&self, name: &str, dest: &Self, target: &str, replace: bool) -> io::Result<()> {
+    pub(crate) fn rename(
+        &self,
+        name: &str,
+        dest: &Self,
+        target: &str,
+        replace: bool,
+    ) -> io::Result<()> {
         #[cfg(unix)]
         {
             if !replace {
@@ -341,7 +440,7 @@ impl Directory {
         }
     }
 
-    pub fn same_entry(&self, name: &str, dest: &Self, target: &str) -> io::Result<bool> {
+    pub(crate) fn same_entry(&self, name: &str, dest: &Self, target: &str) -> io::Result<bool> {
         #[cfg(unix)]
         return Ok(self
             .info(name)?
@@ -362,12 +461,22 @@ impl Directory {
 pub(crate) enum FileAccess {
     Read,
     Append { create: bool },
-    Stage,
+    Stage(u32),
 }
 
 #[cfg(unix)]
 fn sys<T>(result: rustix::io::Result<T>) -> io::Result<T> {
     result.map_err(io::Error::from)
+}
+
+#[cfg(windows)]
+pub(crate) fn set_file_readonly(file: &File, readonly: bool) -> io::Result<()> {
+    let mut permissions = file.metadata()?.permissions();
+    if permissions.readonly() != readonly {
+        permissions.set_readonly(readonly);
+        file.set_permissions(permissions)?;
+    }
+    Ok(())
 }
 
 #[cfg(windows)]

@@ -24,4 +24,5 @@ vesicle-session = { path = "../session" }
 vesicle-attachments = { path = "../attachments" }
 vesicle-config = { path = "../config" }
 vesicle-harness = { path = "../harness" }
+vesicle-checkpoints = { path = "../checkpoints" }
 vesicle-tools = { path = "../tools" }

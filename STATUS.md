@@ -14,6 +14,8 @@ A separate, non-published Cargo workspace provides `vesicle-rust-dev`. Its `sess
 
 The Rust development CLI preflights offline Harness migrations, verifies all transcript attachments, and previews a Skill catalog re-freeze. Confirmed migration publishes a byte-exact archive before rebinding the live JSONL under the shared append lock. Rollback verifies the archived bytes and refuses newer session records or existing protected paths. The Linux and native Windows smoke reads the migrated transcript in TypeScript and covers six failure lanes.
 
+The Rust development CLI captures guarded mutations when `tool exec` receives `--session SESSION_ID --message-id UUID`. The `session` commands `rewind-points`, `rewind --mode <conversation|code|both>`, `candidate-preview`, `candidate-switch`, `fork-baseline`, `init-checkpoint`, and `taint-checkpoint` use the TypeScript checkpoint and version-2 manifest formats. Candidate switching verifies required backups before mutating files and commits selection only if the session head still matches. The CI matrix checks partial-restore recovery and corpus interoperability on Linux and native Windows.
+
 The Rust development CLI also exercises [candidate recovery on a separate legacy fixture copy](./docs/dev/RUST_DEVELOPMENT.md#candidate-recovery-fixture), including a staged interruption and retry.
 
 The native [`assets verify-inventory`](./docs/dev/RUST_DEVELOPMENT.md#harness-inventory) command checks the exact bundled or extracted Harness file inventory, manifest binding references, and SHA-256 values. It reports pack identity and inventory integrity.

@@ -269,3 +269,26 @@ fn ancestor_changes_cannot_redirect_a_mutation_after_capture() {
         "outside"
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn backup_publication_stays_in_the_verified_directory_after_rename() {
+    use std::os::unix::fs::symlink;
+    use vesicle_tools::guarded_fs::Directory;
+
+    let project = tempfile::tempdir().unwrap();
+    let original = project.path().join("backups");
+    let moved = project.path().join("moved");
+    let redirected = project.path().join("redirected");
+    fs::create_dir(&original).unwrap();
+    fs::create_dir(&redirected).unwrap();
+    let directory = Directory::open(&original).unwrap();
+    fs::rename(&original, &moved).unwrap();
+    symlink(&redirected, &original).unwrap();
+
+    directory.publish_backup("digest", b"captured").unwrap();
+    directory.publish_backup("digest", b"collision").unwrap();
+    assert_eq!(fs::read(moved.join("digest")).unwrap(), b"captured");
+    assert_eq!(fs::read_dir(moved).unwrap().count(), 1);
+    assert!(fs::read_dir(redirected).unwrap().next().is_none());
+}

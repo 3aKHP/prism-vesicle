@@ -71,6 +71,37 @@ impl SessionStore {
         self.append_one(Parent::Explicit(parent), record)
     }
 
+    /// Compare the physical head and publish all explicit-parent records as
+    /// one replacement under the append lock.
+    pub fn append_at_parents_if_head(
+        &self,
+        expected_head: &str,
+        records: Vec<(&str, Value)>,
+    ) -> Result<Vec<Value>, SessionError> {
+        let (parents, records): (Vec<_>, Vec<_>) = records.into_iter().unzip();
+        self.append_with(
+            Parent::ExplicitBatch {
+                expected_head,
+                parents: &parents,
+            },
+            records,
+        )
+    }
+
+    /// Check the physical head while holding the append lock through one
+    /// operation. The callback must not append to this session.
+    pub fn with_expected_head<T>(
+        &self,
+        expected: &str,
+        operation: impl FnOnce() -> Result<T, SessionError>,
+    ) -> Result<T, SessionError> {
+        let directory = Directory::open(&self.root, false)?;
+        let _lock = SessionLock::acquire(&directory, format!("{}.jsonl.lock", self.session_id))?;
+        let records = store::load_records(&directory, &self.session_id)?;
+        require_head(Some(expected), head(&records))?;
+        operation()
+    }
+
     pub fn append_if_head(
         &self,
         expected_head: Option<&str>,
@@ -133,6 +164,10 @@ impl SessionStore {
             None => String::new(),
         };
         let records = store::parse_session(&text, &self.session_id)?;
+        let explicit_parents = match parent {
+            Parent::ExplicitBatch { parents, .. } => Some(parents),
+            _ => None,
+        };
         let parent = parent.resolve(&records)?;
         if archived_source.is_some_and(|source| source != text) {
             return Err(SessionError::new(
@@ -140,8 +175,15 @@ impl SessionStore {
                 "Session bytes changed while preparing the migration.",
             ));
         }
-        let (appended, bytes) = prepare_append(&self.session_id, &records, parent, inputs, &text)?;
-        if archived_source.is_some() {
+        let (appended, bytes) = prepare_append(
+            &self.session_id,
+            &records,
+            parent,
+            explicit_parents,
+            inputs,
+            &text,
+        )?;
+        if archived_source.is_some() || explicit_parents.is_some() {
             drop(file);
             StagedFile::write(directory, &[text.as_bytes(), &bytes])?.replace(&name)?;
             return Ok(appended);
@@ -178,6 +220,10 @@ pub(crate) fn head(records: &[Value]) -> Option<&str> {
 pub(crate) enum Parent<'a> {
     Tail,
     Explicit(Option<&'a str>),
+    ExplicitBatch {
+        expected_head: &'a str,
+        parents: &'a [&'a str],
+    },
     Compare(Option<&'a str>),
 }
 
@@ -186,15 +232,10 @@ impl<'a> Parent<'a> {
         let actual = head(records);
         match self {
             Self::Tail => Ok(actual),
-            Self::Compare(expected) if actual == expected => Ok(actual),
-            Self::Compare(expected) => Err(SessionError::new(
-                "session.head_changed",
-                format!(
-                    "Session head changed while preparing the append (expected {}, found {}).",
-                    expected.unwrap_or("empty"),
-                    actual.unwrap_or("empty")
-                ),
-            )),
+            Self::Compare(expected) => {
+                require_head(expected, actual)?;
+                Ok(actual)
+            }
             Self::Explicit(Some(parent)) => {
                 records::validate_ancestry(records, Some(parent)).map_err(|error| {
                     if error.code == "session.head_not_found" {
@@ -209,14 +250,39 @@ impl<'a> Parent<'a> {
                 Ok(Some(parent))
             }
             Self::Explicit(None) => Ok(None),
+            Self::ExplicitBatch {
+                expected_head,
+                parents,
+            } => {
+                require_head(Some(expected_head), actual)?;
+                for parent in parents {
+                    Self::Explicit(Some(parent)).resolve(records)?;
+                }
+                Ok(None)
+            }
         }
     }
+}
+
+fn require_head(expected: Option<&str>, actual: Option<&str>) -> Result<(), SessionError> {
+    if expected != actual {
+        return Err(SessionError::new(
+            "session.head_changed",
+            format!(
+                "Session head changed while preparing the append (expected {}, found {}).",
+                expected.unwrap_or("empty"),
+                actual.unwrap_or("empty"),
+            ),
+        ));
+    }
+    Ok(())
 }
 
 fn prepare_append(
     session_id: &str,
     records: &[Value],
     parent: Option<&str>,
+    explicit_parents: Option<&[&str]>,
     inputs: Vec<Value>,
     existing_text: &str,
 ) -> Result<(Vec<Value>, Vec<u8>), SessionError> {
@@ -230,7 +296,10 @@ fn prepare_append(
     if !existing_text.is_empty() && !existing_text.ends_with('\n') {
         bytes.push(b'\n');
     }
-    for mut record in inputs {
+    for (index, mut record) in inputs.into_iter().enumerate() {
+        if let Some(parents) = explicit_parents {
+            parent = json!(parents[index]);
+        }
         validate_resume_payloads(&record, parent.as_str(), head(records))?;
         let fields = record.as_object_mut().ok_or_else(|| {
             SessionError::new(

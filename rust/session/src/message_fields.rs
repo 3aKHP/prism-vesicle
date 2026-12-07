@@ -76,7 +76,8 @@ pub(crate) fn tool_call(value: &Value, sanitize: bool) -> Option<Value> {
     Some(json!({"id": id, "name": name, "arguments": arguments}))
 }
 
-pub(crate) fn images(value: &Value) -> Option<Value> {
+/// Parse durable image metadata, dropping any inline image bytes.
+pub fn images(value: &Value) -> Option<Value> {
     let images: Vec<_> = array(value)
         .iter()
         .filter(|entry| valid_image_fields(entry))

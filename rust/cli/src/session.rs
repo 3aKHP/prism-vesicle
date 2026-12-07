@@ -7,6 +7,7 @@ use vesicle_session::{
     candidate_post_states, list_sessions, load_session_records, load_session_snapshot,
     parse_session_json, rollback_session_migration,
 };
+use vesicle_tools::roots::is_writable_project_path;
 
 pub(crate) fn run(args: &[OsString]) -> Result<Value, SessionError> {
     match args {
@@ -20,7 +21,7 @@ pub(crate) fn run(args: &[OsString]) -> Result<Value, SessionError> {
             let records = load_session_records(Path::new(root), string(id)?)?;
             Ok(json!({
                 "candidateTree": build_candidate_tree(&records)?,
-                "candidateBundles": candidate_post_states(&records)
+                "candidateBundles": candidate_post_states(&records, is_writable_project_path)
             }))
         }
         [action, root, id, flags @ ..] if action == "snapshot" => {
@@ -49,6 +50,9 @@ pub(crate) fn run(args: &[OsString]) -> Result<Value, SessionError> {
                 return Err(usage());
             }
             rollback_session_migration(Path::new(root), string(id)?, string(archive)?, &paths)
+        }
+        [action, root, id, args @ ..] => {
+            crate::checkpoints::run(string(action)?, Path::new(root), string(id)?, args)
         }
         _ => Err(usage()),
     }

@@ -9,8 +9,10 @@ publish.workspace = true
 [dependencies]
 chrono.workspace = true
 getrandom.workspace = true
+indexmap.workspace = true
 vesicle-attachments = { path = "../attachments" }
 serde_json.workspace = true
+serde.workspace = true
 sha2.workspace = true
 
 [dev-dependencies]

@@ -91,6 +91,9 @@ jobs:
 
   rust:
     name: Rust native checks (${{ matrix.os }})
+    env:
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+      CARGO_PROFILE_TEST_DEBUG: line-tables-only
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     strategy:
@@ -149,6 +152,10 @@ jobs:
         if: steps.rust.outputs.enabled == 'true'
         timeout-minutes: 3
         run: bun scripts/smoke/migration/rust-file-tools.ts
+      - name: Compare Rust checkpoints, candidate switching, and rewind with TS
+        if: steps.rust.outputs.enabled == 'true'
+        timeout-minutes: 3
+        run: bun scripts/smoke/migration/rust-checkpoints-rewind.ts
       - name: Verify attachment integrity and native path rejection
         if: steps.rust.outputs.enabled == 'true'
         timeout-minutes: 2

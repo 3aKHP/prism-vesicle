@@ -25,13 +25,25 @@ pub struct SnapshotOptions<'a> {
     pub synthesize_dangling_tool_results: bool,
 }
 
+/// Resolve a head to its normalized ancestor records without projecting provider history.
+pub fn active_session_branch<'a>(
+    records: &'a [Value],
+    head: SnapshotHead<'_>,
+) -> Result<Vec<&'a Value>, SessionError> {
+    Ok(match head {
+        SnapshotHead::Latest => records::branch_refs(records, None)?,
+        SnapshotHead::At(uuid) => records::branch_refs(records, Some(uuid))?,
+        SnapshotHead::Empty => Vec::new(),
+    })
+}
+
 pub fn load_session_records(root: &Path, session_id: &str) -> Result<Vec<Value>, SessionError> {
     paths::validate_id(session_id)?;
     let directory = paths::Directory::open(root, false)?;
     load_records(&directory, session_id)
 }
 
-fn load_records(
+pub(crate) fn load_records(
     directory: &paths::Directory,
     session_id: &str,
 ) -> Result<Vec<Value>, SessionError> {

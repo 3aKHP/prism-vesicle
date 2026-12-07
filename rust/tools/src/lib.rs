@@ -11,6 +11,13 @@ pub mod roots;
 pub use definitions::schemas;
 pub use mutate::PreMutationHook;
 
+/// Filesystem primitives shared with host checkpoint operations. Names passed
+/// to a directory handle must be validated single path components.
+pub mod guarded_fs {
+    pub use crate::path_policy::directory::{Directory, EntryInfo, Kind};
+    pub use crate::path_policy::valid_native_component;
+}
+
 use std::path::Path;
 
 use definitions::Tool;
