@@ -5,7 +5,7 @@ use vesicle_attachments::materialize_message_images;
 use vesicle_session::{
     SessionError, SessionStore, SnapshotHead, SnapshotOptions, build_candidate_tree,
     candidate_post_states, list_sessions, load_session_records, load_session_snapshot,
-    parse_session_json,
+    parse_session_json, rollback_session_migration,
 };
 
 pub(crate) fn run(args: &[OsString]) -> Result<Value, SessionError> {
@@ -28,6 +28,27 @@ pub(crate) fn run(args: &[OsString]) -> Result<Value, SessionError> {
         }
         [action, root, id, flags @ ..] if action == "append" => {
             append(Path::new(root), string(id)?, flags)
+        }
+        [action, root, id] if action == "migrate-preflight" => {
+            Ok(crate::migration::preflight(Path::new(root), string(id)?))
+        }
+        [action, root, id, flags @ ..] if action == "migrate" => {
+            crate::migration::commit(Path::new(root), string(id)?, flags)
+        }
+        [action, root, id, archive, flags @ ..] if action == "migrate-rollback" => {
+            let mut paths = Vec::new();
+            let mut flags = flags;
+            while let [flag, path, rest @ ..] = flags {
+                if flag != "--protect-path" {
+                    return Err(usage());
+                }
+                paths.push(string(path)?);
+                flags = rest;
+            }
+            if !flags.is_empty() {
+                return Err(usage());
+            }
+            rollback_session_migration(Path::new(root), string(id)?, string(archive)?, &paths)
         }
         _ => Err(usage()),
     }
@@ -103,14 +124,14 @@ fn append(root: &Path, id: &str, mut flags: &[OsString]) -> Result<Value, Sessio
     }
 }
 
-fn string(value: &OsString) -> Result<&str, SessionError> {
+pub(super) fn string(value: &OsString) -> Result<&str, SessionError> {
     value
         .to_str()
         .filter(|value| !value.is_empty())
         .ok_or_else(usage)
 }
 
-fn usage() -> SessionError {
+pub(super) fn usage() -> SessionError {
     SessionError::new(
         "session.invalid_arguments",
         "Invalid session arguments. See --help for available commands.",

@@ -6,7 +6,7 @@ use std::{
     path::Path,
 };
 
-use serde_json::Value;
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use vesicle_harness::{AssetStack, read_regular};
 
@@ -16,11 +16,13 @@ const CATALOG_BUDGET: usize = 8 * 1024;
 const SCOPES: [&str; 5] = ["host", "harness", "installed", "user", "project"];
 
 #[derive(Default)]
-pub(super) struct Catalog {
+pub(crate) struct Catalog {
     pub block: String,
     pub count: usize,
     digest: String,
     omitted: usize,
+    diagnostics: usize,
+    entries: Vec<Entry>,
 }
 
 struct Entry {
@@ -31,6 +33,26 @@ struct Entry {
 }
 
 impl Catalog {
+    pub(crate) fn snapshot(&self) -> Value {
+        let hash = if self.digest.is_empty() {
+            super::hex_sha256(Sha256::digest([]))
+        } else {
+            self.digest.clone()
+        };
+        let entries: Vec<_> = self
+            .entries
+            .iter()
+            .map(|entry| {
+                json!({
+                    "name": entry.name, "scope": SCOPES[entry.scope], "bodySha256": entry.sha256,
+                })
+            })
+            .collect();
+        json!({
+            "catalogHash": hash, "entries": entries, "omittedCount": self.omitted, "diagnosticsCount": self.diagnostics,
+        })
+    }
+
     pub fn shape(&self) -> String {
         if self.count == 0 {
             return "Skill catalog: (none)\n".into();
@@ -52,12 +74,13 @@ impl Catalog {
     }
 }
 
-pub(super) fn resolve(
+pub(crate) fn resolve(
     engine: &str,
     assets: &AssetStack<'_>,
     project: &Path,
     user: &Path,
     bundle: &Path,
+    context_window: Option<f64>,
 ) -> Catalog {
     if engine == "stage" {
         return Catalog::default();
@@ -65,45 +88,76 @@ pub(super) fn resolve(
     let host = env::var_os("VESICLE_HOST_ASSETS_DIR")
         .map_or_else(|| bundle.join("host-assets"), std::path::PathBuf::from);
     let mut entries = BTreeMap::new();
-    scan(&host.join("skills"), 0, &mut entries);
+    let mut discovered = BTreeSet::new();
+    let mut diagnostics = 0;
+    scan(
+        &host.join("skills"),
+        0,
+        &mut entries,
+        &mut discovered,
+        &mut diagnostics,
+    );
     if let Ok(files) = assets.effective_files("assets/skills") {
-        for logical in files.into_iter().take(MAX_CANDIDATES) {
-            let Some(name) = logical
-                .strip_prefix("assets/skills/")
-                .and_then(|path| path.strip_suffix("/SKILL.md"))
-                .filter(|name| skill_name(name))
-            else {
-                continue;
-            };
-            entries.remove(name);
-            if let Ok(asset) = assets.read_bounded(&logical, PROGRAM_LIMIT)
-                && let Some(entry) = parse(name, &asset.content, 1)
-            {
-                entries.insert(name.into(), entry);
-            }
-        }
+        let candidates = files
+            .into_iter()
+            .filter_map(|logical| {
+                let name = logical
+                    .strip_prefix("assets/skills/")?
+                    .strip_suffix("/SKILL.md")
+                    .filter(|name| skill_name(name))?
+                    .to_owned();
+                Some((name, logical))
+            })
+            .collect();
+        merge_candidates(
+            candidates,
+            &mut entries,
+            &mut discovered,
+            &mut diagnostics,
+            |name, logical| {
+                let asset = assets.read_bounded(&logical, PROGRAM_LIMIT).ok()?;
+                parse(name, &asset.content, 1)
+            },
+        );
     }
-    scan(&user.join("skills"), 3, &mut entries);
+    scan(
+        &user.join("skills"),
+        3,
+        &mut entries,
+        &mut discovered,
+        &mut diagnostics,
+    );
     let agents = project.join(".agents");
     if direct_directory(&agents) {
-        scan(&agents.join("skills"), 4, &mut entries);
+        scan(
+            &agents.join("skills"),
+            4,
+            &mut entries,
+            &mut discovered,
+            &mut diagnostics,
+        );
     }
-    installed(user, &mut entries);
+    installed(user, &mut entries, &mut diagnostics);
     let user_disabled = disabled(&user.join("skills/.disabled"));
     let project_disabled = disabled(&project.join(".vesicle/disabled-skills"));
-    entries.retain(|name, entry| match entry.scope {
-        0 | 3 => user_disabled
-            .as_ref()
-            .is_some_and(|disabled| !disabled.contains(name)),
-        4 => project_disabled
-            .as_ref()
-            .is_some_and(|disabled| !disabled.contains(name)),
-        _ => true,
+    entries.retain(|name, entry| {
+        let disabled = match entry.scope {
+            0 | 3 => user_disabled.contains(name),
+            4 => project_disabled.contains(name),
+            _ => return true,
+        };
+        diagnostics += usize::from(disabled);
+        !disabled
     });
+    let budget = context_window
+        .filter(|window| *window > 0.0)
+        .map_or(CATALOG_BUDGET, |window| {
+            ((window * 0.02).floor().max(1.0) * 2.0) as usize
+        });
     let mut entries: Vec<_> = entries.into_values().collect();
     let original = entries.len();
     for max in [160, 80] {
-        if entries.iter().map(entry_bytes).sum::<usize>() <= CATALOG_BUDGET {
+        if entries.iter().map(entry_bytes).sum::<usize>() <= budget {
             break;
         }
         entries.iter_mut().for_each(|entry| {
@@ -113,7 +167,7 @@ pub(super) fn resolve(
             }
         });
     }
-    while entries.len() > 1 && entries.iter().map(entry_bytes).sum::<usize>() > CATALOG_BUDGET {
+    while entries.len() > 1 && entries.iter().map(entry_bytes).sum::<usize>() > budget {
         let index = entries
             .iter()
             .enumerate()
@@ -123,7 +177,10 @@ pub(super) fn resolve(
         entries.remove(index);
     }
     if entries.is_empty() {
-        return Catalog::default();
+        return Catalog {
+            diagnostics,
+            ..Catalog::default()
+        };
     }
     let payload = entries
         .iter()
@@ -154,49 +211,87 @@ pub(super) fn resolve(
         count: entries.len(),
         digest,
         omitted,
+        diagnostics: diagnostics + usize::from(omitted > 0),
+        entries,
     }
 }
 
-fn scan(root: &Path, scope: usize, entries: &mut BTreeMap<String, Entry>) {
+fn scan(
+    root: &Path,
+    scope: usize,
+    entries: &mut BTreeMap<String, Entry>,
+    discovered: &mut BTreeSet<String>,
+    diagnostics: &mut usize,
+) {
     if !direct_directory(root) {
         return;
     }
-    if let Ok(files) = fs::read_dir(root) {
-        for file in files.take(MAX_CANDIDATES).flatten() {
-            let Ok(name) = file.file_name().into_string() else {
-                continue;
-            };
+    let Ok(files) = fs::read_dir(root) else {
+        return;
+    };
+    let candidates = files
+        .flatten()
+        .filter_map(|file| {
+            let name = file.file_name().into_string().ok()?;
             let root = file.path();
-            if !skill_name(&name)
-                || !direct_directory(&root)
-                || !fs::symlink_metadata(root.join("SKILL.md"))
-                    .is_ok_and(|metadata| metadata.is_file() && !metadata.file_type().is_symlink())
-            {
-                continue;
-            }
-            entries.remove(&name);
-            if let Some(entry) = read(&root, &name, scope) {
-                entries.insert(name, entry);
+            (skill_name(&name)
+                && direct_directory(&root)
+                && fs::symlink_metadata(root.join("SKILL.md"))
+                    .is_ok_and(|metadata| metadata.is_file() && !metadata.file_type().is_symlink()))
+            .then_some((name, root))
+        })
+        .collect();
+    merge_candidates(
+        candidates,
+        entries,
+        discovered,
+        diagnostics,
+        |name, path| read(&path, name, scope),
+    );
+}
+
+fn merge_candidates<P>(
+    mut candidates: Vec<(String, P)>,
+    entries: &mut BTreeMap<String, Entry>,
+    discovered: &mut BTreeSet<String>,
+    diagnostics: &mut usize,
+    mut read: impl FnMut(&str, P) -> Option<Entry>,
+) {
+    candidates.sort_unstable_by(|(left, _), (right, _)| left.cmp(right));
+    let mut kept = 0;
+    for (name, source) in candidates {
+        *diagnostics += usize::from(!discovered.insert(name.clone()));
+        entries.remove(&name);
+        if let Some(entry) = read(&name, source) {
+            entries.insert(name, entry);
+            kept += 1;
+            if kept == MAX_CANDIDATES {
+                break;
             }
         }
     }
 }
 
-fn installed(user: &Path, entries: &mut BTreeMap<String, Entry>) {
+fn installed(user: &Path, entries: &mut BTreeMap<String, Entry>, diagnostics: &mut usize) {
     let root = user.join("skill-store");
     if !direct_directory(&root) {
         return;
     }
-    let Ok(bytes) = read_regular(&root.join("index.json"), 512 * 1024) else {
+    let index = root.join("index.json");
+    let Ok(bytes) = read_regular(&index, 512 * 1024) else {
+        *diagnostics += usize::from(index.exists());
         return;
     };
     let Ok(document) = serde_json::from_slice::<Value>(&bytes) else {
+        *diagnostics += 1;
         return;
     };
     if document["schema"] != "prism-vesicle-skill-store/v1" {
+        *diagnostics += 1;
         return;
     }
     let Some(versions) = document["entries"].as_array() else {
+        *diagnostics += 1;
         return;
     };
     if versions.len() > MAX_CANDIDATES
@@ -207,9 +302,10 @@ fn installed(user: &Path, entries: &mut BTreeMap<String, Entry>) {
                 || !item["installedAt"].is_string()
         })
     {
+        *diagnostics += 1;
         return;
     }
-    for item in versions.iter().take(MAX_CANDIDATES) {
+    for item in versions {
         let (Some(name), Some(version)) = (item["name"].as_str(), item["version"].as_str()) else {
             continue;
         };
@@ -217,11 +313,15 @@ fn installed(user: &Path, entries: &mut BTreeMap<String, Entry>) {
             continue;
         }
         let family = root.join(name);
-        if entries.get(name).is_none_or(|entry| entry.scope < 3)
-            && direct_directory(&family)
+        if direct_directory(&family)
             && let Some(entry) = read(&family.join(version), name, 2)
         {
-            entries.insert(name.into(), entry);
+            *diagnostics += usize::from(entries.contains_key(name));
+            if entries.get(name).is_none_or(|existing| existing.scope < 3) {
+                entries.insert(name.into(), entry);
+            }
+        } else {
+            *diagnostics += 1;
         }
     }
 }
@@ -346,20 +446,16 @@ fn scalar(value: &str) -> Option<String> {
     Some(value.into())
 }
 
-fn disabled(path: &Path) -> Option<BTreeSet<String>> {
-    match fs::symlink_metadata(path) {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Some(BTreeSet::new()),
-        Err(_) => return None,
-        Ok(_) => {}
-    }
-    let text = String::from_utf8(read_regular(path, PROGRAM_LIMIT).ok()?).ok()?;
-    Some(
-        text.lines()
-            .map(str::trim)
-            .filter(|line| !line.is_empty())
-            .map(str::to_owned)
-            .collect(),
-    )
+fn disabled(path: &Path) -> BTreeSet<String> {
+    let Ok(bytes) = read_regular(path, PROGRAM_LIMIT) else {
+        return BTreeSet::new();
+    };
+    String::from_utf8_lossy(&bytes)
+        .split('\n')
+        .map(|line| line.trim_matches(super::prompt_space))
+        .filter(|line| !line.is_empty())
+        .map(str::to_owned)
+        .collect()
 }
 
 fn entry_bytes(entry: &Entry) -> usize {

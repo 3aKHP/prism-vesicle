@@ -14,7 +14,7 @@ use crate::{
     SessionError,
     compact_checkpoint::{self, COMPACT_CHECKPOINT_KIND},
     identity, provider_state, records,
-    session_paths::{self as paths, Directory, FileAccess},
+    session_paths::{self as paths, Directory, FileAccess, StagedFile},
     store::{self, MAX_SESSION_BYTES},
 };
 
@@ -39,7 +39,7 @@ impl SessionStore {
         Ok(store)
     }
 
-    fn at(root: &Path, session_id: &str) -> Result<Self, SessionError> {
+    pub(crate) fn at(root: &Path, session_id: &str) -> Result<Self, SessionError> {
         paths::validate_id(session_id)?;
         Ok(Self {
             root: fs::canonicalize(root).map_err(SessionError::io)?,
@@ -79,6 +79,24 @@ impl SessionStore {
         self.append_one(Parent::Compare(expected_head), record)
     }
 
+    /// Migration uses the same head comparison and record preparation as an ordinary
+    /// CAS append, with an additional exact-source check and atomic publication.
+    pub(crate) fn append_migration_if_head(
+        &self,
+        directory: &Directory,
+        source: &str,
+        expected_head: Option<&str>,
+        input: Value,
+    ) -> Result<Value, SessionError> {
+        let mut appended = self.append_locked(
+            directory,
+            Parent::Compare(expected_head),
+            vec![input],
+            Some(source),
+        )?;
+        Ok(appended.pop().expect("one input record"))
+    }
+
     fn append_one(&self, parent: Parent<'_>, record: Value) -> Result<Value, SessionError> {
         let mut appended = self.append_with(parent, vec![record])?;
         Ok(appended.pop().expect("one input record"))
@@ -93,8 +111,18 @@ impl SessionStore {
             return Ok(Vec::new());
         }
         let directory = Directory::open(&self.root, false)?;
+        self.append_locked(&directory, parent, inputs, None)
+    }
+
+    fn append_locked(
+        &self,
+        directory: &Directory,
+        parent: Parent<'_>,
+        inputs: Vec<Value>,
+        archived_source: Option<&str>,
+    ) -> Result<Vec<Value>, SessionError> {
         let name = format!("{}.jsonl", self.session_id);
-        let _lock = SessionLock::acquire(&directory, format!("{name}.lock"))?;
+        let _lock = SessionLock::acquire(directory, format!("{name}.lock"))?;
         let mut file = match directory.open_file(&name, FileAccess::Update) {
             Ok(file) => Some(file),
             Err(error) if error.code == "session.not_found" => None,
@@ -106,7 +134,18 @@ impl SessionStore {
         };
         let records = store::parse_session(&text, &self.session_id)?;
         let parent = parent.resolve(&records)?;
+        if archived_source.is_some_and(|source| source != text) {
+            return Err(SessionError::new(
+                "session.head_changed",
+                "Session bytes changed while preparing the migration.",
+            ));
+        }
         let (appended, bytes) = prepare_append(&self.session_id, &records, parent, inputs, &text)?;
+        if archived_source.is_some() {
+            drop(file);
+            StagedFile::write(directory, &[text.as_bytes(), &bytes])?.replace(&name)?;
+            return Ok(appended);
+        }
         #[cfg(unix)]
         let created = file.is_none();
         let mut file = match file {
@@ -132,18 +171,18 @@ impl SessionStore {
     }
 }
 
-fn head(records: &[Value]) -> Option<&str> {
+pub(crate) fn head(records: &[Value]) -> Option<&str> {
     records.last().and_then(|record| record["uuid"].as_str())
 }
 
-enum Parent<'a> {
+pub(crate) enum Parent<'a> {
     Tail,
     Explicit(Option<&'a str>),
     Compare(Option<&'a str>),
 }
 
 impl<'a> Parent<'a> {
-    fn resolve(self, records: &'a [Value]) -> Result<Option<&'a str>, SessionError> {
+    pub(crate) fn resolve(self, records: &'a [Value]) -> Result<Option<&'a str>, SessionError> {
         let actual = head(records);
         match self {
             Self::Tail => Ok(actual),
@@ -157,7 +196,7 @@ impl<'a> Parent<'a> {
                 ),
             )),
             Self::Explicit(Some(parent)) => {
-                records::branch(records, Some(parent)).map_err(|error| {
+                records::validate_ancestry(records, Some(parent)).map_err(|error| {
                     if error.code == "session.head_not_found" {
                         SessionError::new(
                             "session.invalid_parent",
@@ -291,15 +330,16 @@ fn validate_images(message: &Value) -> Result<(), SessionError> {
 
 // Use the same create-exclusive protocol as TypeScript so both runtimes
 // serialize the head read and write on the same path.
-struct SessionLock<'a> {
+pub(crate) struct SessionLock<'a> {
     directory: &'a Directory,
     name: String,
     handle: Option<File>,
 }
 
 impl<'a> SessionLock<'a> {
-    fn acquire(directory: &'a Directory, name: String) -> Result<Self, SessionError> {
+    pub(crate) fn acquire(directory: &'a Directory, name: String) -> Result<Self, SessionError> {
         let deadline = Instant::now() + Duration::from_secs(5);
+        let mut contended = false;
         loop {
             match directory.open_file(&name, FileAccess::Lock) {
                 Ok(handle) => {
@@ -309,10 +349,17 @@ impl<'a> SessionLock<'a> {
                         handle: Some(handle),
                     });
                 }
-                Err(error) if error.code == "session.already_exists" => {
-                    #[cfg(unix)]
-                    directory.check_file(&name)?;
+                Err(error)
+                    if error.code == "session.already_exists"
+                        || cfg!(windows) && error.code == "session.permission_denied" =>
+                {
+                    contended = contended
+                        || error.code == "session.already_exists"
+                        || matches!(directory.file_exists(&name), Ok(true));
                     if Instant::now() >= deadline {
+                        if !contended {
+                            return Err(error);
+                        }
                         return Err(SessionError::new(
                             "session.lock_timeout",
                             format!(
@@ -320,6 +367,8 @@ impl<'a> SessionLock<'a> {
                             ),
                         ));
                     }
+                    #[cfg(unix)]
+                    directory.check_file(&name)?;
                     thread::sleep(Duration::from_millis(10));
                 }
                 Err(error) => return Err(error),
@@ -336,7 +385,7 @@ impl Drop for SessionLock<'_> {
     }
 }
 
-fn new_uuid() -> Result<String, SessionError> {
+pub(crate) fn new_uuid() -> Result<String, SessionError> {
     let mut bytes = [0; 16];
     getrandom::fill(&mut bytes)
         .map_err(|error| SessionError::new("session.random_failed", error.to_string()))?;

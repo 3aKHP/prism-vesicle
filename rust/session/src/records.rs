@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use serde_json::{Value, json};
 
@@ -28,19 +28,10 @@ pub(super) fn parse(input: &str, scope: Scope) -> Result<Vec<Value>, InspectErro
             .is_empty()
         })
         .map(|(line, text)| {
-            let value = crate::json::parse(text, 0)
-                .or_else(|error| {
-                    if matches!(scope, Scope::Full)
-                        && let Some(repaired) = replace_lone_surrogates(text)
-                    {
-                        return crate::json::parse(&repaired, 0);
-                    }
-                    Err(error)
-                })
-                .map_err(|mut error| {
-                    error.line = Some(line + 1);
-                    error
-                })?;
+            let value = parse_line(text, scope).map_err(|mut error| {
+                error.line = Some(line + 1);
+                error
+            })?;
             Ok((line, value))
         });
     // TypeScript parses all JSON lines before normalizing records. Preserve
@@ -89,6 +80,17 @@ pub(super) fn parse(input: &str, scope: Scope) -> Result<Vec<Value>, InspectErro
         return Err(InspectError::new("session.empty"));
     }
     Ok(records)
+}
+
+pub(super) fn parse_line(text: &str, scope: Scope) -> Result<Value, InspectError> {
+    crate::json::parse(text, 0).or_else(|error| {
+        if matches!(scope, Scope::Full)
+            && let Some(repaired) = replace_lone_surrogates(text)
+        {
+            return crate::json::parse(&repaired, 0);
+        }
+        Err(error)
+    })
 }
 
 // JSON.stringify can emit a lone surrogate after truncating a UTF-16 string.
@@ -288,26 +290,40 @@ fn validate_selection(
 }
 
 pub(super) fn branch(records: &[Value], head: Option<&str>) -> Result<Vec<Value>, InspectError> {
+    let mut selected = Vec::new();
+    walk_ancestry(records, head, |record| selected.push(record.clone()))?;
+    selected.reverse();
+    Ok(selected)
+}
+
+pub(super) fn validate_ancestry(records: &[Value], head: Option<&str>) -> Result<(), InspectError> {
+    walk_ancestry(records, head, |_| {})
+}
+
+fn walk_ancestry(
+    records: &[Value],
+    head: Option<&str>,
+    mut visit: impl FnMut(&Value),
+) -> Result<(), InspectError> {
     let by_id: HashMap<&str, &Value> = records
         .iter()
         .map(|record| (record["uuid"].as_str().expect("normalized UUID"), record))
         .collect();
     let mut cursor = head.or_else(|| records.last().and_then(|record| record["uuid"].as_str()));
-    let mut selected = Vec::new();
+    let mut visited = HashSet::new();
     while let Some(uuid) = cursor {
-        if selected.len() == records.len() && !selected.is_empty() {
-            return Err(InspectError::new("session.parent_cycle"));
-        }
         let record = by_id.get(uuid).ok_or_else(|| {
-            InspectError::new(if selected.is_empty() {
+            InspectError::new(if visited.is_empty() {
                 "session.head_not_found"
             } else {
                 "session.invalid_parent"
             })
         })?;
-        selected.push((*record).clone());
+        if !visited.insert(uuid) {
+            return Err(InspectError::new("session.parent_cycle"));
+        }
+        visit(record);
         cursor = record["parentUuid"].as_str();
     }
-    selected.reverse();
-    Ok(selected)
+    Ok(())
 }

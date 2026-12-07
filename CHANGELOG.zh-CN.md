@@ -10,6 +10,8 @@
 
 ### 新增
 
+- **Rust Harness 会话迁移。** Rust 开发 CLI 新增离线 `session migrate-preflight`、经确认后逐字节归档并在锁内原子重绑定的 `session migrate`，以及支持 Rust 和 TypeScript 归档并检查较新记录和受保护路径的 `session migrate-rollback`。Linux 和原生 Windows 冒烟验证 TypeScript 回放、Skill 目录重新冻结和全部六条迁移故障场景。
+
 - **Rust 会话持久化与投影。** 开发 CLI 支持列出会话、投影完整快照与候选树、验证图片物化，以及按指定分支或使用原子头部校验追加 JSONL 记录。迁移冒烟测试在合成语料中对比 Rust 和 TypeScript 的会话快照、待处理交互、候选文件状态和附件哈希。
 
 - **Rust CLI 诊断。** 开发 CLI 新增离线 `doctor`、本地提示词组合与结构检查，以及有界的 OpenAI 兼容模型发现。

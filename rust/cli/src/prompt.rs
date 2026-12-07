@@ -9,8 +9,9 @@ use vesicle_session::InspectError;
 
 use crate::doctor::{config_error, error};
 
-mod catalog;
+pub(super) mod catalog;
 mod instructions;
+pub(super) use instructions::resolve as resolve_instructions;
 mod project_state;
 
 const PROMPT_LIMIT: usize = 4 * 1024 * 1024;
@@ -48,47 +49,9 @@ pub(super) fn run(args: &[OsString]) -> Result<String, InspectError> {
     let bundle = bundled_root().map_err(error)?;
     let selected = load_selection(&project, user, &bundle).map_err(error)?;
     let stack = AssetStack::new(&selected, &project, user, &bundle);
-    let profile = stack
-        .read_bounded(
-            &format!("assets/engines/{engine}.profile.yaml"),
-            PROFILE_LIMIT,
-        )
-        .map_err(error)?;
-    let profile = parse_engine_profile(&profile.content, engine).map_err(error)?;
-    if profile.system_prompt.len() > MAX_SECTIONS {
-        return Err(error("prompt.too_many_sections"));
-    }
-    let mut summaries = Vec::new();
-    let mut blocks = Vec::new();
-    let mut bytes = 0;
-    for path in &profile.system_prompt {
-        let resolved = stack
-            .read_bounded(path, PROMPT_LIMIT - bytes)
-            .map_err(|code| {
-                error(if code == "harness.inventory_limit" {
-                    "prompt.too_large"
-                } else {
-                    code
-                })
-            })?;
-        bytes += resolved.content.len();
-        let text =
-            std::str::from_utf8(&resolved.content).map_err(|_| error("prompt.invalid_utf8"))?;
-        let logical = path.replace('\\', "/");
-        summaries.push(format!(
-            "{logical} [{}] ({} chars, {} bytes)",
-            resolved.source.label(),
-            text.chars().count(),
-            text.len()
-        ));
-        let text = text.trim_matches(prompt_space);
-        if !text.is_empty() {
-            blocks.push(text.to_owned());
-        }
-    }
-    let initial = blocks.join("\n\n");
+    let (profile, initial, summaries) = load_engine_prompt(&stack, engine)?;
     let (instructions, instruction_shape) = instructions::resolve(engine, user, &project);
-    let skill_catalog = catalog::resolve(engine, &stack, &project, user, &bundle);
+    let skill_catalog = catalog::resolve(engine, &stack, &project, user, &bundle, None);
     let project_state = if profile
         .default_tools
         .iter()
@@ -109,9 +72,13 @@ pub(super) fn run(args: &[OsString]) -> Result<String, InspectError> {
     let dotenv = Dotenv::load().map_err(config_error)?;
     let tools = tools(
         &profile,
-        &permissions,
-        dotenv.effective_value("TAVILY_API_KEY").is_some(),
-        skill_catalog.count != 0,
+        Some(&permissions),
+        ToolSurface {
+            vision: true,
+            tavily: dotenv.effective_value("TAVILY_API_KEY").is_some(),
+            builtin_search: false,
+            skills: skill_catalog.count != 0,
+        },
     );
     let mut output = if shape {
         String::new()
@@ -162,15 +129,77 @@ pub(super) fn run(args: &[OsString]) -> Result<String, InspectError> {
     Ok(output)
 }
 
-fn tools<'a>(
+pub(super) fn load_engine_prompt(
+    stack: &AssetStack<'_>,
+    engine: &str,
+) -> Result<(EngineProfile, String, Vec<String>), InspectError> {
+    let profile = stack
+        .read_bounded(
+            &format!("assets/engines/{engine}.profile.yaml"),
+            PROFILE_LIMIT,
+        )
+        .map_err(error)?;
+    let profile = parse_engine_profile(&profile.content, engine).map_err(error)?;
+    if profile.system_prompt.len() > MAX_SECTIONS {
+        return Err(error("prompt.too_many_sections"));
+    }
+    let mut summaries = Vec::new();
+    let mut blocks = Vec::new();
+    let mut bytes = 0;
+    for path in &profile.system_prompt {
+        let resolved = stack
+            .read_bounded(path, PROMPT_LIMIT - bytes)
+            .map_err(|code| {
+                error(if code == "harness.inventory_limit" {
+                    "prompt.too_large"
+                } else {
+                    code
+                })
+            })?;
+        bytes += resolved.content.len();
+        let text =
+            std::str::from_utf8(&resolved.content).map_err(|_| error("prompt.invalid_utf8"))?;
+        let logical = path.replace('\\', "/");
+        summaries.push(format!(
+            "{logical} [{}] ({} chars, {} bytes)",
+            resolved.source.label(),
+            text.chars().count(),
+            text.len()
+        ));
+        let text = text.trim_matches(prompt_space);
+        if !text.is_empty() {
+            blocks.push(text.to_owned());
+        }
+    }
+    Ok((profile, blocks.join("\n\n"), summaries))
+}
+
+pub(super) const AGENT_TOOLS: [&str; 5] = [
+    "spawn_agent",
+    "list_agents",
+    "send_message",
+    "interrupt_agent",
+    "wait_agent",
+];
+
+pub(super) struct ToolSurface {
+    pub vision: bool,
+    pub tavily: bool,
+    pub builtin_search: bool,
+    pub skills: bool,
+}
+
+pub(super) fn tools<'a>(
     profile: &'a EngineProfile,
-    permissions: &PermissionSettings,
-    tavily: bool,
-    skills: bool,
+    permissions: Option<&PermissionSettings>,
+    surface: ToolSurface,
 ) -> Vec<&'a str> {
     if profile.id == "stage" {
         return Vec::new();
     }
+    let shell = permissions.is_some_and(|permissions| permissions.shell_exec);
+    let shell_exec =
+        permissions.is_some_and(|permissions| permissions.shell_exec && permissions.available);
     let mut seen = BTreeSet::new();
     let mut names = Vec::new();
     let mut push = |name: &'a str| {
@@ -187,9 +216,11 @@ fn tools<'a>(
             | "activate_skill"
             | "read_skill_resource"
             | "run_skill_script" => true,
-            "shell_exec" => !permissions.shell_exec || !permissions.available,
-            "shell_output" | "shell_stop" => !permissions.shell_exec,
-            "web_search" | "web_fetch" | "web_map" | "web_crawl" | "web_research" => !tavily,
+            "view_image" => !surface.vision,
+            "shell_exec" => !shell_exec,
+            "shell_output" | "shell_stop" => !shell,
+            "web_search" => !surface.tavily || surface.builtin_search,
+            "web_fetch" | "web_map" | "web_crawl" | "web_research" => !surface.tavily,
             _ => false,
         };
         if !skip {
@@ -207,25 +238,19 @@ fn tools<'a>(
     ] {
         push(name);
     }
-    if skills {
+    if surface.skills {
         for name in ["activate_skill", "read_skill_resource", "run_skill_script"] {
             push(name);
         }
     }
-    if permissions.shell_exec {
-        if permissions.available {
+    if shell {
+        if shell_exec {
             push("shell_exec");
         }
         push("shell_output");
         push("shell_stop");
     }
-    for name in [
-        "spawn_agent",
-        "list_agents",
-        "send_message",
-        "interrupt_agent",
-        "wait_agent",
-    ] {
+    for name in AGENT_TOOLS {
         push(name);
     }
     names
@@ -266,7 +291,7 @@ fn prompt_space(character: char) -> bool {
     character == '\u{feff}' || character.is_whitespace() && character != '\u{85}'
 }
 
-fn hex_sha256(hash: impl IntoIterator<Item = u8>) -> String {
+pub(super) fn hex_sha256(hash: impl IntoIterator<Item = u8>) -> String {
     let mut text = String::with_capacity(64);
     for value in hash {
         let _ = write!(text, "{value:02x}");

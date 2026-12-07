@@ -8,6 +8,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ### Added
 
+- **Rust Harness session migration.** The Rust development CLI adds offline `session migrate-preflight`, confirmed `session migrate` with a byte-exact archive and locked atomic rebind, and `session migrate-rollback` for Rust and TypeScript archives with newer-record and protected-path checks. The Linux and native Windows smoke verifies TypeScript replay, Skill catalog re-freeze, and all six migration fault lanes.
+
 - **Rust session persistence and projection.** The development CLI lists sessions, projects full snapshots and candidate trees, verifies image materialization, and appends JSONL with branch and compare-and-swap support. A migration smoke compares snapshots, pending interactions, candidate bundles, and attachment hashes with TypeScript across the synthetic corpus.
 
 - **Rust CLI diagnostics.** The development CLI adds an offline `doctor`, local prompt composition and shape views, and bounded OpenAI-compatible model discovery.
