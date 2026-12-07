@@ -25,8 +25,8 @@ export async function buildProbe(name: "vesicle-mcp-probe" | "vesicle-provider-p
 }
 
 /** The launcher bounds the entire process, including input and SDK cleanup. */
-export async function executeProbe(binary: string, args: string[], input?: string, env?: NodeJS.ProcessEnv) {
-  const child = Bun.spawn([binary, ...args], { stdin: input === undefined ? "ignore" : new Blob([input]), stdout: "pipe", stderr: "pipe", env });
+export async function executeProbe(binary: string, args: string[], input?: string, env?: NodeJS.ProcessEnv, cwd?: string) {
+  const child = Bun.spawn([binary, ...args], { stdin: input === undefined ? "ignore" : new Blob([input]), stdout: "pipe", stderr: "pipe", env, cwd });
   let timedOut = false;
   const timer = setTimeout(() => { timedOut = true; child.kill("SIGKILL"); }, 45_000);
   try {

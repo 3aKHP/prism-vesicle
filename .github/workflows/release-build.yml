@@ -145,6 +145,10 @@ jobs:
         if: steps.rust.outputs.enabled == 'true'
         timeout-minutes: 3
         run: bun scripts/smoke/migration/rust-migration.ts
+      - name: Verify Rust guarded file tools against TS and the native path boundary
+        if: steps.rust.outputs.enabled == 'true'
+        timeout-minutes: 3
+        run: bun scripts/smoke/migration/rust-file-tools.ts
       - name: Verify attachment integrity and native path rejection
         if: steps.rust.outputs.enabled == 'true'
         timeout-minutes: 2

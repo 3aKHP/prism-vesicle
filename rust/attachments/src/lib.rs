@@ -7,6 +7,8 @@ pub use storage::{MaterializedImage, materialize_message_images, store_attachmen
 
 mod reference;
 
+pub use reference::media_type as detect_media_type;
+
 use std::collections::HashMap;
 use std::fs::{self, File, Metadata};
 use std::io::Read;

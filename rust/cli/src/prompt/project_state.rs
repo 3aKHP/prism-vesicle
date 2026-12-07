@@ -2,14 +2,7 @@ use std::{fmt::Write, fs, io, path::Path};
 
 use vesicle_harness::AssetStack;
 
-const ROOTS: [&str; 6] = [
-    "source_materials",
-    "workspace",
-    "novels",
-    "reports",
-    "test_runs",
-    "tmp",
-];
+use vesicle_tools::roots::MODEL_WRITABLE_ROOTS;
 
 pub(super) fn compose(project: &Path, assets: &AssetStack<'_>) -> String {
     let mut block = "<project_state>\nBounded snapshot captured when this turn or delegated task started. File tools may make it stale; query a path again when current state matters.\nThe model-visible filesystem has these logical roots:\n".to_owned();
@@ -24,7 +17,7 @@ pub(super) fn compose(project: &Path, assets: &AssetStack<'_>) -> String {
         },
     );
     let _ = writeln!(block, "- assets (read-only): {status}");
-    for root in ROOTS {
+    for root in MODEL_WRITABLE_ROOTS {
         let _ = writeln!(block, "- {root}: {}", count(&project.join(root)));
     }
     block.push_str("Use list_directory with path '.' to query this virtual root. The host project root and its infrastructure are not exposed.\nProject-root VESICLE.md and VESICLE.<engine>.md are host-managed Persistent Instructions, not file-tool paths.\n</project_state>");
