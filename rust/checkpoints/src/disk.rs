@@ -308,7 +308,9 @@ fn walk(
     visit(logical, &info)?;
     if info.kind == Kind::Directory {
         let directory = parent.child(name).map_err(io)?;
-        for child in directory.names().map_err(io)? {
+        let mut children = directory.names().map_err(io)?;
+        children.sort();
+        for child in children {
             walk(&directory, &child, &format!("{logical}/{child}"), visit)?;
         }
     }
