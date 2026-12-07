@@ -1,6 +1,6 @@
 use std::{
     fs::{File, Metadata},
-    io::{self, ErrorKind},
+    io::{self, ErrorKind, Read, Write},
     path::Path,
     sync::Arc,
 };
@@ -31,6 +31,7 @@ impl Kind {
     }
 }
 
+#[derive(PartialEq, Eq)]
 pub struct EntryInfo {
     pub kind: Kind,
     pub(crate) bytes: u64,
@@ -42,6 +43,13 @@ pub struct EntryInfo {
 }
 
 impl EntryInfo {
+    pub fn bytes(&self) -> u64 {
+        self.bytes
+    }
+
+    pub fn modified(&self) -> chrono::DateTime<chrono::Utc> {
+        self.modified
+    }
     #[cfg(not(unix))]
     fn from_metadata(info: &Metadata) -> io::Result<Self> {
         let kind = metadata_kind(info);
@@ -292,13 +300,102 @@ impl Directory {
             .map_err(|error| error.0)
     }
 
+    /// Read through a no-follow handle and verify that the entry stayed stable.
+    pub fn read_stable_regular(
+        &self,
+        name: &str,
+    ) -> std::result::Result<(Vec<u8>, EntryInfo), String> {
+        let changed = || format!("{name} changed or is not a regular file.");
+        let before = self
+            .info(name)
+            .map_err(|err| err.to_string())?
+            .filter(|info| info.kind == Kind::File)
+            .ok_or_else(changed)?;
+        #[cfg(windows)]
+        let mut file = {
+            use std::os::windows::fs::OpenOptionsExt;
+            // Deny write and delete sharing while checking and reading the entry.
+            File::options()
+                .read(true)
+                .share_mode(0x0001)
+                .custom_flags(OPEN_REPARSE_POINT)
+                .open(self.0.path.join(name))
+                .map_err(|err| err.to_string())?
+        };
+        #[cfg(not(windows))]
+        let mut file = self.read_regular(name)?;
+        let opened = file.metadata().map_err(|err| err.to_string())?;
+        if metadata_kind(&opened) != Kind::File
+            || opened.len() != before.bytes
+            || opened.modified().ok() != Some(before.modified.into())
+        {
+            return Err(changed());
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if before.identity != Some((opened.dev(), opened.ino())) {
+                return Err(changed());
+            }
+        }
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)
+            .map_err(|err| err.to_string())?;
+        if self.info(name).map_err(|err| err.to_string())?.as_ref() != Some(&before)
+            || bytes.len() as u64 != before.bytes
+        {
+            return Err(changed());
+        }
+        Ok((bytes, before))
+    }
+
+    pub fn create_regular(&self, name: &str, content: &[u8]) -> std::result::Result<(), String> {
+        let mut file = self
+            .open_file(name, FileAccess::Stage(0o644), name)
+            .map_err(|error| error.0)?;
+        if let Err(error) = file.write_all(content).and_then(|()| file.sync_all()) {
+            drop(file);
+            let _ = self.remove(name, false);
+            return Err(error.to_string());
+        }
+        self.sync().map_err(|error| error.to_string())
+    }
+
+    pub fn publish_new_regular(
+        &self,
+        name: &str,
+        bytes: &[u8],
+        mode: u32,
+    ) -> std::result::Result<(), String> {
+        crate::mutate::publish_new_regular(self.clone(), name, bytes, mode).map_err(|error| error.0)
+    }
+
+    pub fn stage_regular(
+        &self,
+        bytes: &[u8],
+        mode: u32,
+    ) -> std::result::Result<crate::guarded_fs::StagedRegular, String> {
+        crate::mutate::Stage::prepared(self.clone(), bytes, Some(mode)).map_err(|err| err.0)
+    }
+
     pub fn write_regular(
         &self,
         name: &str,
         bytes: &[u8],
         mode: Option<u32>,
     ) -> std::result::Result<(), String> {
-        crate::mutate::write_checkpoint_file(self.clone(), name, bytes, mode)
+        crate::mutate::replace_regular(self.clone(), name, bytes, mode, None)
+            .map_err(|error| error.0)
+    }
+
+    pub fn replace_regular_if_unchanged(
+        &self,
+        name: &str,
+        bytes: &[u8],
+        mode: u32,
+        expected: &EntryInfo,
+    ) -> std::result::Result<(), String> {
+        crate::mutate::replace_regular(self.clone(), name, bytes, Some(mode), Some(expected))
             .map_err(|error| error.0)
     }
 
@@ -365,10 +462,17 @@ impl Directory {
     }
 
     pub fn create(&self, name: &str) -> io::Result<()> {
+        self.create_with_mode(name, 0o777)
+    }
+
+    pub fn create_with_mode(&self, name: &str, mode: u32) -> io::Result<()> {
         #[cfg(unix)]
-        return sys(fs::mkdirat(&self.0.file, name, Mode::from_raw_mode(0o777)));
+        return sys(fs::mkdirat(&self.0.file, name, Mode::from_raw_mode(mode)));
         #[cfg(not(unix))]
-        fs::create_dir(self.0.path.join(name))
+        {
+            let _ = mode;
+            fs::create_dir(self.0.path.join(name))
+        }
     }
 
     pub fn remove(&self, name: &str, directory: bool) -> io::Result<()> {

@@ -8,6 +8,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ### Added
 
+- **Rust Persistent Instructions, /init, and artifact validation.** The development CLI resolves and edits scoped instructions with compare-and-swap and previous-state backups, generates project instructions from an offline draft, and lists and previews artifacts through guarded reads. Non-Stage turns refresh active instructions after an update. Profile validators report advisory findings in the session journal and leave the turn complete. Linux and native Windows smoke tests compare the new paths with TypeScript.
+
 - **Rust portable compaction and session titles.** The development CLI segments session histories, installs portable checkpoints, compacts from a selected prompt, and reports context budgets and usage. The offline Agent Loop checks configured budgets before persisting an incoming prompt and before sending provider requests. Session titles support durable claims, cooldown, reset, and manual precedence. Compaction defers when active Skills need reattachment. Linux and native Windows smoke lanes compare replay and budget accounting with TypeScript.
 
 - **Rust bounded process runtime.** The development CLI reports native shell profiles and hashes and runs approved shell plans or structured argv with filtered environments, bounded output, and process-tree cleanup. The real-shell Agent Loop journals process events, checkpoint taint, and replayable background results across continuations. Replay acknowledgments follow the committed assistant response. The CLI also includes a Nushell startup probe. Linux and native Windows smoke lanes verify the native process behavior and TypeScript parity.

@@ -92,6 +92,7 @@ pub fn permission_class_for_tool(name: &str) -> PermissionClass {
         | "shell_output"
         | "read_instructions"
         | "read_skill_resource" => Observe,
+        "update_instructions" => Mutate,
         _ => Mutate,
     }
 }

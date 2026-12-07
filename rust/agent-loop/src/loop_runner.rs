@@ -6,6 +6,10 @@ use vesicle_checkpoints::{
     rewind::is_selectable_user_record,
 };
 use vesicle_compact::{CompactionObservation, estimate_request_tokens, has_pending_interaction};
+use vesicle_instructions::{
+    InstructionEngine, InstructionOperation, InstructionToolEvent, execute_instruction_tool,
+    instruction_tool_definitions, is_instruction_tool,
+};
 use vesicle_permissions::{
     PermissionDecisionSource, PermissionMode, PermissionRuntimeOptions, execution_plan_hash,
     request_for_plan, restore_permission_mode,
@@ -47,6 +51,7 @@ pub(crate) struct Turn {
     pub checkpoint: Option<FileCheckpointManager>,
     pub permission: PermissionRuntimeOptions,
     pub tools: Vec<ToolDefinition>,
+    pub system: crate::turn_prompt::TurnSystem,
     pub(crate) wire_notifications: Vec<(usize, String)>,
     pub(crate) compaction_observation: CompactionObservation,
     last_request_estimate: Option<usize>,
@@ -158,20 +163,23 @@ impl AgentLoop<'_> {
             Value::Null
         };
         self.require_session_identity(&snapshot)?;
-        let mut turn = self.create_turn(store, &id, &snapshot);
-        self.pre_turn_compaction(&mut turn, &snapshot, input)?;
-        require_no_pending(&snapshot)?;
-        turn.round = Some(ExecutionRound::fresh(None)?);
-        if turn.head.is_none() {
+        if head.is_none() {
             for failure in ensure_writable_roots(root) {
                 (self.on_event)(AgentLoopEvent::RootCreationFailed {
                     root: failure.root,
                     message: failure.error.to_string(),
                 });
             }
+        }
+        let mut turn = self.create_turn(store, &id, &snapshot, false);
+        self.pre_turn_compaction(&mut turn, &snapshot, input)?;
+        require_no_pending(&snapshot)?;
+        turn.round = Some(ExecutionRound::fresh(None)?);
+        if turn.head.is_none() {
             turn.append_record(self.header(&turn))?;
         }
         let user = turn.append("user", input, self.model_metadata())?;
+        self.prompt_cache.0.remove(&id);
         let result = (|| {
             turn.checkpoint = self.checkpoint(&turn.id, uuid(&user))?;
             turn.initialize_checkpoint(root)?;
@@ -186,7 +194,13 @@ impl AgentLoop<'_> {
         result
     }
 
-    pub(crate) fn create_turn(&mut self, store: SessionStore, id: &str, snapshot: &Value) -> Turn {
+    pub(crate) fn create_turn(
+        &mut self,
+        store: SessionStore,
+        id: &str,
+        snapshot: &Value,
+        continuing: bool,
+    ) -> Turn {
         let mut permission = self.options.permission.clone();
         let recorded: Option<PermissionMode> =
             serde_json::from_value(snapshot["permissionMode"].clone()).ok();
@@ -203,17 +217,26 @@ impl AgentLoop<'_> {
                 downgraded_from_yolo,
             });
         }
-        let tools = self
+        let engine = InstructionEngine::active(self.options.engine);
+        let mut tools: Vec<_> = self
             .options
             .tools
             .iter()
             .filter(|tool| {
-                tool.name() != "shell_exec"
-                    || permission.shell_exec_enabled
-                    || permission.dangerously_skip_permissions
+                !is_instruction_tool(tool.name())
+                    && (tool.name() != "shell_exec"
+                        || permission.shell_exec_enabled
+                        || permission.dangerously_skip_permissions)
             })
             .cloned()
             .collect();
+        if engine.is_some_and(|engine| engine != InstructionEngine::Stage) {
+            let definitions: Vec<ToolDefinition> =
+                serde_json::from_str(instruction_tool_definitions())
+                    .expect("bundled instruction schemas");
+            tools.extend(definitions);
+        }
+        let system = self.freeze_turn_system(id, continuing, engine, &tools);
         let history = snapshot["records"]
             .as_array()
             .map_or(&[][..], Vec::as_slice);
@@ -225,6 +248,7 @@ impl AgentLoop<'_> {
             checkpoint: None,
             permission,
             tools,
+            system,
             wire_notifications: Vec::new(),
             compaction_observation: CompactionObservation::from_history(history),
             last_request_estimate: None,
@@ -291,8 +315,15 @@ impl AgentLoop<'_> {
         metadata["profile"] = json!({
             "effectiveModelTools": turn.tools.iter().map(ToolDefinition::name).collect::<Vec<_>>(),
             "stopGates": self.options.stop_gates,
+            "validators": self.options.validators,
         });
-        json!({"role": "system", "content": self.options.system.join("\n\n"), "metadata": metadata})
+        if let Some(instructions) = &turn.system.instructions {
+            metadata["instructions"] = instructions.clone();
+        }
+        if let Some(skills) = &self.options.skill_catalog_snapshot {
+            metadata["skills"] = skills.clone();
+        }
+        json!({"role": "system", "content": turn.system.identity, "metadata": metadata})
     }
 
     pub(crate) fn model_metadata(&self) -> Value {
@@ -493,7 +524,7 @@ impl AgentLoop<'_> {
         turn.last_request_estimate = self.auto_compact.as_ref().map(|_| {
             estimate_request_tokens(
                 &messages,
-                Some(&self.options.system.join("\n\n")),
+                Some(&turn.system.blocks.join("\n\n")),
                 &turn.tools,
             )
         });
@@ -510,7 +541,7 @@ impl AgentLoop<'_> {
         let request = VesicleRequest {
             id: &turn.id,
             model: &self.options.model,
-            system: &self.options.system,
+            system: &turn.system.blocks,
             messages: &messages,
             tools: &turn.tools,
             generation: self
@@ -579,15 +610,39 @@ impl AgentLoop<'_> {
     }
 
     fn finalize_turn(
-        &self,
-        turn: &Turn,
+        &mut self,
+        turn: &mut Turn,
         response: VesicleResponse,
         assistant_record_uuid: Option<String>,
     ) -> RunPromptResult {
+        self.prompt_cache.0.remove(&turn.id);
+        let validation = match vesicle_validators::validate_content(
+            self.options.validators,
+            &response.content,
+        ) {
+            Ok(validation) => validation,
+            Err(message) => {
+                (self.on_event)(AgentLoopEvent::ValidationRecordFailed { message });
+                None
+            }
+        };
+        if let Some(validation) = &validation {
+            let record = json!({
+                "role": "system", "content": validation.summary(),
+                "metadata": {"kind": "validation", "ok": validation.ok},
+            });
+            if let Err(error) = turn.append_record(record) {
+                (self.on_event)(AgentLoopEvent::ValidationRecordFailed {
+                    message: error.to_string(),
+                });
+            }
+            (self.on_event)(AgentLoopEvent::Validation { ok: validation.ok });
+        }
         RunPromptResult::Complete {
             turn: self.turn_context(turn),
             response: Box::new(response),
             assistant_record_uuid,
+            validation,
         }
     }
 
@@ -616,6 +671,43 @@ impl AgentLoop<'_> {
         metadata: Value,
     ) -> LoopResult<bool> {
         let call = &prepared.call;
+        if is_instruction_tool(&call.name) {
+            let Some(engine) = InstructionEngine::active(self.options.engine)
+                .filter(|engine| *engine != InstructionEngine::Stage)
+            else {
+                return self.tool_failure(
+                    turn,
+                    call,
+                    "Instruction tools are unavailable for this Engine.",
+                    metadata,
+                );
+            };
+            let (result, event) = turn.with_locked_head(|turn, writer| {
+                let executed = execute_instruction_tool(
+                    &call.name,
+                    &call.arguments,
+                    self.instruction_roots(),
+                    Some(engine),
+                );
+                let result = ToolExecutionResult {
+                    ok: executed.ok,
+                    result: executed.content,
+                    file_event: None,
+                    process_event: None,
+                    images: None,
+                };
+                let event = executed.instruction_event;
+                writer.append(tool_record(turn, call, &result, metadata, event.as_ref()))?;
+                Ok((result, event))
+            })?;
+            if event.as_ref().is_some_and(|event| {
+                event.operation != InstructionOperation::Read
+                    && (event.before_sha256.is_some() || event.after_sha256.is_some())
+            }) {
+                self.refresh_turn_system(&mut turn.system, Some(engine));
+            }
+            return Ok(self.emit_tool_result(call, result, event));
+        }
         let _lock = turn
             .checkpoint
             .as_ref()
@@ -670,25 +762,18 @@ impl AgentLoop<'_> {
         turn: &mut Turn,
         call: &ToolCall,
         result: ToolExecutionResult,
-        mut metadata: Value,
+        metadata: Value,
     ) -> LoopResult<bool> {
-        metadata["name"] = json!(call.name);
-        metadata["toolCallId"] = json!(call.id);
-        metadata["ok"] = json!(result.ok);
-        if let Some(event) = &result.file_event {
-            metadata["fileEvent"] = event.clone();
-        }
-        if let Some(event) = &result.process_event {
-            metadata["processEvent"] = event.clone();
-        }
-        if let Some(images) = result.images {
-            metadata["images"] = json!(images);
-        }
-        turn.append(
-            "tool",
-            &json!({"ok": result.ok, "result": result.result}).to_string(),
-            metadata,
-        )?;
+        turn.append_record(tool_record(turn, call, &result, metadata, None))?;
+        Ok(self.emit_tool_result(call, result, None))
+    }
+
+    fn emit_tool_result(
+        &mut self,
+        call: &ToolCall,
+        result: ToolExecutionResult,
+        instruction_event: Option<InstructionToolEvent>,
+    ) -> bool {
         (self.on_event)(AgentLoopEvent::ToolCall {
             name: call.name.clone(),
             call_id: call.id.clone(),
@@ -701,8 +786,9 @@ impl AgentLoop<'_> {
             content: result.result,
             file_event: result.file_event,
             process_event: result.process_event,
+            instruction_event,
         });
-        Ok(!result.ok)
+        !result.ok
     }
 
     pub(crate) fn pause_permission(
@@ -729,6 +815,7 @@ impl AgentLoop<'_> {
         (self.on_event)(AgentLoopEvent::PermissionPending {
             request: Box::new(request.clone()),
         });
+        self.remember_turn_system(turn);
         Ok(RunPromptResult::NeedsPermission {
             turn: self.turn_context(turn),
             request: Box::new(request),
@@ -818,8 +905,38 @@ impl AgentLoop<'_> {
             }
             _ => unreachable!("planner only classifies interaction tools here"),
         };
+        self.remember_turn_system(turn);
         Ok(Some(result))
     }
+}
+
+fn tool_record(
+    turn: &Turn,
+    call: &ToolCall,
+    result: &ToolExecutionResult,
+    mut metadata: Value,
+    instruction_event: Option<&InstructionToolEvent>,
+) -> Value {
+    metadata["name"] = json!(call.name);
+    metadata["toolCallId"] = json!(call.id);
+    metadata["ok"] = json!(result.ok);
+    if let Some(event) = &result.file_event {
+        metadata["fileEvent"] = event.clone();
+    }
+    if let Some(event) = &result.process_event {
+        metadata["processEvent"] = event.clone();
+    }
+    if let Some(event) = instruction_event {
+        metadata["instructionEvent"] = json!(event);
+    }
+    if let Some(images) = &result.images {
+        metadata["images"] = json!(images);
+    }
+    turn.record(
+        "tool",
+        &json!({"ok": result.ok, "result": result.result}).to_string(),
+        metadata,
+    )
 }
 
 struct LockedCheckpoint<'a, 'store> {

@@ -54,6 +54,7 @@ pub(crate) fn grep(
                 entries: 10_000,
                 directories: 10_000,
                 depth: 32,
+                project_state: false,
             },
         )?;
         // Asset grep visits merged children depth-first. Project grep sorts

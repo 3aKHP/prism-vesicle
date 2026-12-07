@@ -156,7 +156,7 @@ impl AgentLoop<'_> {
         only_hard_ceiling: bool,
     ) -> LoopResult<AutomaticCompactionOutcome> {
         let options = self.auto_compact.as_mut().expect("configured compaction");
-        let system = &self.options.system;
+        let system = &turn.system.blocks;
         let system_prompt = system.join("\n\n");
         let estimate = |messages: &[Value]| {
             estimate_request_tokens(messages, Some(&system_prompt), &turn.tools) as f64

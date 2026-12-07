@@ -160,6 +160,10 @@ jobs:
         if: steps.rust.outputs.enabled == 'true'
         timeout-minutes: 3
         run: bun scripts/smoke/migration/rust-agent-loop.ts
+      - name: Compare Rust instructions, advisory validators, and artifacts with TS
+        if: steps.rust.outputs.enabled == 'true'
+        timeout-minutes: 3
+        run: bun scripts/smoke/migration/rust-instructions-validators.ts
       - name: Compare Rust compaction, context status, and titles with TS
         if: steps.rust.outputs.enabled == 'true'
         timeout-minutes: 3

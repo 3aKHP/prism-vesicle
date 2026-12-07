@@ -2,7 +2,7 @@ use std::{fs, path::Path};
 
 use serde_json::{Value, json};
 use vesicle_agent_loop::{
-    AgentLoop, AgentLoopEvent, LoopOptions,
+    AgentLoop, AgentLoopEvent, LoopOptions, RunPromptResult,
     executor::{
         GuardedFsToolExecutor, HostProcessToolExecutor, ToolExecutor, filesystem_tool_definitions,
     },
@@ -10,6 +10,7 @@ use vesicle_agent_loop::{
     types::LoopResult,
 };
 use vesicle_harness::{AssetStack, load_selection};
+use vesicle_permissions::{PermissionMode, PermissionResolution};
 use vesicle_process::{runtime::ProcessCancellation, shell_profile::parse_shell_exec_plan};
 use vesicle_session::{SessionStore, load_session_records};
 
@@ -20,10 +21,12 @@ const FILE: &str = "workspace/story.txt";
 struct Script {
     call: Option<ToolCall>,
     notifications: Vec<String>,
+    systems: Vec<String>,
 }
 
 impl ProviderAdapter for Script {
     fn complete(&mut self, request: &VesicleRequest<'_>) -> Result<VesicleResponse, String> {
+        self.systems.push(request.system.join("\n\n"));
         self.notifications.extend(
             request
                 .messages
@@ -81,17 +84,22 @@ fn drive_with<T>(
             root,
             engine: "etl",
             stop_gates: &[],
+            validators: &[],
+            user_config: &config,
             model: ModelRef {
                 provider: "scripted".into(),
                 model: "fixture".into(),
             },
             system: vec![],
+            system_suffix: vec![],
+            skill_catalog_snapshot: None,
             tools: filesystem_tool_definitions(),
             permission: Default::default(),
             permission_mode_override: None,
             harness: Some(&selection.identity),
         },
         provider,
+        prompt_cache: Default::default(),
         auto_compact: None,
         executor: GuardedFsToolExecutor::new(
             &assets,
@@ -277,4 +285,86 @@ fn failed_notification_write_keeps_the_head_and_replay_waits_for_assistant_commi
             .count(),
         1
     );
+}
+
+#[test]
+fn rejected_turn_start_keeps_the_paused_turn_instructions_frozen() {
+    let project = tempfile::tempdir().unwrap();
+    let root = project.path();
+    let file = root.join("VESICLE.md");
+    fs::write(&file, "FROZEN_BEFORE_PAUSE").unwrap();
+    let call = ToolCall {
+        id: "update".into(),
+        name: "update_instructions".into(),
+        arguments: json!({
+            "scope": "project", "engine": "all", "action": "write",
+            "summary": "Update instructions", "content": "update",
+        })
+        .to_string(),
+    };
+    let mut provider = Script {
+        call: Some(call),
+        ..Script::default()
+    };
+    drive_with(root, &mut |_| {}, &mut provider, None, |runner| {
+        runner.options.permission.mode = PermissionMode::Manual;
+        let RunPromptResult::NeedsPermission { request, .. } =
+            runner.run_prompt(Some(SESSION), "Pause for approval.")?
+        else {
+            panic!("expected the instruction update to wait for approval");
+        };
+        fs::write(&file, "DISK_EDIT_DURING_PAUSE").unwrap();
+        let failure = runner
+            .run_prompt(Some(SESSION), "Try to bypass the pending turn.")
+            .unwrap_err();
+        assert_eq!(failure.code, "loop.pending_interaction");
+        runner.resolve_permission(
+            SESSION,
+            &request.id,
+            None,
+            PermissionResolution::Reject {
+                feedback: None,
+                resolved_at: "2026-07-24T00:00:00.000Z".into(),
+            },
+        )
+    })
+    .unwrap();
+    assert_eq!(provider.systems.len(), 2);
+    assert!(provider.systems[0].contains("FROZEN_BEFORE_PAUSE"));
+    assert_eq!(provider.systems[1], provider.systems[0]);
+}
+
+#[test]
+fn updating_another_engine_still_refreshes_the_live_instruction_snapshot() {
+    let project = tempfile::tempdir().unwrap();
+    let root = project.path();
+    let file = root.join("VESICLE.md");
+    fs::write(&file, "INITIAL_INSTRUCTIONS").unwrap();
+    let call = ToolCall {
+        id: "update".into(),
+        name: "update_instructions".into(),
+        arguments: json!({
+            "scope": "project", "engine": "weaver", "action": "write",
+            "summary": "Update Weaver instructions", "content": "Weaver only",
+        })
+        .to_string(),
+    };
+    let mut provider = Script {
+        call: Some(call),
+        ..Script::default()
+    };
+    let mut concurrent_edit = |event| {
+        if let AgentLoopEvent::AssistantResponse { tool_calls, .. } = event
+            && !tool_calls.is_empty()
+        {
+            fs::write(&file, "UPDATED_ON_DISK").unwrap();
+        }
+    };
+    drive_with(root, &mut concurrent_edit, &mut provider, None, |runner| {
+        runner.run_prompt(Some(SESSION), "Update Weaver.")
+    })
+    .unwrap();
+    assert!(provider.systems[0].contains("INITIAL_INSTRUCTIONS"));
+    assert!(provider.systems[1].contains("UPDATED_ON_DISK"));
+    assert!(!provider.systems[1].contains("Weaver only"));
 }

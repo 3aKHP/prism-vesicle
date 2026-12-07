@@ -2371,10 +2371,12 @@ dependencies = [
  "vesicle-checkpoints",
  "vesicle-compact",
  "vesicle-harness",
+ "vesicle-instructions",
  "vesicle-permissions",
  "vesicle-process",
  "vesicle-session",
  "vesicle-tools",
+ "vesicle-validators",
 ]
 
 [[package]]
@@ -2417,10 +2419,12 @@ dependencies = [
  "vesicle-compact",
  "vesicle-config",
  "vesicle-harness",
+ "vesicle-instructions",
  "vesicle-permissions",
  "vesicle-process",
  "vesicle-session",
  "vesicle-tools",
+ "vesicle-validators",
 ]
 
 [[package]]
@@ -2460,6 +2464,19 @@ dependencies = [
  "serde_json",
  "sha2",
  "tempfile",
+]
+
+[[package]]
+name = "vesicle-instructions"
+version = "2.0.0-dev.1"
+dependencies = [
+ "icu_collator",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "vesicle-harness",
+ "vesicle-tools",
 ]
 
 [[package]]
@@ -2564,6 +2581,21 @@ dependencies = [
  "tempfile",
  "vesicle-attachments",
  "vesicle-harness",
+]
+
+[[package]]
+name = "vesicle-validators"
+version = "2.0.0-dev.1"
+dependencies = [
+ "chrono",
+ "icu_collator",
+ "indexmap",
+ "regress",
+ "serde",
+ "serde-saphyr",
+ "serde_json",
+ "vesicle-harness",
+ "vesicle-tools",
 ]
 
 [[package]]

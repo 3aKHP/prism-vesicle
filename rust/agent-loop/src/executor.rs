@@ -41,6 +41,10 @@ pub struct GuardedFsToolExecutor<'a> {
 }
 
 impl<'a> GuardedFsToolExecutor<'a> {
+    pub(crate) fn assets(&self) -> &AssetStack<'_> {
+        self.assets
+    }
+
     pub fn new(assets: &'a AssetStack<'a>, extra: Option<&'a mut dyn ToolExecutor>) -> Self {
         Self {
             assets,

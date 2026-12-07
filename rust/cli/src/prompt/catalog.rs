@@ -53,6 +53,27 @@ impl Catalog {
         })
     }
 
+    pub(crate) fn meaningful_snapshot(&self) -> Option<Value> {
+        (self.count != 0 || self.diagnostics != 0).then(|| self.snapshot())
+    }
+
+    pub(crate) fn restore(self, snapshot: &Value) -> Self {
+        let Some(persisted) = snapshot["entries"].as_array() else {
+            return self;
+        };
+        let hashes: BTreeMap<_, _> = persisted
+            .iter()
+            .filter_map(|entry| Some((entry["name"].as_str()?, entry["bodySha256"].as_str()?)))
+            .collect();
+        let entries: Vec<_> = self
+            .entries
+            .into_iter()
+            .filter(|entry| hashes.get(entry.name.as_str()) == Some(&entry.sha256.as_str()))
+            .collect();
+        let diagnostics = self.diagnostics + hashes.len() - entries.len();
+        render_catalog(entries, 0, diagnostics)
+    }
+
     pub fn shape(&self) -> String {
         if self.count == 0 {
             return "Skill catalog: (none)\n".into();
@@ -176,6 +197,11 @@ pub(crate) fn resolve(
             .unwrap_or(0);
         entries.remove(index);
     }
+    let omitted = original - entries.len();
+    render_catalog(entries, omitted, diagnostics)
+}
+
+fn render_catalog(entries: Vec<Entry>, omitted: usize, diagnostics: usize) -> Catalog {
     if entries.is_empty() {
         return Catalog {
             diagnostics,
@@ -198,7 +224,6 @@ pub(crate) fn resolve(
             entry.name, SCOPES[entry.scope], entry.description
         );
     }
-    let omitted = original - entries.len();
     if omitted > 0 {
         let _ = writeln!(
             block,
