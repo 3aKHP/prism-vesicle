@@ -51,6 +51,8 @@
 
 ### 修复
 
+- **依赖审计修复（cross-spawn 与 minimatch）。** 锁定 `cross-spawn` 7.1.2（`GHSA-w3gc-668g-rf8f`）与 `minimatch` 11.0.10（`GHSA-3924-r96c-gp9w`），消除传递依赖审计漂移。
+
 - **依赖审计修复。** 更新 cross-spawn、glob 和 minimatch 的锁定版本，修复 Windows 命令转义和 glob 模式处理问题。
 
 - **修正基线文档。** 会话契约明确首条系统记录保存组合后的身份提示词正文，命令手册补全包括自动会话标题在内的两项用户设置。运行时行为不变。

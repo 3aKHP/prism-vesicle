@@ -49,6 +49,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ### Fixed
 
+- **Dependency audit fixes (cross-spawn and minimatch).** Pinned `cross-spawn` 7.1.2 (`GHSA-w3gc-668g-rf8f`) and `minimatch` 11.0.10 (`GHSA-3924-r96c-gp9w`) to clear transitive audit drift.
+
 - **Dependency audit fixes.** Updated the locked cross-spawn, glob and minimatch versions to address the Windows command-escaping advisory and glob pattern handling defects.
 
 - **Correct baseline documentation.** Session documentation now states that the initial system record retains the composed identity prompt, and the command manual documents both supported user settings, including automatic session titles. Runtime behavior is unchanged.
