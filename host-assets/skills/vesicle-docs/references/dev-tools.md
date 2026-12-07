@@ -99,3 +99,9 @@ The `skills/` logical root mounts the session's activated Skills behind the ordi
 - Resource, audio, URL/link, and unknown result items remain explicitly unsupported. Vesicle does not auto-read, download, transcribe, play, inject, or otherwise promote them into a prompt or a wider tool scope.
 
 The current tool inventory belongs in [`STATUS.md`](../../STATUS.md); user-facing shell guidance belongs in the language-mirrored user manual.
+
+## Experimental Rust Tool Runtime
+
+S2 exposes all 15 guarded filesystem tools through `vesicle-rust-dev tool schemas|exec`. The offline Agent Loop adds four permission modes, durable permission and workflow pauses, and resume through process restarts. Guarded writes capture durable paths before mutation. `tmp/` remains available to file tools and outside rewind, candidate bundles, and artifact discovery. Persistent Instruction updates use fixed targets, compare-and-swap, and independent previous-state backups. The artifact validators report advisory findings.
+
+With `--real-shell --shell-exec`, the Rust loop uses the native process runtime for approved `shell_exec` calls, with plan binding, checkpoint taint, timeout and descendant cleanup, and durable background completion delivery. `bun scripts/smoke/migration/rust-s2-fault-gate.ts` checks cancellation and descendant cleanup across Linux process groups and native Windows Job Objects, and verifies that replay after a lost acknowledgment does not append a second completion packet. S3 provides the live web and MCP tool surface, active Skill mounts and scripts, SubAgent execution, and Quality Guard delivery policy. See [Rust development](./RUST_DEVELOPMENT.md#s2-fault-injection-gate).

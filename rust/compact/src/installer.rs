@@ -99,6 +99,11 @@ pub fn install_compact_checkpoint(
             "role": "system", "content": "Conversation compacted into a portable checkpoint.",
             "metadata": {"kind": COMPACT_CHECKPOINT_KIND, "checkpoint": checkpoint}
         }),
-        || request.cancellation.check().map_err(SessionError::from),
+        || {
+            request
+                .cancellation
+                .check_before_publication()
+                .map_err(SessionError::from)
+        },
     )
 }

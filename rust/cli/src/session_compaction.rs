@@ -1,6 +1,7 @@
 use std::{
     collections::HashMap,
     ffi::OsString,
+    io::{self, Read, Write},
     path::Path,
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -30,7 +31,7 @@ use crate::session::string;
 
 pub(super) const USAGE: &str = "Usage: vesicle-rust-dev session segment PROJECT SESSION_ID [--head UUID]
        vesicle-rust-dev session context-status PROJECT SESSION_ID --limits-json JSON
-       vesicle-rust-dev session compact PROJECT SESSION_ID --engine ENGINE --summary-text TEXT [--provider-id ID --model MODEL] [--native-state-json JSON] [--instructions TEXT]
+       vesicle-rust-dev session compact PROJECT SESSION_ID [--cancel-before-publication] --engine ENGINE --summary-text TEXT [--provider-id ID --model MODEL] [--native-state-json JSON] [--instructions TEXT]
        vesicle-rust-dev session compact-from-point PROJECT SESSION_ID PIVOT_UUID --engine ENGINE --summary-text TEXT [--instructions TEXT]
        vesicle-rust-dev session title set PROJECT SESSION_ID --title TEXT
        vesicle-rust-dev session title reset|state PROJECT SESSION_ID
@@ -69,6 +70,27 @@ impl CompactionSummarizer for ScriptedSummary {
 }
 
 struct ScriptedNative(Value);
+
+fn cancel_at_publication() -> Result<(), SummaryError> {
+    let handshake = || -> io::Result<()> {
+        let mut stdout = io::stdout().lock();
+        writeln!(stdout, "checkpoint-ready")?;
+        stdout.flush()?;
+        let mut decision = [0];
+        io::stdin().read_exact(&mut decision)?;
+        if decision != [b'c'] {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Expected cancellation byte.",
+            ));
+        }
+        Ok(())
+    };
+    handshake().map_err(|error| SummaryError::Failed(error.to_string()))?;
+    Err(SummaryError::Cancelled(
+        "Compaction cancelled before checkpoint publication.".into(),
+    ))
+}
 
 impl NativeCompactionHook for ScriptedNative {
     fn compact(
@@ -125,6 +147,12 @@ pub(super) fn run(
             } else {
                 (None, args)
             };
+            let (cancel_before_publication, args) = match args {
+                [flag, rest @ ..] if flag == "--cancel-before-publication" && pivot.is_none() => {
+                    (true, rest)
+                }
+                _ => (false, args),
+            };
             let accepted = flags(
                 args,
                 &[
@@ -158,7 +186,11 @@ pub(super) fn run(
                 generation: None,
                 instructions: accepted.get("--instructions").copied(),
                 context_window: None,
-                cancellation: Cancellation::default(),
+                cancellation: if cancel_before_publication {
+                    Cancellation::AtPublication(cancel_at_publication)
+                } else {
+                    Cancellation::default()
+                },
             };
             if let Some(pivot) = pivot {
                 if accepted.contains_key("--native-state-json") {

@@ -1,10 +1,14 @@
 # Prism Vesicle Project Status
 
-_Development snapshot date: 2026-09-05. Published package version: 1.1.0 (npm `latest`). This snapshot prepares stable 1.1.1._
+_Stable baseline: 1.1.1. The Rust development surface tracks the unreleased 2.0.0 rewrite._
 
 > This is the authoritative current implementation inventory: capability state, tool surface, validators, verification, and known limits. Behavioral contracts live in [`docs/dev/`](./docs/dev/README.md) and the user manual under [`docs/user/`](./docs/user/); each section below links to the authoritative source rather than duplicating it. See [`CONTRIBUTING.md`](./CONTRIBUTING.md) for the root-document responsibility split.
 
 ## Experimental Rust Development
+
+S2 provides the offline Rust core through `vesicle-rust-dev`. It covers user configuration and verified Harness selection, durable session projection and migration, guarded files and recovery, bounded scripted turns and permissions, native processes, portable compaction and title state, Persistent Instructions, and artifact discovery and advisory validation. Run `bun scripts/smoke/migration/rust-s2-fault-gate.ts` after building the CLI. The Linux and native Windows CI matrix checks original hashes, exact disk outcomes, and full TypeScript session projection in temporary projects. The gate exercises scripted provider stream EOF, compaction cancellation at the append lock, filesystem and instruction publication failures, candidate restore and retry, scratch moves, and background completion replay after a simulated crash.
+
+S3 owns live provider adapters and auxiliary requests, native compaction transport, Tavily and MCP execution, Skills and SubAgents, and full Quality Guard, Semantic Judge, and Stage workflows. S4 owns the Rust terminal product, including Chat, Workspace, Setup, and English and Simplified Chinese localization. S5 owns installed-channel, upgrade and rollback, resource, and release-candidate verification. The stable product continues to use TypeScript. See [Rust development and fault-gate coverage](./docs/dev/RUST_DEVELOPMENT.md#s2-fault-injection-gate).
 
 The Rust development CLI resolves and updates fixed user and project Persistent Instruction targets, runs offline `instructions init` from a supplied draft, and previews or validates artifacts. Non-Stage turns expose the instruction tools and refresh active instructions after a successful update while retaining the frozen Skill catalog and project state. Instruction updates use compare-and-swap and their own previous-state backups outside session rewind. The four advisory validators can record findings without interrupting a turn. The Linux and native Windows CI smoke compares these paths with TypeScript. Live Rust /init provider integration is left to S3.
 

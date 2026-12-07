@@ -196,7 +196,7 @@ fn cancellation_while_waiting_for_the_append_lock_keeps_the_original_head() {
             before_source: UsageSource::Unknown,
             projected_after_tokens: None,
         },
-        cancellation: Cancellation(Some(&cancelled)),
+        cancellation: Cancellation::Flag(&cancelled),
     };
     thread::scope(|scope| {
         let (started, ready) = mpsc::channel();
@@ -253,7 +253,7 @@ fn cancellation_during_native_compaction_precedes_replacement_validation() {
             generation: None,
             instructions: None,
             context_window: Some(100.0),
-            cancellation: Cancellation(Some(&cancelled)),
+            cancellation: Cancellation::Flag(&cancelled),
         },
         PortableCompactionOptions {
             expected_head: before.last().unwrap()["uuid"].as_str(),

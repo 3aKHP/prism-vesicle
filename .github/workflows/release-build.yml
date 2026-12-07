@@ -172,6 +172,10 @@ jobs:
         if: steps.rust.outputs.enabled == 'true'
         timeout-minutes: 3
         run: bun scripts/smoke/migration/rust-process-runtime.ts
+      - name: Run the Rust S2 cross-module fault gate
+        if: steps.rust.outputs.enabled == 'true'
+        timeout-minutes: 2
+        run: bun scripts/smoke/migration/rust-s2-fault-gate.ts
       - name: Verify attachment integrity and native path rejection
         if: steps.rust.outputs.enabled == 'true'
         timeout-minutes: 2
