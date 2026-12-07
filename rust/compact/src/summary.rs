@@ -80,15 +80,28 @@ pub trait NativeCompactionHook {
 }
 
 #[derive(Clone, Copy, Default)]
-pub struct Cancellation<'a>(pub Option<&'a AtomicBool>);
+pub enum Cancellation<'a> {
+    #[default]
+    None,
+    Flag(&'a AtomicBool),
+    /// A cancellation handshake invoked with the append lock held.
+    AtPublication(fn() -> Result<(), SummaryError>),
+}
 
 impl Cancellation<'_> {
     pub fn check(self) -> Result<(), SummaryError> {
-        if self.0.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+        if matches!(self, Self::Flag(flag) if flag.load(Ordering::Acquire)) {
             Err(SummaryError::Cancelled("Compaction cancelled.".into()))
         } else {
             Ok(())
         }
+    }
+
+    pub(crate) fn check_before_publication(self) -> Result<(), SummaryError> {
+        if let Self::AtPublication(check) = self {
+            return check();
+        }
+        self.check()
     }
 }
 
