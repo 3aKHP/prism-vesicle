@@ -7,6 +7,7 @@ use crate::{InspectError, provider_state};
 #[derive(Clone, Copy)]
 pub(super) enum Scope {
     Inspect,
+    Full,
     CandidateRecovery,
 }
 
@@ -15,11 +16,44 @@ pub(super) fn parse(input: &str, scope: Scope) -> Result<Vec<Value>, InspectErro
     let mut ids = HashMap::new();
     let mut session_id = None;
     let mut previous = Value::Null;
-    for (line, text) in input.lines().enumerate() {
-        if text.trim().is_empty() {
-            continue;
-        }
-        let record = normalize(text, records.len(), &previous, &mut session_id, scope).map_err(
+    let parsed = input
+        .lines()
+        .enumerate()
+        .filter(|(_, text)| {
+            !(if matches!(scope, Scope::Full) {
+                crate::fields::trim(text)
+            } else {
+                text.trim()
+            })
+            .is_empty()
+        })
+        .map(|(line, text)| {
+            let value = crate::json::parse(text, 0)
+                .or_else(|error| {
+                    if matches!(scope, Scope::Full)
+                        && let Some(repaired) = replace_lone_surrogates(text)
+                    {
+                        return crate::json::parse(&repaired, 0);
+                    }
+                    Err(error)
+                })
+                .map_err(|mut error| {
+                    error.line = Some(line + 1);
+                    error
+                })?;
+            Ok((line, value))
+        });
+    // TypeScript parses all JSON lines before normalizing records. Preserve
+    // that error precedence in Full while retaining the S1 inspection order.
+    let parsed: Box<dyn Iterator<Item = Result<(usize, Value), InspectError>>> =
+        if matches!(scope, Scope::Full) {
+            Box::new(parsed.collect::<Result<Vec<_>, _>>()?.into_iter().map(Ok))
+        } else {
+            Box::new(parsed)
+        };
+    for raw in parsed {
+        let (line, value) = raw?;
+        let record = normalize(value, records.len(), &previous, &mut session_id, scope).map_err(
             |mut error| {
                 error.line = Some(line + 1);
                 error
@@ -32,38 +66,88 @@ pub(super) fn parse(input: &str, scope: Scope) -> Result<Vec<Value>, InspectErro
                 line: Some(line + 1),
             });
         }
-        // Append-only links point backward. Reject unsupported forward links as
-        // well as missing parents/cycles, even on an unselected branch.
-        if let Some(parent) = record["parentUuid"].as_str()
-            && !ids.contains_key(parent)
-        {
-            return Err(InspectError {
-                code: "session.invalid_parent",
-                line: Some(line + 1),
-            });
+        if !matches!(scope, Scope::Full) {
+            // S1 requires backward links throughout the physical record stream.
+            if let Some(parent) = record["parentUuid"].as_str()
+                && !ids.contains_key(parent)
+            {
+                return Err(InspectError {
+                    code: "session.invalid_parent",
+                    line: Some(line + 1),
+                });
+            }
+            validate_selection(&record, &records, &ids).map_err(|mut error| {
+                error.line = Some(line + 1);
+                error
+            })?;
         }
-        validate_selection(&record, &records, &ids).map_err(|mut error| {
-            error.line = Some(line + 1);
-            error
-        })?;
         ids.insert(uuid.to_owned(), records.len());
         previous = record["uuid"].clone();
         records.push(record);
     }
-    if records.is_empty() {
+    if records.is_empty() && !matches!(scope, Scope::Full) {
         return Err(InspectError::new("session.empty"));
     }
     Ok(records)
 }
 
-fn normalize(
-    text: &str,
+// JSON.stringify can emit a lone surrogate after truncating a UTF-16 string.
+fn replace_lone_surrogates(text: &str) -> Option<String> {
+    let bytes = text.as_bytes();
+    let mut repaired = String::new();
+    let mut copied = 0;
+    let mut in_string = false;
+    let mut index = 0;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'"' => in_string = !in_string,
+            b'\\' if in_string => {
+                if let Some(high) = surrogate_escape(&bytes[index..]) {
+                    if high && surrogate_escape(&bytes[index + 6..]) == Some(false) {
+                        index += 12;
+                        continue;
+                    }
+                    repaired.push_str(&text[copied..index]);
+                    repaired.push_str(r"\uFFFD");
+                    index += 6;
+                    copied = index;
+                    continue;
+                }
+                index += 1;
+            }
+            _ => {}
+        }
+        index += 1;
+    }
+    (copied != 0).then(|| {
+        repaired.push_str(&text[copied..]);
+        repaired
+    })
+}
+
+// Some(true) is a high surrogate, Some(false) a low surrogate.
+fn surrogate_escape(bytes: &[u8]) -> Option<bool> {
+    match bytes {
+        [b'\\', b'u', b'd' | b'D', digit, a, b, ..]
+            if a.is_ascii_hexdigit() && b.is_ascii_hexdigit() =>
+        {
+            match digit.to_ascii_lowercase() {
+                b'8'..=b'b' => Some(true),
+                b'c'..=b'f' => Some(false),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+pub(super) fn normalize(
+    mut value: Value,
     index: usize,
     previous: &Value,
     session_id: &mut Option<String>,
     scope: Scope,
 ) -> Result<Value, InspectError> {
-    let mut value = crate::json::parse(text, 0)?;
     let record = value
         .as_object_mut()
         .ok_or_else(|| InspectError::new("session.invalid_record"))?;
@@ -87,6 +171,9 @@ fn normalize(
         return Err(InspectError::new("session.invalid_record"));
     }
     match record.get("uuid") {
+        value if matches!(scope, Scope::Full) && !value.is_some_and(Value::is_string) => {
+            record.insert("uuid".into(), json!(format!("{id}:legacy:{index}")));
+        }
         None => {
             record.insert("uuid".into(), json!(format!("{id}:legacy:{index}")));
         }
@@ -101,8 +188,20 @@ fn normalize(
             record.insert("parentUuid".into(), previous.clone());
         }
         Some(Value::Null) => {}
-        Some(Value::String(parent)) if !parent.is_empty() => {}
+        Some(Value::String(parent)) if !parent.is_empty() || matches!(scope, Scope::Full) => {}
+        _ if matches!(scope, Scope::Full) => {
+            record.insert("parentUuid".into(), previous.clone());
+        }
         _ => return Err(InspectError::new("session.invalid_parent")),
+    }
+    if matches!(scope, Scope::Full) {
+        if record
+            .get("metadata")
+            .is_some_and(|value| !value.is_object())
+        {
+            return Err(InspectError::new("session.invalid_metadata"));
+        }
+        return Ok(value);
     }
     let recovery = matches!(scope, Scope::CandidateRecovery);
     if record["role"] == "tool" && !recovery {
@@ -196,9 +295,16 @@ pub(super) fn branch(records: &[Value], head: Option<&str>) -> Result<Vec<Value>
     let mut cursor = head.or_else(|| records.last().and_then(|record| record["uuid"].as_str()));
     let mut selected = Vec::new();
     while let Some(uuid) = cursor {
-        let record = by_id
-            .get(uuid)
-            .ok_or_else(|| InspectError::new("session.head_not_found"))?;
+        if selected.len() == records.len() && !selected.is_empty() {
+            return Err(InspectError::new("session.parent_cycle"));
+        }
+        let record = by_id.get(uuid).ok_or_else(|| {
+            InspectError::new(if selected.is_empty() {
+                "session.head_not_found"
+            } else {
+                "session.invalid_parent"
+            })
+        })?;
         selected.push((*record).clone());
         cursor = record["parentUuid"].as_str();
     }

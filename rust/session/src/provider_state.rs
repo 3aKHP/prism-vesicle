@@ -52,3 +52,18 @@ fn bounded_depth(value: &Value, depth: usize) -> bool {
         _ => true,
     }
 }
+
+pub(crate) fn validate_for_projection(
+    state: &Value,
+    label: &str,
+) -> Result<(), crate::SessionError> {
+    validate(state).map_err(|error| {
+        let message = if error.code == "session.unsupported_provider_state" {
+            let version = state["version"].as_number().map_or("unknown".into(), ToString::to_string);
+            format!("{label} version {version} is not supported by this version of Vesicle. Update Vesicle before resuming this provider state.")
+        } else {
+            format!("{label} is malformed.")
+        };
+        crate::SessionError::new(error.code, message)
+    })
+}

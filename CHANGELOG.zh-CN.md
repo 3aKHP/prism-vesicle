@@ -10,6 +10,8 @@
 
 ### 新增
 
+- **Rust 会话持久化与投影。** 开发 CLI 支持列出会话、投影完整快照与候选树、验证图片物化，以及按指定分支或使用原子头部校验追加 JSONL 记录。迁移冒烟测试在合成语料中对比 Rust 和 TypeScript 的会话快照、待处理交互、候选文件状态和附件哈希。
+
 - **Rust CLI 诊断。** 开发 CLI 新增离线 `doctor`、本地提示词组合与结构检查，以及有界的 OpenAI 兼容模型发现。
 
 - **Rust 配置编辑。** 开发 CLI 支持 `config set`、`config unset` 和结构化的供应商、模型与 MCP 条目管理。编辑保留无关 YAML 和密钥槽，并在发布前校验待写配置。
@@ -50,6 +52,8 @@
 - **Responses 远程压缩的内联回退（#328）。** 当独立 `/responses/compact` 端点返回 HTTP 404 时,`openai-responses` 适配器会把同一源窗口改为一元 `POST /responses` 请求重试,input 末尾追加 `compaction_trigger` 哨兵项。协商结果按 provider/model/endpoint/profile 属主在进程生命周期内记忆;哨兵项绝不进入会话记录或回放;压缩窗口与信封语义与独立形式完全一致。非 404 的独立端点失败保持原样终止;两种形式都失败时报错同时提及两次尝试。官方 `api.openai.com` 行为不变;新增手动 `test:acceptance:responses:compact-v2` lane 记录第三方后端兼容性。
 
 ### 修复
+
+- **Rust 会话追加与回放。** Windows 在原有超时期限内重试暂时无法访问锁文件的情况。Unix 通过已打开的会话目录句柄访问会话文件和锁。追加前拒绝源头过期的压缩检查点、无效的助手供应商状态和祖先链损坏的显式父记录，无法确认回滚时报告提交状态不确定。候选树拒绝非活跃分支中的循环，快照可以读取含孤立代理项转义的 TypeScript 诊断。
 
 - **依赖审计修复（cross-spawn 与 minimatch）。** 锁定 `cross-spawn` 7.1.2（`GHSA-w3gc-668g-rf8f`）与 `minimatch` 11.0.10（`GHSA-3924-r96c-gp9w`），消除传递依赖审计漂移。
 

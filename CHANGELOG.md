@@ -8,6 +8,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ### Added
 
+- **Rust session persistence and projection.** The development CLI lists sessions, projects full snapshots and candidate trees, verifies image materialization, and appends JSONL with branch and compare-and-swap support. A migration smoke compares snapshots, pending interactions, candidate bundles, and attachment hashes with TypeScript across the synthetic corpus.
+
 - **Rust CLI diagnostics.** The development CLI adds an offline `doctor`, local prompt composition and shape views, and bounded OpenAI-compatible model discovery.
 
 - **Rust configuration editing.** The development CLI adds `config set`, `config unset`, and structured provider, model, and MCP entry management. Edits preserve unrelated YAML and secret slots, and validate staged configuration before publication.
@@ -48,6 +50,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 - **Inline fallback for Responses remote compaction (#328).** When the standalone `/responses/compact` endpoint answers HTTP 404, the `openai-responses` adapter retries the same source window as a unary `POST /responses` request whose input ends with a `compaction_trigger` sentinel. The negotiated variant is remembered per provider/model/endpoint/profile owner for the process lifetime, the trigger never enters session records or replay, and the compacted window and envelope semantics are identical to the standalone form. Any non-404 standalone failure stays terminal, and a failure of both forms reports both attempts. Official `api.openai.com` behavior is unchanged; the new manual `test:acceptance:responses:compact-v2` lane records third-party backend compatibility.
 
 ### Fixed
+
+- **Rust session append and replay.** Windows retries transient lockfile access errors within the existing deadline. Unix anchors session files and locks to the opened sessions directory. Appends reject stale compact checkpoints, invalid assistant provider state and broken explicit-parent ancestry before writing, and report uncertain commits if rollback cannot be confirmed. Candidate trees reject inactive cycles, and snapshots can read TypeScript diagnostics containing lone surrogate escapes.
 
 - **Dependency audit fixes (cross-spawn and minimatch).** Pinned `cross-spawn` 7.1.2 (`GHSA-w3gc-668g-rf8f`) and `minimatch` 11.0.10 (`GHSA-3924-r96c-gp9w`) to clear transitive audit drift.
 

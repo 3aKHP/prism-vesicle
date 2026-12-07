@@ -6,7 +6,9 @@ _Development snapshot date: 2026-09-05. Published package version: 1.1.0 (npm `l
 
 ## Experimental Rust Development
 
-A separate, non-published Cargo workspace provides `vesicle-rust-dev` with help/version and bounded, read-only `inspect-session FILE [--head UUID]`. It normalizes legacy links, selects nested ancestry and projects physical-order host preferences plus persisted migration/Skill identity while retaining opaque metadata. Explicit `verify-attachments PROJECT FILE` checks attachment reference paths, size, SHA-256 and media signatures. Unsupported record kinds fail explicitly; installed Harness/Skill bodies, migration transactions, provider history and file restoration remain unimplemented. Linux and native Windows CI launch the binary and compare the supported record subset with TS. It does not replace the TypeScript product or its release artifacts. See [`docs/dev/RUST_DEVELOPMENT.md`](./docs/dev/RUST_DEVELOPMENT.md).
+A separate, non-published Cargo workspace provides `vesicle-rust-dev`. Its `session` commands read full JSONL snapshots and candidate trees, discover sessions, verify and materialize referenced images, and append records with a locked head check. The migration smoke compares native session output against every case in the synthetic TypeScript corpus on Linux and native Windows. The earlier `inspect-session` and `verify-attachments` commands retain their bounded read-only behavior. The TypeScript CLI remains the product entry point. See [Rust development](./docs/dev/RUST_DEVELOPMENT.md).
+
+`session snapshot --materialize-images` emits verified SHA-256 digests alongside the snapshot. The attachment library returns base64 to in-process callers. Both runtimes persist the same image reference fields. Full session commands cap JSONL reads and appends at 64 MiB. Appends share the TypeScript lockfile protocol and reject a stale expected head before touching the JSONL.
 
 The Rust development CLI also exercises [candidate recovery on a separate legacy fixture copy](./docs/dev/RUST_DEVELOPMENT.md#candidate-recovery-fixture), including a staged interruption and retry.
 
