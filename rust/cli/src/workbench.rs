@@ -56,6 +56,13 @@ fn instructions(roots: InstructionRoots<'_>, args: &[&str]) -> Output {
                 ["--active-engine", name] => Some(engine(name)?),
                 _ => return Err(usage()),
             };
+            let stdin_args;
+            let arguments = if *arguments == "-" {
+                stdin_args = read_stdin("instructions.read_failed")?;
+                stdin_args.as_str()
+            } else {
+                *arguments
+            };
             output(execute_instruction_tool(
                 &format!("{action}_instructions"),
                 arguments,
@@ -138,19 +145,21 @@ fn validate(args: &[&str]) -> Output {
     let content = match input {
         ["--text", text] => (*text).into(),
         ["--file", path] => fs::read_to_string(path).map_err(read_error)?,
-        [] => {
-            let mut content = String::new();
-            io::stdin()
-                .read_to_string(&mut content)
-                .map_err(read_error)?;
-            content
-        }
+        [] => read_stdin("validate.read_failed")?,
         _ => return Err(usage()),
     };
     output(
         validate_content(&names, &content)
             .map_err(|message| SessionError::new("validate.unknown_validator", message))?,
     )
+}
+
+fn read_stdin(code: &'static str) -> Result<String, SessionError> {
+    let mut content = String::new();
+    io::stdin()
+        .read_to_string(&mut content)
+        .map_err(|err| SessionError::new(code, err.to_string()))?;
+    Ok(content)
 }
 
 fn engine(name: &str) -> Result<InstructionEngine, SessionError> {

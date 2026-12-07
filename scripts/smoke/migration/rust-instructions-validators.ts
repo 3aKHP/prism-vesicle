@@ -42,8 +42,8 @@ const instructionPath = (root: string) => join(root, "VESICLE.md");
 const fenced = ["```markdown", "# Project guide", "Keep the opening terse.", "```"].join("\n");
 const content = "---\narchetype: pilot\n---\n她不是急着出发而是在等待消息。";
 
-async function native(cwd: string, args: string[], expectedError?: string) {
-  const result = await executeProbe(join(bundle, executable), args, undefined, process.env, cwd);
+async function native(cwd: string, args: string[], expectedError?: string, input?: string) {
+  const result = await executeProbe(join(bundle, executable), args, input, process.env, cwd);
   assert(!result.timedOut, args.slice(0, 2).join(" "));
   assert.equal(result.exit, expectedError ? 1 : 0, result.stderr);
   if (expectedError) {
@@ -62,7 +62,7 @@ async function project(name: string) {
 
 const updateArgs = (args: object) => ({ summary: "Apply an explicit user request.", ...args });
 const instruction = (root: string, action: "read" | "update", args: object) =>
-  native(root, ["instructions", action, "--json", stringify(args), "--active-engine", "etl"]);
+  native(root, ["instructions", action, "--json", "-", "--active-engine", "etl"], undefined, stringify(args));
 const activeSelection = (project: string, engine = "etl") =>
   native(project, ["instructions", "resolve", "--engine", engine]);
 const call = (name: string, args: object) => ({ id: name, name, arguments: stringify(args) });
