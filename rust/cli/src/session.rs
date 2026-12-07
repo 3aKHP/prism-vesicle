@@ -11,6 +11,25 @@ use vesicle_tools::roots::is_writable_project_path;
 
 pub(crate) fn run(args: &[OsString]) -> Result<Value, SessionError> {
     match args {
+        [action, flag, data] if action == "budget-check" && flag == "--budget-json" => {
+            crate::session_compaction::budget(string(data)?)
+        }
+        [action, title_action, root, id, args @ ..] if action == "title" => {
+            crate::session_compaction::title(
+                string(title_action)?,
+                Path::new(root),
+                string(id)?,
+                args,
+            )
+        }
+        [action, root, id, args @ ..]
+            if matches!(
+                action.to_str(),
+                Some("segment" | "context-status" | "compact" | "compact-from-point")
+            ) =>
+        {
+            crate::session_compaction::run(string(action)?, Path::new(root), string(id)?, args)
+        }
         [action, root] if action == "list" => {
             list_sessions(Path::new(root), false).map(Value::Array)
         }

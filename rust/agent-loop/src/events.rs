@@ -1,5 +1,8 @@
-use serde::Serialize;
+use serde::{Serialize, Serializer};
 use serde_json::Value;
+use vesicle_compact::{
+    BudgetCheckResult, CompactCompletion, CompactLifecycle, CompactPhase, CompactionEvent,
+};
 use vesicle_permissions::{PermissionMode, PermissionRequest};
 
 use crate::{
@@ -21,6 +24,36 @@ pub enum AgentLoopEvent {
     PermissionModeRestored {
         mode: PermissionMode,
         downgraded_from_yolo: bool,
+    },
+    CompactCheck {
+        phase: CompactPhase,
+        #[serde(flatten, serialize_with = "serialize_compact_check")]
+        check: BudgetCheckResult,
+    },
+    CompactStarted {
+        #[serde(flatten)]
+        lifecycle: CompactLifecycle,
+    },
+    CompactCompleted {
+        #[serde(flatten)]
+        lifecycle: CompactLifecycle,
+        #[serde(flatten)]
+        completion: CompactCompletion,
+    },
+    CompactFailed {
+        #[serde(flatten)]
+        lifecycle: CompactLifecycle,
+        duration_ms: u64,
+        error_message: String,
+    },
+    CompactCancelled {
+        #[serde(flatten)]
+        lifecycle: CompactLifecycle,
+        duration_ms: u64,
+    },
+    CompactDeferred {
+        phase: CompactPhase,
+        reason: &'static str,
     },
     ProviderRequest {
         iteration: usize,
@@ -81,4 +114,50 @@ pub enum AgentLoopEvent {
     NoProgressBreaker {
         consecutive_failures: usize,
     },
+}
+
+impl From<CompactionEvent> for AgentLoopEvent {
+    fn from(event: CompactionEvent) -> Self {
+        match event {
+            CompactionEvent::Check { phase, check } => Self::CompactCheck { phase, check },
+            CompactionEvent::Started(lifecycle) => Self::CompactStarted { lifecycle },
+            CompactionEvent::Completed {
+                lifecycle,
+                completion,
+            } => Self::CompactCompleted {
+                lifecycle,
+                completion,
+            },
+            CompactionEvent::Failed {
+                lifecycle,
+                duration_ms,
+                error_message,
+            } => Self::CompactFailed {
+                lifecycle,
+                duration_ms,
+                error_message,
+            },
+            CompactionEvent::Cancelled {
+                lifecycle,
+                duration_ms,
+            } => Self::CompactCancelled {
+                lifecycle,
+                duration_ms,
+            },
+        }
+    }
+}
+
+fn serialize_compact_check<S: Serializer>(
+    check: &BudgetCheckResult,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    let mut fields = serde_json::to_value(check).map_err(serde::ser::Error::custom)?;
+    fields["result"] = fields["kind"].take();
+    let object = fields.as_object_mut().expect("budget check fields");
+    object.shift_remove("kind");
+    if let Some(reason) = object.shift_remove("reason") {
+        object.insert("inactiveReason".into(), reason);
+    }
+    fields.serialize(serializer)
 }

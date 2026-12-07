@@ -10,10 +10,10 @@ use crate::{
     provider_state,
 };
 
-pub(crate) const COMPACT_CHECKPOINT_KIND: &str = "compact-checkpoint-v1";
-pub(crate) const NATIVE_KIND: &str = "provider-native-checkpoint";
+pub const COMPACT_CHECKPOINT_KIND: &str = "compact-checkpoint-v1";
+pub const NATIVE_KIND: &str = "provider-native-checkpoint";
 
-pub(crate) fn parse_compact_checkpoint(source: &Value) -> Result<Value, SessionError> {
+pub fn parse_compact_checkpoint(source: &Value) -> Result<Value, SessionError> {
     if !source.is_object() {
         return Err(malformed("payload"));
     }

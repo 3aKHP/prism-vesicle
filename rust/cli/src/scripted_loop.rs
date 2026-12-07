@@ -5,10 +5,11 @@ use std::{
     path::Path,
 };
 
+use crate::session_compaction::ScriptedSummary;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use vesicle_agent_loop::{
-    AgentLoop, LoopOptions, ResolveEngineSwitchResult,
+    AgentLoop, AgentLoopEvent, AutoCompactOptions, LoopOptions, ResolveEngineSwitchResult,
     executor::{
         GuardedFsToolExecutor, HostProcessToolExecutor, ToolExecutionContext, ToolExecutor,
         filesystem_tool_definitions,
@@ -20,6 +21,7 @@ use vesicle_agent_loop::{
     },
     types::LoopResult,
 };
+use vesicle_compact::{Cancellation, CompactionBackend, GenerationDefaults, ModelLimits};
 use vesicle_config::user_directory;
 use vesicle_harness::{AssetStack, bundled_root, load_selection};
 use vesicle_permissions::{
@@ -38,7 +40,7 @@ use vesicle_session::{SessionError, SessionStore, SnapshotOptions, load_session_
 use vesicle_tools::ToolExecutionResult;
 
 pub(super) const USAGE: &str = "\
-Usage: vesicle-rust-dev loop run PROJECT --script FILE --engine ENGINE --prompt TEXT [--session ID]
+Usage: vesicle-rust-dev loop run PROJECT --script FILE --engine ENGINE --prompt TEXT [--session ID] [--auto-compact-json FILE]
        vesicle-rust-dev loop resolve-permission PROJECT SESSION_ID --script FILE --request-id ID --decision allow_once|reject [--plan-hash HASH] [--feedback TEXT]
        vesicle-rust-dev loop resolve-gate PROJECT SESSION_ID --script FILE --tool-call-id ID --decision confirm|reject [--feedback TEXT]
        vesicle-rust-dev loop resolve-question PROJECT SESSION_ID --script FILE --tool-call-id ID --answer-json JSON
@@ -46,8 +48,19 @@ Usage: vesicle-rust-dev loop run PROJECT --script FILE --engine ENGINE --prompt 
        vesicle-rust-dev loop regenerate PROJECT SESSION_ID USER_UUID --script FILE
 
 Options: --permission-mode MANUAL|INERTIA|MOMENTUM|YOLO, --dangerously-skip-permissions, --shell-exec
+--auto-compact-json FILE also applies to permission, gate, and question continuations and regeneration.
 Use --real-shell [--interpreter PREF] with --shell-exec for host execution.
 A script has a rounds array with response, events, or error entries. Approving the scripted shell requires --plan-hash HASH.\n";
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AutoCompactScript {
+    limits: ModelLimits,
+    generation: Option<GenerationDefaults>,
+    turn_max_tokens: Option<f64>,
+    #[serde(flatten)]
+    summary: ScriptedSummary,
+}
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -108,7 +121,7 @@ impl ToolExecutor for ScriptedShell {
     }
 }
 
-pub(super) fn run(args: &[OsString]) -> LoopResult<Value> {
+pub(super) fn run(args: &[OsString], events: &mut Vec<AgentLoopEvent>) -> LoopResult<Value> {
     let mut args = args.iter().map(OsString::as_os_str);
     let action = args.next().and_then(OsStr::to_str).ok_or_else(usage)?;
     let root = Path::new(args.next().ok_or_else(usage)?);
@@ -239,7 +252,24 @@ pub(super) fn run(args: &[OsString]) -> LoopResult<Value> {
         None => (&mut stub, &shell),
     };
     let executor = GuardedFsToolExecutor::new(&assets, Some(extra));
-    let mut events = Vec::new();
+    let mut auto_script: Option<AutoCompactScript> = flags
+        .get("--auto-compact-json")
+        .map(|path| {
+            let text = fs::read_to_string(path)
+                .map_err(|error| diagnostic("loop.script_read_failed", error.to_string()))?;
+            parse_json(&text)
+        })
+        .transpose()?;
+    let auto_compact = auto_script.as_mut().map(|script| AutoCompactOptions {
+        limits: script.limits,
+        generation: script.generation,
+        turn_max_tokens: script.turn_max_tokens,
+        backend: CompactionBackend {
+            summarizer: &mut script.summary,
+            native_hook: None,
+        },
+        cancellation: Cancellation::default(),
+    });
     let mut runner = AgentLoop {
         options: LoopOptions {
             root,
@@ -256,6 +286,7 @@ pub(super) fn run(args: &[OsString]) -> LoopResult<Value> {
             harness: Some(&selection.identity),
         },
         provider: &mut provider,
+        auto_compact,
         executor,
         shell_resolver: Some(resolver),
         on_event: &mut |event| events.push(event),
@@ -341,13 +372,17 @@ pub(super) fn run(args: &[OsString]) -> LoopResult<Value> {
             }
         }
     }
-    Ok(json!({"result": result?, "events": events}))
+    result
 }
 
 fn accepts_value(action: &str, flag: &str) -> bool {
     match flag {
         "--script" | "--permission-mode" | "--interpreter" => true,
         "--engine" | "--prompt" | "--session" => action == "run",
+        "--auto-compact-json" => matches!(
+            action,
+            "run" | "resolve-permission" | "resolve-gate" | "resolve-question" | "regenerate"
+        ),
         "--decision" | "--feedback" => matches!(
             action,
             "resolve-gate" | "resolve-permission" | "resolve-engine-switch"

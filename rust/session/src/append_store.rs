@@ -83,6 +83,22 @@ impl SessionStore {
         self.append_one(Parent::Explicit(parent), record)
     }
 
+    /// Publish a consecutive branch in one staged write, if the source head still owns the session.
+    pub fn append_branch_if_head(
+        &self,
+        expected_head: &str,
+        parent: Option<&str>,
+        records: Vec<Value>,
+    ) -> Result<Vec<Value>, SessionError> {
+        self.append_with(
+            Parent::Branch {
+                expected_head,
+                parent,
+            },
+            records,
+        )
+    }
+
     /// Compare the physical head and publish all explicit-parent records as
     /// one replacement under the append lock.
     pub fn append_at_parents_if_head(
@@ -136,6 +152,24 @@ impl SessionStore {
         self.append_one(Parent::Compare(expected_head), record)
     }
 
+    /// Run the guard under the append lock after checking the head and preparing the record.
+    pub fn append_if_head_guarded(
+        &self,
+        expected_head: &str,
+        record: Value,
+        guard: impl FnOnce() -> Result<(), SessionError>,
+    ) -> Result<Value, SessionError> {
+        let directory = Directory::open(&self.root, false)?;
+        let mut appended = self.append_locked(
+            &directory,
+            Parent::Compare(Some(expected_head)),
+            vec![record],
+            None,
+            guard,
+        )?;
+        Ok(appended.pop().expect("one input record"))
+    }
+
     /// Migration uses the same head comparison and record preparation as an ordinary
     /// CAS append, with an additional exact-source check and atomic publication.
     pub(crate) fn append_migration_if_head(
@@ -150,6 +184,7 @@ impl SessionStore {
             Parent::Compare(expected_head),
             vec![input],
             Some(source),
+            || Ok(()),
         )?;
         Ok(appended.pop().expect("one input record"))
     }
@@ -168,7 +203,7 @@ impl SessionStore {
             return Ok(Vec::new());
         }
         let directory = Directory::open(&self.root, false)?;
-        self.append_locked(&directory, parent, inputs, None)
+        self.append_locked(&directory, parent, inputs, None, || Ok(()))
     }
 
     fn append_locked(
@@ -177,9 +212,10 @@ impl SessionStore {
         parent: Parent<'_>,
         inputs: Vec<Value>,
         archived_source: Option<&str>,
+        guard: impl FnOnce() -> Result<(), SessionError>,
     ) -> Result<Vec<Value>, SessionError> {
         let _lock = SessionLock::acquire(directory, format!("{}.jsonl.lock", self.session_id))?;
-        self.append_under_lock(directory, parent, inputs, archived_source)
+        self.append_under_lock(directory, parent, inputs, archived_source, guard)
     }
 
     fn append_under_lock(
@@ -188,6 +224,7 @@ impl SessionStore {
         parent: Parent<'_>,
         inputs: Vec<Value>,
         archived_source: Option<&str>,
+        guard: impl FnOnce() -> Result<(), SessionError>,
     ) -> Result<Vec<Value>, SessionError> {
         let name = format!("{}.jsonl", self.session_id);
         let mut file = match directory.open_file(&name, FileAccess::Update) {
@@ -204,6 +241,8 @@ impl SessionStore {
             Parent::ExplicitBatch { parents, .. } => Some(parents),
             _ => None,
         };
+        let stage = archived_source.is_some()
+            || matches!(parent, Parent::ExplicitBatch { .. } | Parent::Branch { .. });
         let parent = parent.resolve(&records)?;
         if archived_source.is_some_and(|source| source != text) {
             return Err(SessionError::new(
@@ -219,9 +258,11 @@ impl SessionStore {
             inputs,
             &text,
         )?;
-        if archived_source.is_some() || explicit_parents.is_some() {
+        if stage {
             drop(file);
-            StagedFile::write(directory, &[text.as_bytes(), &bytes])?.replace(&name)?;
+            let staged = StagedFile::write(directory, &[text.as_bytes(), &bytes])?;
+            guard()?;
+            staged.replace(&name)?;
             return Ok(appended);
         }
         #[cfg(unix)]
@@ -234,6 +275,7 @@ impl SessionStore {
         if original_len + bytes.len() as u64 > MAX_SESSION_BYTES {
             return Err(SessionError::input_too_large());
         }
+        guard()?;
         if let Err(error) = file.write_all(&bytes) {
             file.set_len(original_len)
                 .and_then(|()| file.sync_data())
@@ -276,6 +318,7 @@ impl HeadWriter<'_> {
             },
             vec![value],
             None,
+            || Ok(()),
         )?;
         self.records.extend(appended);
         Ok(())
@@ -287,6 +330,7 @@ impl HeadWriter<'_> {
             Parent::Compare(Some(self.head_uuid())),
             vec![value],
             None,
+            || Ok(()),
         )?;
         self.records.extend(appended);
         Ok(())
@@ -304,6 +348,10 @@ pub(crate) enum Parent<'a> {
         expected_head: &'a str,
         parents: &'a [&'a str],
     },
+    Branch {
+        expected_head: &'a str,
+        parent: Option<&'a str>,
+    },
     Compare(Option<&'a str>),
 }
 
@@ -312,6 +360,13 @@ impl<'a> Parent<'a> {
         let actual = head(records);
         match self {
             Self::Tail => Ok(actual),
+            Self::Branch {
+                expected_head,
+                parent,
+            } => {
+                require_head(Some(expected_head), actual)?;
+                Self::Explicit(parent).resolve(records)
+            }
             Self::Compare(expected) => {
                 require_head(expected, actual)?;
                 Ok(actual)
