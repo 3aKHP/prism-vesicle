@@ -1,0 +1,146 @@
+[
+  {
+    "type": "function",
+    "function": {
+      "name": "request_confirmation",
+      "description": "Pause the workflow and ask the user to confirm or reject the current blueprint, plan, or phase artifact before proceeding. Rejection may include change requests or discussion; empty rejection is valid and means the model should ask what to change. Only call this when the active engine prompt instructs a stop gate (e.g. ETL blueprint-confirmation or phase-confirmation). Do not call it for ordinary conversation.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "gate": {
+            "type": "string",
+            "description": "The stop gate identifier declared by the active engine profile (e.g. \"blueprint-confirmation\"). Must match a gate the engine declared."
+          },
+          "summary": {
+            "type": "string",
+            "description": "Compact human-readable summary of what is being confirmed. Rendered verbatim above the gate options. For ETL: include the current blueprint or phase artifact, written file paths when applicable, and the proposed next phase."
+          },
+          "options": {
+            "type": "array",
+            "description": "Optional custom option labels. When omitted the host shows the standard Confirm/Reject pair. Each option carries a canonical decision the host knows how to act on.",
+            "items": {
+              "type": "object",
+              "properties": {
+                "label": {
+                  "type": "string"
+                },
+                "decision": {
+                  "type": "string",
+                  "enum": [
+                    "confirm",
+                    "reject"
+                  ]
+                },
+                "hint": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "label",
+                "decision"
+              ],
+              "additionalProperties": false
+            }
+          }
+        },
+        "required": [
+          "gate",
+          "summary"
+        ],
+        "additionalProperties": false
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "ask_user_question",
+      "description": "Pause and ask the user one clarifying single-select question with 2 to 4 concrete options. Use this only when the answer materially affects the next action and cannot be inferred safely. The host automatically appends Skip and open-ended answer fallbacks.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "header": {
+            "type": "string",
+            "description": "Very short label for the question, such as \"Engine\", \"Scope\", or \"Style\"."
+          },
+          "question": {
+            "type": "string",
+            "description": "The complete question to ask the user. Keep it clear, specific, and phrased as a question."
+          },
+          "options": {
+            "type": "array",
+            "minItems": 2,
+            "maxItems": 4,
+            "description": "Mutually exclusive choices. Do not include Skip or open-ended fallback options; the host appends those fallbacks automatically.",
+            "items": {
+              "type": "object",
+              "properties": {
+                "label": {
+                  "type": "string",
+                  "description": "Short user-visible option label, ideally 1 to 5 words."
+                },
+                "description": {
+                  "type": "string",
+                  "description": "One sentence explaining the option's impact or tradeoff."
+                }
+              },
+              "required": [
+                "label",
+                "description"
+              ],
+              "additionalProperties": false
+            }
+          }
+        },
+        "required": [
+          "header",
+          "question",
+          "options"
+        ],
+        "additionalProperties": false
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "request_engine_switch",
+      "description": "Pause the workflow and ask the user to confirm switching to another Prism engine profile. Use this when a different engine should own the next workflow step. The host will not switch silently: confirmed switches take effect on future turns, while rejection is returned to the current engine so it can discuss or revise the handoff.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "targetEngine": {
+            "type": "string",
+            "enum": [
+              "etl",
+              "runtime",
+              "evaluate",
+              "weaver",
+              "weaver-orch",
+              "dyad"
+            ],
+            "description": "The Prism engine profile that should handle future turns."
+          },
+          "reason": {
+            "type": "string",
+            "description": "Why this engine switch is appropriate now."
+          },
+          "handoffSummary": {
+            "type": "string",
+            "description": "Compact handoff state for the target engine: relevant artifacts, decisions, current workflow state, and what continuity must be preserved."
+          },
+          "recommendedNextAction": {
+            "type": "string",
+            "description": "Optional concrete next action the target engine should take after the user confirms."
+          }
+        },
+        "required": [
+          "targetEngine",
+          "reason",
+          "handoffSummary"
+        ],
+        "additionalProperties": false
+      }
+    }
+  }
+]

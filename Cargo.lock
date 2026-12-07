@@ -2361,6 +2361,20 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
+name = "vesicle-agent-loop"
+version = "2.0.0-dev.1"
+dependencies = [
+ "serde",
+ "serde_json",
+ "tempfile",
+ "vesicle-checkpoints",
+ "vesicle-harness",
+ "vesicle-permissions",
+ "vesicle-session",
+ "vesicle-tools",
+]
+
+[[package]]
 name = "vesicle-attachments"
 version = "2.0.0-dev.1"
 dependencies = [
@@ -2394,10 +2408,12 @@ dependencies = [
  "tempfile",
  "tokio",
  "url",
+ "vesicle-agent-loop",
  "vesicle-attachments",
  "vesicle-checkpoints",
  "vesicle-config",
  "vesicle-harness",
+ "vesicle-permissions",
  "vesicle-session",
  "vesicle-tools",
 ]
@@ -2447,6 +2463,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "vesicle-permissions"
+version = "2.0.0-dev.1"
+dependencies = [
+ "chrono",
+ "getrandom 0.4.3",
+ "serde",
+ "serde_json",
+ "sha2",
+]
+
+[[package]]
 name = "vesicle-provider-probe"
 version = "2.0.0-dev.1"
 dependencies = [
@@ -2466,7 +2493,6 @@ name = "vesicle-session"
 version = "2.0.0-dev.1"
 dependencies = [
  "chrono",
- "getrandom 0.4.3",
  "indexmap",
  "rustix",
  "serde",
@@ -2474,6 +2500,7 @@ dependencies = [
  "sha2",
  "tempfile",
  "vesicle-attachments",
+ "vesicle-permissions",
 ]
 
 [[package]]

@@ -26,3 +26,5 @@ vesicle-config = { path = "../config" }
 vesicle-harness = { path = "../harness" }
 vesicle-checkpoints = { path = "../checkpoints" }
 vesicle-tools = { path = "../tools" }
+vesicle-permissions = { path = "../permissions" }
+vesicle-agent-loop = { path = "../agent-loop" }

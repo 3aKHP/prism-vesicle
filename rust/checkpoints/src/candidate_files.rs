@@ -8,8 +8,8 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use vesicle_session::{
     CandidateFileState, SessionError, SessionStore, SnapshotHead, active_session_branch,
-    append_candidate_selection, enumerate_candidate_leaves, load_session_records,
-    owner_fork_of_leaf, parse_candidate_file_state, validate_candidate_leaf,
+    append_candidate_selection, load_session_records, owner_fork_of_leaf,
+    parse_candidate_file_state, validate_candidate_leaf,
 };
 use vesicle_tools::{
     guarded_fs::Kind,
@@ -35,7 +35,7 @@ const DEGRADED: &str = "candidate-file-degraded";
 
 /// Identifies the exact bundle preserved before restoring a regenerate baseline.
 pub struct PreservedCandidate {
-    bundle_uuid: String,
+    pub bundle_uuid: String,
 }
 
 fn parse_manifest(metadata: &Value) -> Option<CandidateFileState> {
@@ -104,6 +104,19 @@ pub fn ensure_candidate_post_state(
     session: &str,
     leaf: &str,
 ) -> Result<Option<PreservedCandidate>> {
+    let store = SessionStore::open(root, session)?;
+    let mut head = store
+        .head_uuid()?
+        .ok_or_else(|| error("checkpoint.inactive_candidate", "The session is empty."))?;
+    ensure_candidate_post_state_if_head(root, session, leaf, &mut head)
+}
+
+pub fn ensure_candidate_post_state_if_head(
+    root: &Path,
+    session: &str,
+    leaf: &str,
+    expected_head: &mut String,
+) -> Result<Option<PreservedCandidate>> {
     if !file_checkpointing_enabled() {
         return Ok(None);
     }
@@ -111,6 +124,7 @@ pub fn ensure_candidate_post_state(
     let _lock = disk.lock()?;
     let store = SessionStore::open(root, session)?;
     let records = load_session_records(root, session)?;
+    require_physical_head(&records, expected_head)?;
     let fork = validate_candidate_leaf(&records, leaf)?;
     let branch = active_session_branch(&records, SnapshotHead::Latest)?;
     if content_leaf(&branch) != Some(leaf) {
@@ -119,15 +133,7 @@ pub fn ensure_candidate_post_state(
             "Only the active candidate can be captured.",
         ));
     }
-    capture_departing(
-        &disk,
-        &store,
-        session,
-        &records,
-        &mut physical_head(&records),
-        fork,
-        leaf,
-    )
+    capture_departing(&disk, &store, session, &records, expected_head, fork, leaf)
 }
 
 fn capture_departing(
@@ -163,9 +169,8 @@ fn capture_departing(
     if ledger.file_checkpoint_is_tainted(fork) {
         metadata["taintedByHostProcess"] = json!(true);
     }
-    let appended =
-        store.append_at_parents_if_head(expected_head, vec![(leaf, system_record(metadata))])?;
-    *expected_head = uuid(&appended[0]).into();
+    let appended = store.append_if_head(Some(expected_head), system_record(metadata))?;
+    *expected_head = uuid(&appended).into();
     Ok(Some(PreservedCandidate {
         bundle_uuid: expected_head.clone(),
     }))
@@ -426,110 +431,131 @@ fn apply_manifest(
 }
 
 pub fn restore_fork_baseline(root: &Path, session: &str, fork: &str) -> Result<Vec<String>> {
+    let store = SessionStore::open(root, session)?;
+    let head = store
+        .head_uuid()?
+        .ok_or_else(|| error("checkpoint.invalid_turn", "The session is empty."))?;
+    restore_fork_baseline_if_head(root, session, fork, &head)
+}
+
+pub fn restore_fork_baseline_if_head(
+    root: &Path,
+    session: &str,
+    fork: &str,
+    expected_head: &str,
+) -> Result<Vec<String>> {
     if !file_checkpointing_enabled() {
         return Ok(Vec::new());
     }
     let disk = Disk::open(root)?;
     let _lock = disk.lock()?;
+    let store = SessionStore::open(root, session)?;
     let records = load_session_records(root, session)?;
     let baseline = fork_turn_pre_state(&records, fork)?;
-    apply_file_checkpoint_entries(&disk, session, &baseline, |change| change(), || Ok(()))
+    store.with_expected_head(expected_head, || {
+        apply_file_checkpoint_entries(&disk, session, &baseline, |change| change(), || Ok(()))
+    })
 }
 
-/// Return to the prior candidate after an interrupted regenerate. The caller
-/// retains the original failure even if file or selection compensation fails.
+/// Restore the departing state only while the failed regeneration owns the
+/// physical head. The conversation can be restored without a file bundle.
 pub fn compensate_failed_regenerate_file_state(
     root: &Path,
     session: &str,
     fork: &str,
-    previous: &str,
-    pre_run_records: &[Value],
-    preserved: Option<&PreservedCandidate>,
+    previous_head: &str,
+    expected_head: &str,
+    preserved_bundle_uuid: Option<&str>,
 ) -> Result<()> {
     let disk = Disk::open(root)?;
     let _lock = disk.lock()?;
     let store = SessionStore::open(root, session)?;
     let records = load_session_records(root, session)?;
-    let previous_owner = validate_candidate_leaf(&records, previous)?;
-    let mut expected_head = physical_head(&records);
+    require_physical_head(&records, expected_head)?;
+    let previous_branch = active_session_branch(&records, SnapshotHead::At(previous_head))?;
+    let previous_candidate = content_leaf(&previous_branch).and_then(|leaf| {
+        validate_candidate_leaf(&records, leaf)
+            .ok()
+            .map(|owner| (leaf, owner))
+    });
+    let mut expected = expected_head.to_owned();
     let mut events = Vec::new();
-    let disk_started = Cell::new(false);
-    let file_result = (|| {
-        let Some(preserved) = preserved.filter(|_| file_checkpointing_enabled()) else {
-            return Ok(());
-        };
-        let manifest = records
-            .iter()
-            .find(|record| {
-                uuid(record) == preserved.bundle_uuid && record["metadata"]["leafUuid"] == previous
-            })
-            .and_then(|record| parse_manifest(&record["metadata"]))
-            .ok_or_else(|| {
-                error(
-                    "checkpoint.missing_preserved_candidate",
-                    "The preserved pre-regenerate file bundle is unavailable.",
-                )
-            })?;
-        let old: HashSet<_> = pre_run_records.iter().map(uuid).collect();
-        let candidates = enumerate_candidate_leaves(&records, fork)?;
-        let failed = candidates
-            .iter()
-            .map(|record| uuid(record))
-            .rfind(|leaf| *leaf != previous && !old.contains(leaf));
+    let mut file_result: Result<()> = Ok(());
+    if let Some(bundle_uuid) = preserved_bundle_uuid
+        && let Some((previous, owner)) = previous_candidate
+    {
+        let failed_branch = active_session_branch(&records, SnapshotHead::At(expected_head))?;
+        let failed = content_leaf(&failed_branch).filter(|leaf| {
+            *leaf != previous
+                && validate_candidate_leaf(&records, leaf).is_ok_and(|owner| owner == fork)
+        });
         if let Some(failed) = failed
             && let Err(failure) = capture_departing(
                 &disk,
                 &store,
                 session,
                 &records,
-                &mut expected_head,
+                &mut expected,
                 fork,
                 failed,
             )
-            && failure.code == "session.head_changed"
+            && matches!(
+                failure.code,
+                "session.head_changed" | "session.commit_uncertain"
+            )
         {
             return Err(failure);
         }
-        match apply_manifest(
-            &disk,
-            session,
-            manifest,
-            guard_first_change(&store, &expected_head, &disk_started),
-            || Ok(()),
-        ) {
-            Ok(_) => {
-                events.push((previous, file_event(RESTORED, fork, previous)));
-                Ok(())
+        file_result = (|| {
+            let manifest = records
+                .iter()
+                .find(|record| {
+                    uuid(record) == bundle_uuid && record["metadata"]["leafUuid"] == previous
+                })
+                .and_then(|record| parse_manifest(&record["metadata"]))
+                .ok_or_else(|| {
+                    error(
+                        "checkpoint.missing_preserved_candidate",
+                        "The preserved pre-regenerate file bundle is unavailable.",
+                    )
+                })?;
+            store.with_expected_head(&expected, || {
+                apply_manifest(&disk, session, manifest, |change| change(), || Ok(()))
+            })?;
+            Ok(())
+        })();
+        match &file_result {
+            Err(failure) if failure.code == "session.head_changed" => {
+                return file_result;
             }
-            Err(failure) => {
-                if let Some(failed) = failed {
-                    events.push((failed, file_event(DEGRADED, fork, failed)));
-                }
-                events.push((previous, file_event(DEGRADED, fork, previous)));
-                Err(failure)
-            }
+            Err(_) => events.push((previous, file_event(DEGRADED, owner, previous))),
+            Ok(()) => events.push((previous, file_event(RESTORED, owner, previous))),
         }
-    })();
-    let result = match file_result {
-        Err(failure) if failure.code == "session.head_changed" => Err(failure),
-        file_result => {
-            let selection = append_candidate_selection(
-                &store,
-                &records,
-                &expected_head,
-                previous_owner,
-                previous,
-                events,
-            );
-            // A stale selection must be reported even if restoring files also failed.
-            selection.and(file_result)
-        }
-    };
-    result.map_err(|failure| {
-        if failure.code == "session.head_changed" && disk_started.get() {
-            head_changed_during_restore(failure)
-        } else {
-            failure
-        }
-    })
+    }
+    if let Some((previous, owner)) = previous_candidate {
+        events.push((
+            previous,
+            system_record(json!({
+                "kind": "candidate-selection", "forkPointUuid": owner, "selectedLeafUuid": previous,
+            })),
+        ));
+    }
+    if previous_candidate.is_none_or(|(leaf, _)| leaf != previous_head) {
+        events.push((
+            previous_head,
+            system_record(json!({"kind": "regenerate-aborted"})),
+        ));
+    }
+    store.append_at_parents_if_head(&expected, events)?;
+    file_result
+}
+
+fn require_physical_head(records: &[Value], expected: &str) -> Result<()> {
+    if records.last().map(uuid) != Some(expected) {
+        return Err(error(
+            "session.head_changed",
+            "The session head changed before the checkpoint operation.",
+        ));
+    }
+    Ok(())
 }

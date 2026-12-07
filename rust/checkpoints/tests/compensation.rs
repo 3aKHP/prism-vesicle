@@ -75,7 +75,6 @@ fn verify_compensation(recapture: bool) {
         )
         .unwrap();
     }
-    let before = load_session_records(root, "fixture").unwrap();
     let preserved = ensure_candidate_post_state(root, "fixture", &previous)
         .unwrap()
         .unwrap();
@@ -98,8 +97,8 @@ fn verify_compensation(recapture: bool) {
         "fixture",
         &fork,
         &previous,
-        &before,
-        Some(&preserved),
+        reply["uuid"].as_str().unwrap(),
+        Some(&preserved.bundle_uuid),
     )
     .unwrap();
     assert_eq!(

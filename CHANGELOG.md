@@ -8,6 +8,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ### Added
 
+- **Rust Agent Loop and tool permissions.** The offline development CLI runs bounded scripted turns with guarded file checkpoints, four permission modes, and interaction continuations bound to request IDs and the verified Harness identity. Regeneration can restore the departing conversation and preserved files after a failed continuation. Linux and native Windows smoke lanes verify terminal provider commit and TypeScript session replay.
+
 - **Rust file checkpoints, candidate switching, and rewind.** The development CLI can initialize a checkpoint at prompt start and captures per-turn backups before guarded mutations. It can preview and switch full-manifest candidates, restore the regeneration baseline, mark host-process taint, and rewind files or conversation. The Linux and native Windows smoke compares TypeScript results and verifies recovery after a partial restore.
 
 - **Rust guarded filesystem tools.** The development CLI can list schemas and execute all 15 guarded tools with the active verified Harness. The filesystem crate owns project roots and the pre-mutation capture hook. A Linux and native Windows smoke compares results with TypeScript and checks the native path boundary.

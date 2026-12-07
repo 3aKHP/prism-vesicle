@@ -1,0 +1,22 @@
+[package]
+name = "vesicle-agent-loop"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+vesicle-permissions = { path = "../permissions" }
+vesicle-session = { path = "../session" }
+vesicle-checkpoints = { path = "../checkpoints" }
+vesicle-tools = { path = "../tools" }
+vesicle-harness = { path = "../harness" }
+
+[dev-dependencies]
+tempfile.workspace = true
