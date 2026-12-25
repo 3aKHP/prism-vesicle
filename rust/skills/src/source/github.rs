@@ -43,7 +43,17 @@ pub trait GitHubHttpClient {
 
 pub struct ReqwestGitHubClient {
     client: reqwest::Client,
-    runtime: tokio::runtime::Runtime,
+    runtime: Option<tokio::runtime::Runtime>,
+}
+
+impl Drop for ReqwestGitHubClient {
+    fn drop(&mut self) {
+        if let Some(rt) = self.runtime.take()
+            && tokio::runtime::Handle::try_current().is_ok()
+        {
+            rt.shutdown_background();
+        }
+    }
 }
 
 impl ReqwestGitHubClient {
@@ -57,31 +67,37 @@ impl ReqwestGitHubClient {
             .timeout(Duration::from_secs(60))
             .build()
             .map_err(|error| format!("Failed to construct GitHub HTTP client: {error}"))?;
-        Ok(Self { client, runtime })
+        Ok(Self {
+            client,
+            runtime: Some(runtime),
+        })
     }
 
     fn fetch_blocking(&self, url: &str, token: Option<&str>) -> Result<GitHubHttpResponse, String> {
-        self.runtime.block_on(async {
-            let mut request = self
-                .client
-                .get(url)
-                .header("User-Agent", "prism-vesicle")
-                .header("Accept", "application/vnd.github+json");
-            if let Some(token) = token.filter(|t| !t.is_empty()) {
-                request = request.bearer_auth(token);
-            }
-            let response = request
-                .send()
-                .await
-                .map_err(|error| format!("GitHub request failed: {error}"))?;
-            let status = response.status().as_u16();
-            let body = response
-                .bytes()
-                .await
-                .map_err(|error| format!("Failed to read GitHub response body: {error}"))?
-                .to_vec();
-            Ok(GitHubHttpResponse { status, body })
-        })
+        self.runtime
+            .as_ref()
+            .expect("runtime alive before drop")
+            .block_on(async {
+                let mut request = self
+                    .client
+                    .get(url)
+                    .header("User-Agent", "prism-vesicle")
+                    .header("Accept", "application/vnd.github+json");
+                if let Some(token) = token.filter(|t| !t.is_empty()) {
+                    request = request.bearer_auth(token);
+                }
+                let response = request
+                    .send()
+                    .await
+                    .map_err(|error| format!("GitHub request failed: {error}"))?;
+                let status = response.status().as_u16();
+                let body = response
+                    .bytes()
+                    .await
+                    .map_err(|error| format!("Failed to read GitHub response body: {error}"))?
+                    .to_vec();
+                Ok(GitHubHttpResponse { status, body })
+            })
     }
 }
 

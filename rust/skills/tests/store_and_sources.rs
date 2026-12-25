@@ -10,12 +10,12 @@ use std::{
 
 use vesicle_skills::{
     CreateSkillOptions, CreateSkillScope, GitHubHttpClient, GitHubHttpResponse,
-    InstallSnapshotOptions, InstallSourceOptions, SkillDraftErrorCode, SkillDraftTarget,
-    SkillRepoShape, SkillSourceKind, SkillStoreErrorCode, create_skill, detect_skill_repo,
-    inspect_skill_draft, install_from_github, install_from_local_path, install_snapshot,
-    install_snapshot_create_only, list_skill_versions, mutex::with_file_mutex, parse_github_url,
-    publish_skill_draft, read_active_index, read_provenance, rollback_skill, set_skill_enabled,
-    skill_store_directory, uninstall_skill, update_skill,
+    InstallSnapshotOptions, InstallSourceOptions, ReqwestGitHubClient, SkillDraftErrorCode,
+    SkillDraftTarget, SkillRepoShape, SkillSourceKind, SkillStoreErrorCode, create_skill,
+    detect_skill_repo, inspect_skill_draft, install_from_github, install_from_local_path,
+    install_snapshot, install_snapshot_create_only, list_skill_versions, mutex::with_file_mutex,
+    parse_github_url, publish_skill_draft, read_active_index, read_provenance, rollback_skill,
+    set_skill_enabled, skill_store_directory, uninstall_skill, update_skill,
 };
 
 fn make_source(parent: &Path, name: &str, body: &str) -> PathBuf {
@@ -485,6 +485,9 @@ fn concurrent_installs_lock_contention_and_create_only_draft_publication() {
 
 #[tokio::test]
 async fn github_install_works_inside_async_runtime_and_rejects_symlinked_root_skill() {
+    // Constructing and dropping ReqwestGitHubClient inside a Tokio runtime must not panic.
+    let _ = ReqwestGitHubClient::new().unwrap();
+
     let tmp = tempfile::tempdir().unwrap();
     let cfg = tmp.path().join("cfg");
     let sha = "b".repeat(40);
