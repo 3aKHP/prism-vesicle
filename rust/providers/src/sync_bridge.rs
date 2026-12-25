@@ -1,6 +1,6 @@
 //! Synchronous `vesicle_agent_loop::provider::ProviderAdapter` bridge for async core adapters.
 
-use std::sync::mpsc;
+use std::sync::{OnceLock, mpsc};
 
 use vesicle_agent_loop::provider::{
     ProviderAdapter, ProviderStream, ProviderStreamEvent, VesicleRequest, VesicleResponse,
@@ -53,18 +53,40 @@ impl Drop for ChannelProviderStream {
     }
 }
 
+/// Process-wide shared Tokio runtime so synchronous `ProviderAdapter` calls share
+/// one stable I/O reactor across `AgentLoop` rounds (enabling persistent WebSocket reuse
+/// and idle keepalive/close watchers between turns).
+fn shared_runtime() -> Result<&'static tokio::runtime::Runtime, String> {
+    static RUNTIME: OnceLock<Result<tokio::runtime::Runtime, String>> = OnceLock::new();
+    RUNTIME
+        .get_or_init(|| {
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+                .map_err(|err| format!("Failed to start provider runtime: {err}"))
+        })
+        .as_ref()
+        .map_err(Clone::clone)
+}
+
 impl ProviderAdapter for CoreProviderAdapter {
     fn complete(&mut self, request: &VesicleRequest<'_>) -> Result<VesicleResponse, String> {
         let adapter = self.clone();
         let owned = OwnedRequest::from_vesicle(request);
-        run_blocking_async(move || async move {
+        let runtime = shared_runtime()?;
+        let (tx, rx) = mpsc::channel();
+        runtime.spawn(async move {
             let defaults = adapter.config();
             let req = build_provider_request(&owned, defaults, None);
-            adapter
+            let outcome = adapter
                 .complete_async(&req)
                 .await
-                .map_err(|err| err.to_string())
-        })
+                .map_err(|err| err.to_string());
+            let _ = tx.send(outcome);
+        });
+        rx.recv()
+            .map_err(|_| "Provider runtime task terminated before returning a result.".to_owned())?
     }
 
     fn stream<'a>(&'a mut self, request: &'a VesicleRequest<'_>) -> Option<ProviderStream<'a>> {
@@ -79,47 +101,42 @@ impl ProviderAdapter for CoreProviderAdapter {
             stream_cancel.cancel();
         }
         let worker_cancel = stream_cancel.clone();
-        // Unbounded channel avoids blocking the single-threaded Tokio reactor while
-        // still detecting consumer drop immediately via `send(...) -> Err`.
         let (tx, rx) = mpsc::channel::<Result<ProviderStreamEvent, String>>();
 
-        std::thread::spawn(move || {
-            let runtime = match tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-            {
-                Ok(rt) => rt,
-                Err(err) => {
-                    let _ = tx.send(Err(format!("Failed to start provider runtime: {err}")));
-                    return;
-                }
-            };
+        let runtime = match shared_runtime() {
+            Ok(rt) => rt,
+            Err(err) => {
+                let _ = tx.send(Err(err));
+                return Some(Box::new(ChannelProviderStream {
+                    rx,
+                    cancel: stream_cancel,
+                }));
+            }
+        };
 
-            runtime.block_on(async move {
-                // Propagate parent cancellation into this stream's token.
-                let forward_cancel = worker_cancel.clone();
-                let forwarder = tokio::spawn(async move {
-                    parent_cancel.cancelled().await;
-                    forward_cancel.cancel();
-                });
-
-                let defaults = adapter.config();
-                let req = build_provider_request(&owned, defaults, Some(&worker_cancel));
-                let emit_tx = tx.clone();
-                let emit_cancel = worker_cancel.clone();
-                let result = adapter
-                    .stream_async(&req, move |event| {
-                        if emit_tx.send(Ok(event)).is_err() {
-                            emit_cancel.cancel();
-                        }
-                    })
-                    .await;
-                forwarder.abort();
-
-                if let Err(err) = result {
-                    let _ = tx.send(Err(err.to_string()));
-                }
+        runtime.spawn(async move {
+            let forward_cancel = worker_cancel.clone();
+            let forwarder = tokio::spawn(async move {
+                parent_cancel.cancelled().await;
+                forward_cancel.cancel();
             });
+
+            let defaults = adapter.config();
+            let req = build_provider_request(&owned, defaults, Some(&worker_cancel));
+            let emit_tx = tx.clone();
+            let emit_cancel = worker_cancel.clone();
+            let result = adapter
+                .stream_async(&req, move |event| {
+                    if emit_tx.send(Ok(event)).is_err() {
+                        emit_cancel.cancel();
+                    }
+                })
+                .await;
+            forwarder.abort();
+
+            if let Err(err) = result {
+                let _ = tx.send(Err(err.to_string()));
+            }
         });
 
         Some(Box::new(ChannelProviderStream {
@@ -147,30 +164,5 @@ fn build_provider_request<'a>(
         project_root: defaults.project_root.as_deref(),
         cancel: cancel_override.or(Some(&defaults.cancel)),
         on_retry: defaults.on_retry.as_ref(),
-    }
-}
-
-fn run_blocking_async<F, Fut, T>(work: F) -> Result<T, String>
-where
-    F: FnOnce() -> Fut + Send + 'static,
-    Fut: std::future::Future<Output = Result<T, String>>,
-    T: Send + 'static,
-{
-    if tokio::runtime::Handle::try_current().is_ok() {
-        std::thread::spawn(move || {
-            let runtime = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .map_err(|err| format!("Failed to start provider runtime: {err}"))?;
-            runtime.block_on(work())
-        })
-        .join()
-        .map_err(|_| "Provider runtime worker thread panicked.".to_owned())?
-    } else {
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .map_err(|err| format!("Failed to start provider runtime: {err}"))?;
-        runtime.block_on(work())
     }
 }

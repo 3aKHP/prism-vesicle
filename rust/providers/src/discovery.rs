@@ -135,7 +135,7 @@ pub async fn discover_models(request: &DiscoveryRequest) -> Result<DiscoveryResu
                 ProviderProtocol::GeminiGenerateContent => {
                     page_url.query_pairs_mut().append_pair("pageToken", token);
                 }
-                ProviderProtocol::OpenAiChatCompatible => {}
+                ProviderProtocol::OpenAiChatCompatible | ProviderProtocol::OpenAiResponses => {}
             }
         }
 
@@ -301,7 +301,7 @@ fn next_page_token(protocol: ProviderProtocol, document: &Value) -> Option<Strin
             .map(str::trim)
             .filter(|value| !value.is_empty())
             .map(str::to_owned),
-        ProviderProtocol::OpenAiChatCompatible => None,
+        ProviderProtocol::OpenAiChatCompatible | ProviderProtocol::OpenAiResponses => None,
     }
 }
 
@@ -362,7 +362,9 @@ fn normalize_discovery_endpoints(
 
     let clean_path = url.path().trim_end_matches('/');
     let normalized_path = match protocol {
-        ProviderProtocol::OpenAiChatCompatible | ProviderProtocol::AnthropicMessages => {
+        ProviderProtocol::OpenAiChatCompatible
+        | ProviderProtocol::OpenAiResponses
+        | ProviderProtocol::AnthropicMessages => {
             if clean_path.to_ascii_lowercase().ends_with("/v1") {
                 clean_path.to_owned()
             } else {
@@ -400,7 +402,7 @@ fn normalize_discovery_endpoints(
 
 fn discovery_headers(request: &DiscoveryRequest) -> Result<HeaderMap, ProviderError> {
     let (mut headers, default_auth) = match request.protocol {
-        ProviderProtocol::OpenAiChatCompatible => (
+        ProviderProtocol::OpenAiChatCompatible | ProviderProtocol::OpenAiResponses => (
             open_ai_chat_headers(request.user_agent.as_deref())?,
             AuthMethod::Bearer,
         ),
@@ -440,7 +442,9 @@ fn parse_discovered_models(
     models: &mut Vec<DiscoveredModel>,
 ) {
     match protocol {
-        ProviderProtocol::OpenAiChatCompatible | ProviderProtocol::AnthropicMessages => {
+        ProviderProtocol::OpenAiChatCompatible
+        | ProviderProtocol::OpenAiResponses
+        | ProviderProtocol::AnthropicMessages => {
             let entries = document
                 .get("data")
                 .and_then(Value::as_array)

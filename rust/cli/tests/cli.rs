@@ -136,3 +136,142 @@ fn provider_discover_and_complete_use_user_registry_and_dotenv() {
 
     server.join().expect("server thread finished cleanly");
 }
+
+#[test]
+fn provider_complete_supports_openai_responses_and_gates_web_search_by_profile() {
+    use std::{
+        fs,
+        io::{Read, Write},
+        net::TcpListener,
+        thread,
+    };
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+    let port = listener.local_addr().unwrap().port();
+
+    let server = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("accept responses request");
+        let mut buf = [0u8; 4096];
+        let _ = stream.read(&mut buf);
+        let response_body = r#"{"id":"resp_cli","status":"completed","output":[{"id":"ws_1","type":"web_search_call","status":"completed","action":{"type":"search","query":"cli query"}},{"id":"msg_1","type":"message","role":"assistant","content":[{"type":"output_text","text":"Responses CLI ok"}]}]}"#;
+        let reply = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            response_body.len(),
+            response_body
+        );
+        stream.write_all(reply.as_bytes()).unwrap();
+    });
+
+    let config_home = tempfile::TempDir::new().unwrap();
+    let app_dir = config_home.path().join("prism-vesicle");
+    fs::create_dir_all(&app_dir).unwrap();
+    fs::write(
+        app_dir.join("providers.yaml"),
+        format!(
+            "\
+default:
+  provider: openai-pub
+  model: gpt-5.6
+
+providers:
+  openai-pub:
+    protocol: openai-responses
+    responsesProfile: openai-public
+    baseUrl: http://127.0.0.1:{port}/v1
+    apiKeyEnv: OPENAI_MOCK_KEY
+    models:
+      - id: gpt-5.6
+        capabilities:
+          builtinWebSearch: true
+  codex-relay:
+    protocol: openai-responses
+    responsesProfile: codex-http-relay
+    baseUrl: http://127.0.0.1:{port}/v1
+    apiKeyEnv: OPENAI_MOCK_KEY
+    models:
+      - id: gpt-5.6
+        capabilities:
+          builtinWebSearch: true
+"
+        ),
+    )
+    .unwrap();
+    fs::write(app_dir.join(".env"), "OPENAI_MOCK_KEY=sk-resp-cli\n").unwrap();
+
+    let run_isolated = |args: &[&str]| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_vesicle-rust-dev"));
+        for key in [
+            "VESICLE_PROVIDERS_FILE",
+            "VESICLE_CONFIG_DIR",
+            "VESICLE_HOST_CONFIG_DIR",
+            "APPDATA",
+            "XDG_CONFIG_HOME",
+            "VESICLE_PROVIDER_PROXY",
+        ] {
+            cmd.env_remove(key);
+        }
+        cmd.args(args)
+            .env("VESICLE_CONFIG_DIR", &app_dir)
+            .env("APPDATA", config_home.path())
+            .env("XDG_CONFIG_HOME", config_home.path())
+            .output()
+            .expect("run provider subcommand")
+    };
+
+    // openai-public with builtinWebSearch: true admits --web-search and returns report.
+    let ok = run_isolated(&[
+        "provider",
+        "complete",
+        "--provider",
+        "openai-pub",
+        "--prompt",
+        "search",
+        "--web-search",
+    ]);
+    assert!(
+        ok.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&ok.stderr)
+    );
+    let json: serde_json::Value = serde_json::from_slice(&ok.stdout).unwrap();
+    assert_eq!(json["response"]["content"], "Responses CLI ok");
+    assert_eq!(
+        json["response"]["webSearch"]["queries"],
+        serde_json::json!(["cli query"])
+    );
+
+    // codex-http-relay does NOT admit --web-search even if model capability is set.
+    let denied = run_isolated(&[
+        "provider",
+        "complete",
+        "--provider",
+        "codex-relay",
+        "--prompt",
+        "search",
+        "--web-search",
+    ]);
+    assert!(!denied.status.success());
+    let stderr = String::from_utf8_lossy(&denied.stderr);
+    assert!(stderr.contains("provider.web_search_unsupported"));
+
+    // Engine without `web_search` in default_tools (e.g. `stage`) must reject `--web-search`
+    // even when protocol, profile (`openai-public`), and model (`builtinWebSearch: true`) admit it.
+    let project_dir = tempfile::TempDir::new().unwrap();
+    let denied_engine = run_isolated(&[
+        "provider",
+        "run",
+        project_dir.path().to_str().unwrap(),
+        "--engine",
+        "stage",
+        "--provider",
+        "openai-pub",
+        "--prompt",
+        "search",
+        "--web-search",
+    ]);
+    assert!(!denied_engine.status.success());
+    let engine_stderr = String::from_utf8_lossy(&denied_engine.stderr);
+    assert!(engine_stderr.contains("provider.web_search_unsupported"));
+
+    server.join().expect("server thread finished cleanly");
+}

@@ -21,6 +21,7 @@ use vesicle_permissions::PermissionRuntimeOptions;
 use vesicle_providers::{
     AuthMethod, DiscoveryRequest, ProviderAdapterConfig, ProviderProtocol, ProviderRequest,
     ReasoningTier, create_core_provider_adapter, discover_models, merge_generation,
+    protocol_admits_builtin_web_search,
 };
 use vesicle_session::SessionError;
 
@@ -212,6 +213,18 @@ fn run_loop<'a>(mut args: impl Iterator<Item = &'a OsStr>) -> Result<Value, Sess
         .map(|value| serde_json::from_value(json!(value)).map_err(|_| usage()))
         .transpose()?;
 
+    let config_dir = user_directory().map_err(|code| error(code, code))?;
+    let config_path = Path::new(&config_dir);
+    let bundle = bundled_root().map_err(|code| error(code, code))?;
+    let selection = load_selection(root, config_path, &bundle).map_err(|code| error(code, code))?;
+    let assets = AssetStack::new(&selection, root, config_path, &bundle);
+    let (profile, system, _) =
+        crate::prompt::load_engine_prompt(&assets, engine).map_err(SessionError::from)?;
+    let engine_admits_web_search = profile
+        .default_tools
+        .iter()
+        .any(|name| name == "web_search");
+
     let mut adapter_config = load_adapter_config(
         flags.get("--provider").copied(),
         flags.get("--model").copied(),
@@ -224,10 +237,22 @@ fn run_loop<'a>(mut args: impl Iterator<Item = &'a OsStr>) -> Result<Value, Sess
     }
     if web_search {
         require_web_search_support(&adapter_config)?;
+        if !engine_admits_web_search {
+            return Err(error(
+                "provider.web_search_unsupported",
+                format!(
+                    "Engine '{engine}' does not include 'web_search' in its model-visible tool surface."
+                ),
+            ));
+        }
         adapter_config.default_web_search = true;
+    } else {
+        adapter_config.default_web_search =
+            adapter_config.default_web_search && engine_admits_web_search;
     }
     adapter_config.streaming = stream;
     adapter_config.project_root = Some(root.to_path_buf());
+    adapter_config.session_id = flags.get("--session").copied().map(str::to_owned);
 
     let vision_enabled = adapter_config.vision_enabled;
     let model_ref = ModelRef {
@@ -236,14 +261,6 @@ fn run_loop<'a>(mut args: impl Iterator<Item = &'a OsStr>) -> Result<Value, Sess
     };
     let mut provider = create_core_provider_adapter(adapter_config)
         .map_err(|err| error("provider.init_failed", err.to_string()))?;
-
-    let config_dir = user_directory().map_err(|code| error(code, code))?;
-    let config_path = Path::new(&config_dir);
-    let bundle = bundled_root().map_err(|code| error(code, code))?;
-    let selection = load_selection(root, config_path, &bundle).map_err(|code| error(code, code))?;
-    let assets = AssetStack::new(&selection, root, config_path, &bundle);
-    let (profile, system, _) =
-        crate::prompt::load_engine_prompt(&assets, engine).map_err(SessionError::from)?;
 
     let mut tools = filesystem_tool_definitions();
     tools.retain(|tool| {
@@ -350,14 +367,18 @@ fn parse_generation_override(
 }
 
 fn require_web_search_support(config: &ProviderAdapterConfig) -> Result<(), SessionError> {
-    if config.protocol != ProviderProtocol::GeminiGenerateContent {
-        return Err(error(
-            "provider.web_search_unsupported",
-            format!(
+    if !protocol_admits_builtin_web_search(config.protocol, config.responses_profile) {
+        let detail = match config.responses_profile {
+            Some(profile) => format!(
+                "Protocol '{}' with profile '{}' does not admit provider-native built-in web search.",
+                config.protocol, profile
+            ),
+            None => format!(
                 "Protocol '{}' does not support provider-native built-in web search in the core provider runtime.",
                 config.protocol
             ),
-        ));
+        };
+        return Err(error("provider.web_search_unsupported", detail));
     }
     if !config.builtin_web_search_capable {
         return Err(error(
