@@ -526,7 +526,10 @@ pub fn normalize_mcp_tool_result(payload: &Value) -> McpToolCallResult {
                             content_index,
                             mime_type: optional_mime_type(record),
                             scheme: reference_scheme(
-                                record.get("uri").or_else(|| record.get("url")),
+                                record
+                                    .get("uri")
+                                    .filter(|v| !v.is_null())
+                                    .or_else(|| record.get("url")),
                             ),
                         });
                     }

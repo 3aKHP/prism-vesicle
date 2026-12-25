@@ -4,7 +4,7 @@ use serde::Serialize;
 use serde_json::Value;
 use vesicle_config::{
     ConfigError, ConfigView, Dotenv, McpRegistry as ConfigMcpRegistry,
-    McpServer as ConfigMcpServer, ValidationReport, add_mcp, remove_mcp, validate_configuration,
+    McpServer as ConfigMcpServer, add_mcp, remove_mcp,
 };
 
 use crate::types::{
@@ -52,7 +52,7 @@ impl From<&McpServerConfig> for RedactedMcpServerSummary {
             id: server.id.clone(),
             enabled: server.enabled,
             transport: server.transport,
-            url: server.url.clone(),
+            url: redact_server_url(&server.url),
             negotiation: server.negotiation,
             protocol_version: server.protocol_version.clone(),
             supported_protocol_versions: server.supported_protocol_versions.clone(),
@@ -64,6 +64,22 @@ impl From<&McpServerConfig> for RedactedMcpServerSummary {
             enabled_engines: server.enabled_engines.clone(),
         }
     }
+}
+
+/// Strip userinfo, query parameters, and fragments from a configured MCP URL so
+/// `.env`-expanded query secrets never leak in list/status views.
+pub fn redact_server_url(raw_url: &str) -> String {
+    let Ok(mut parsed) = url::Url::parse(raw_url) else {
+        return "<invalid-url>".to_owned();
+    };
+    if !matches!(parsed.scheme(), "http" | "https") || parsed.host().is_none() {
+        return "<invalid-url>".to_owned();
+    }
+    let _ = parsed.set_username("");
+    let _ = parsed.set_password(None);
+    parsed.set_query(None);
+    parsed.set_fragment(None);
+    parsed.into()
 }
 
 pub fn redact_headers(headers: &BTreeMap<String, String>) -> BTreeMap<String, String> {
@@ -160,12 +176,6 @@ pub fn add_mcp_server(json_entry: &str) -> Result<Value, McpError> {
 /// comments, ordering, and `.env` slots via `vesicle-config`.
 pub fn remove_mcp_server(server_id: &str) -> Result<Value, McpError> {
     remove_mcp(server_id).map_err(from_config_error)
-}
-
-/// Validate host configuration (including `mcp.yaml` + `.env` expansion) via
-/// `vesicle-config`.
-pub fn validate_host_config() -> Result<ValidationReport, McpError> {
-    validate_configuration().map_err(from_config_error)
 }
 
 pub(crate) fn from_config_error(error: ConfigError) -> McpError {

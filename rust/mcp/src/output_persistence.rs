@@ -1,4 +1,8 @@
-use std::path::Path;
+use std::{
+    fs::{self, Metadata},
+    io::{Error, ErrorKind},
+    path::{Path, PathBuf},
+};
 
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -11,6 +15,10 @@ pub const MCP_INLINE_PREVIEW_BYTES: usize = 4 * 1024;
 
 const MAX_ARG_SLUG_CHARS: usize = 40;
 const MAX_BASE_NAME_CHARS: usize = 80;
+const WINDOWS_RESERVED_NAMES: &[&str] = &[
+    "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
+    "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+];
 
 #[derive(Clone, Debug)]
 pub struct McpOutputPersistenceTarget {
@@ -38,19 +46,99 @@ pub fn mcp_output_session_dir(session_id: &str) -> String {
     format!("tmp/mcp-output/{session_id}")
 }
 
-fn validate_session_id(session_id: &str) -> Result<(), std::io::Error> {
+fn validate_session_id(session_id: &str) -> Result<(), Error> {
     if session_id.is_empty()
         || session_id == "."
         || session_id == ".."
-        || session_id.contains(['/', '\\', '\0'])
         || session_id.contains("..")
+        || session_id.ends_with(['.', ' '])
+        || session_id.chars().any(|ch| {
+            ch.is_control() || matches!(ch, '/' | '\\' | '<' | '>' | ':' | '"' | '|' | '?' | '*')
+        })
     {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
+        return Err(Error::new(
+            ErrorKind::InvalidInput,
             "invalid MCP output persistence session id",
         ));
     }
+    let stem = session_id
+        .split('.')
+        .next()
+        .unwrap_or(session_id)
+        .to_ascii_uppercase();
+    if WINDOWS_RESERVED_NAMES.contains(&stem.as_str()) {
+        return Err(Error::new(
+            ErrorKind::InvalidInput,
+            "reserved Windows device name cannot be used as session id",
+        ));
+    }
     Ok(())
+}
+
+fn is_redirected(metadata: &Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        metadata.file_attributes() & 0x400 != 0 // FILE_ATTRIBUTE_REPARSE_POINT
+    }
+    #[cfg(not(windows))]
+    {
+        metadata.file_type().is_symlink()
+    }
+}
+
+fn ensure_safe_dirs(root_dir: &Path, session_id: &str) -> Result<(PathBuf, PathBuf), Error> {
+    let root = fs::canonicalize(root_dir)?;
+    if !root.is_dir() {
+        return Err(Error::new(
+            ErrorKind::NotADirectory,
+            "project root is not a directory",
+        ));
+    }
+    let mut current = root.clone();
+    let mut session_dir = PathBuf::new();
+    for (idx, component) in ["tmp", "mcp-output", session_id, "blob"].iter().enumerate() {
+        current.push(component);
+        match fs::create_dir(&current) {
+            Ok(()) => {}
+            Err(err) if err.kind() == ErrorKind::AlreadyExists => {}
+            Err(err) => return Err(err),
+        }
+        let meta = fs::symlink_metadata(&current)?;
+        if is_redirected(&meta) || !meta.is_dir() {
+            return Err(Error::new(
+                ErrorKind::PermissionDenied,
+                "refused redirected or non-directory scratch path component",
+            ));
+        }
+        let canonical = fs::canonicalize(&current)?;
+        if !canonical.starts_with(&root) {
+            return Err(Error::new(
+                ErrorKind::PermissionDenied,
+                "scratch path escaped project root",
+            ));
+        }
+        if idx == 2 {
+            session_dir = current.clone();
+        }
+    }
+    Ok((session_dir, current))
+}
+
+fn write_non_redirected_file(path: &Path, bytes: &[u8]) -> Result<(), Error> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if is_redirected(&meta) || !meta.is_file() {
+                return Err(Error::new(
+                    ErrorKind::PermissionDenied,
+                    "refused writing to redirected or non-regular destination",
+                ));
+            }
+        }
+        Err(err) if err.kind() == ErrorKind::NotFound => {}
+        Err(err) => return Err(err),
+    }
+    fs::write(path, bytes)
 }
 
 /// Persist one MCP call's text and decoded images under
@@ -60,18 +148,16 @@ pub async fn persist_mcp_output(
     target: &McpOutputPersistenceTarget,
     text: &str,
     images: &[PersistableMcpImage],
-) -> Result<PersistedMcpOutput, std::io::Error> {
+) -> Result<PersistedMcpOutput, Error> {
     validate_session_id(&target.session_id)?;
     let session_rel = mcp_output_session_dir(&target.session_id);
-    let dir = root_dir.join(&session_rel);
-    let blob_dir = dir.join("blob");
-    tokio::fs::create_dir_all(&blob_dir).await?;
+    let (dir, blob_dir) = ensure_safe_dirs(root_dir, &target.session_id)?;
     let base = persistence_base_name(target);
 
     let mut text_path = None;
     if !text.is_empty() {
         let filename = format!("{base}.txt");
-        tokio::fs::write(dir.join(&filename), text.as_bytes()).await?;
+        write_non_redirected_file(&dir.join(&filename), text.as_bytes())?;
         text_path = Some(format!("{session_rel}/{filename}"));
     }
 
@@ -79,7 +165,7 @@ pub async fn persist_mcp_output(
     for (index, image) in images.iter().enumerate() {
         let ext = image_extension(&image.media_type);
         let filename = format!("{base}-image-{}.{ext}", index + 1);
-        tokio::fs::write(blob_dir.join(&filename), &image.bytes).await?;
+        write_non_redirected_file(&blob_dir.join(&filename), &image.bytes)?;
         image_paths.push(format!("{session_rel}/blob/{filename}"));
     }
 

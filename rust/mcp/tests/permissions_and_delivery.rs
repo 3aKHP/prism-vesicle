@@ -18,10 +18,11 @@ use vesicle_config::Dotenv;
 use vesicle_mcp::{
     MCP_INLINE_PREVIEW_BYTES, MCP_INLINE_TRUNCATE_THRESHOLD_BYTES, McpCallOutputPersistence,
     McpCancellation, McpConfig, McpExecutionContext, McpNegotiationMode,
-    McpOutputPersistenceOptions, McpRegistry, McpRegistryOptions, McpResultDeliveryContext,
-    McpServerConfig, McpToolCall, RedactedMcpServerSummary, compose_mcp_output_persistence_hint,
+    McpOutputPersistenceOptions, McpOutputPersistenceTarget, McpPermissionDecision, McpRegistry,
+    McpRegistryOptions, McpResultDeliveryContext, McpServerConfig, McpToolCall,
+    RedactedMcpServerSummary, authorize_mcp_call, compose_mcp_output_persistence_hint,
     deliver_mcp_tool_result, mcp_output_session_dir, mcp_permission_class,
-    normalize_mcp_tool_result, parse_mcp_config,
+    normalize_mcp_tool_result, parse_mcp_config, persist_mcp_output,
 };
 use vesicle_permissions::{PermissionClass, PermissionMode, PermissionResolution, timestamp};
 
@@ -570,7 +571,7 @@ fn config_parsing_env_expansion_and_header_redaction_match_ts_contract() {
 servers:
   prts:
     transport: http
-    url: https://mcp.example.test/prts/mcp
+    url: https://mcp.example.test/prts/mcp?token=${MCP_TOKEN}#frag
     negotiation: auto
     supportedProtocolVersions: [\"2026-07-28\"]
     headers:
@@ -594,10 +595,12 @@ servers:
         Some("fallback")
     );
 
-    // Redacted summary must never leak expanded secrets.
+    // Redacted summary must never leak expanded secrets in headers or URL query/fragment.
     let redacted = RedactedMcpServerSummary::from(srv);
     let serialized = serde_json::to_string(&redacted).unwrap();
     assert!(!serialized.contains("super-secret-value"));
+    assert!(!serialized.contains("token="));
+    assert_eq!(redacted.url, "https://mcp.example.test/prts/mcp");
     assert_eq!(
         redacted.headers.get("Authorization").map(String::as_str),
         Some("<redacted>")
@@ -606,4 +609,58 @@ servers:
     // Missing required env var must fail config parsing.
     let empty_env = Dotenv::parse("").unwrap();
     assert!(parse_mcp_config(yaml, "mcp.yaml", &empty_env).is_err());
+
+    // Non-namespaced tool alias must fail closed in authorize_mcp_call.
+    let non_mcp = authorize_mcp_call(
+        SESSION_ID,
+        "call-raw",
+        "read_file",
+        "{}",
+        PermissionMode::Momentum,
+        None,
+    )
+    .unwrap();
+    assert!(matches!(non_mcp, McpPermissionDecision::Denied { .. }));
+}
+
+#[tokio::test]
+async fn persistence_rejects_windows_reserved_session_ids_and_symlink_escapes() {
+    let root = tempdir().unwrap();
+    for bad_session in ["CON", "nul.txt", "COM1", "bad:name", "trailing.", "a/b"] {
+        let target = McpOutputPersistenceTarget {
+            session_id: bad_session.into(),
+            tool_call_id: "c1".into(),
+            server_id: "srv".into(),
+            tool_name: "tool".into(),
+            arguments: "{}".into(),
+        };
+        assert!(
+            persist_mcp_output(root.path(), &target, "body", &[])
+                .await
+                .is_err(),
+            "session id {bad_session:?} must be rejected"
+        );
+    }
+
+    #[cfg(unix)]
+    {
+        let outside = tempdir().unwrap();
+        fs::create_dir_all(root.path().join("tmp")).unwrap();
+        std::os::unix::fs::symlink(outside.path(), root.path().join("tmp").join("mcp-output"))
+            .unwrap();
+        let target = McpOutputPersistenceTarget {
+            session_id: SESSION_ID.into(),
+            tool_call_id: "c2".into(),
+            server_id: "srv".into(),
+            tool_name: "tool".into(),
+            arguments: "{}".into(),
+        };
+        assert!(
+            persist_mcp_output(root.path(), &target, "body", &[])
+                .await
+                .is_err(),
+            "symlinked tmp/mcp-output must be rejected"
+        );
+        assert!(fs::read_dir(outside.path()).unwrap().next().is_none());
+    }
 }

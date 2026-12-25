@@ -100,6 +100,7 @@ impl McpRegistry {
                 .map(|server| {
                     disconnected_status(
                         server,
+                        server.enabled,
                         if server.enabled {
                             "global MCP disabled".to_owned()
                         } else {
@@ -130,7 +131,11 @@ impl McpRegistry {
                 return Err(McpError::cancelled());
             }
             if !server.enabled {
-                statuses.push(disconnected_status(server, "server disabled".to_owned()));
+                statuses.push(disconnected_status(
+                    server,
+                    false,
+                    "server disabled".to_owned(),
+                ));
                 continue;
             }
             if let Some(engine_id) = engine
@@ -139,6 +144,7 @@ impl McpRegistry {
             {
                 statuses.push(disconnected_status(
                     server,
+                    false,
                     format!("not enabled for {engine_id}"),
                 ));
                 continue;
@@ -586,11 +592,11 @@ fn describe_connection(server: &McpServerConfig, info: &McpConnectionInfo) -> St
     server.url.clone()
 }
 
-fn disconnected_status(server: &McpServerConfig, detail: String) -> McpServerStatus {
+fn disconnected_status(server: &McpServerConfig, enabled: bool, detail: String) -> McpServerStatus {
     McpServerStatus {
         id: server.id.clone(),
         transport: server.transport,
-        enabled: false,
+        enabled,
         connected: false,
         tool_count: 0,
         negotiation: Some(server.negotiation),

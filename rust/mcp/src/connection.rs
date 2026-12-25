@@ -5,7 +5,7 @@ use rmcp::{
     model::{
         CallToolRequest, CallToolRequestParams, ClientCapabilities, ClientConfig, CustomRequest,
         CustomResult, ElicitRequestParams, ElicitResult, ErrorCode, ErrorData, Implementation,
-        ListToolsRequest, PaginatedRequestParams, ProtocolVersion, ServerResult,
+        ListToolsRequest, PaginatedRequestParams, ProtocolVersion, RequestId, ServerResult,
     },
     service::{ClientInitializeError, PeerRequestOptions, RequestContext, RunningService},
     transport::{
@@ -18,7 +18,8 @@ use tokio::sync::Mutex;
 
 use crate::{
     transport::{
-        MAX_SSE_EVENT_BYTES, REDIRECT_REFUSED_MESSAGE, TransportDiagnostics, VesicleHttpClient,
+        MAX_SSE_EVENT_BYTES, REDIRECT_REFUSED_MESSAGE, RequestDiag, TransportDiagnostics,
+        VesicleHttpClient, bounded_timeout,
     },
     types::{
         McpCancellation, McpError, McpFailureKind, McpNegotiationMode, McpProtocolEra, McpRawTool,
@@ -115,10 +116,43 @@ impl ClientHandler for VesicleClientHandler {
     }
 }
 
+/// Ensures per-request diagnostic entries are always cleaned up even if the
+/// owning future is dropped mid-flight.
+struct RequestDiagGuard {
+    diagnostics: TransportDiagnostics,
+    id: Option<RequestId>,
+}
+
+impl RequestDiagGuard {
+    fn new(diagnostics: TransportDiagnostics, id: RequestId) -> Self {
+        Self {
+            diagnostics,
+            id: Some(id),
+        }
+    }
+
+    fn take(mut self) -> RequestDiag {
+        self.id
+            .take()
+            .map(|id| self.diagnostics.take_request_diag(&id))
+            .unwrap_or_default()
+    }
+}
+
+impl Drop for RequestDiagGuard {
+    fn drop(&mut self) {
+        if let Some(id) = self.id.take() {
+            self.diagnostics.remove_request_diag(&id);
+        }
+    }
+}
+
 struct ActiveConnection {
     service: Option<RunningService<RoleClient, VesicleClientHandler>>,
     diagnostics: TransportDiagnostics,
     info: McpConnectionInfo,
+    reconnecting: bool,
+    closed: bool,
 }
 
 pub struct McpConnection {
@@ -156,7 +190,6 @@ impl McpConnection {
         match first_attempt {
             Ok(tools) => Ok(tools),
             Err(error) if error.cancelled => Err(error),
-            Err(error) if is_redirect_error(&error) => Err(error),
             Err(error) if should_reconnect_after_list_error(&error) => {
                 if self.reconnect(cancel).await {
                     self.list_tools_once(cancel).await
@@ -177,9 +210,9 @@ impl McpConnection {
         if cancel.is_some_and(McpCancellation::is_cancelled) {
             return Err(McpError::cancelled());
         }
-        let timeout = request_timeout(&self.config);
+        let timeout = bounded_timeout(self.config.timeout_seconds);
 
-        let (pending, diagnostics) = {
+        let (pending, diag_guard) = {
             let guard = self.state.lock().await;
             let Some(service) = guard.service.as_ref() else {
                 return Err(McpError::classified(
@@ -187,23 +220,23 @@ impl McpConnection {
                     format!("MCP server {} is disconnected.", self.config.id),
                 ));
             };
-            guard.diagnostics.reset_call_state();
             let params = CallToolRequestParams::new(name.to_owned()).with_arguments(arguments);
             let mut options = PeerRequestOptions::default();
             options.timeout = Some(timeout);
             let handle = service
                 .send_cancellable_request(CallToolRequest::new(params).into(), options)
                 .await
-                .map_err(|err| classify_service_error(err, &guard.diagnostics))?;
-            (handle, guard.diagnostics.clone())
+                .map_err(|err| classify_service_error(err, &RequestDiag::default()))?;
+            let diag_guard = RequestDiagGuard::new(guard.diagnostics.clone(), handle.id.clone());
+            (handle, diag_guard)
         };
 
         let response = await_cancellable(pending, timeout, cancel).await;
-        let raw_captured = diagnostics.take_raw_tool_result();
+        let diag = diag_guard.take();
 
         match response {
             Ok(ServerResult::CallToolResult(result)) => {
-                let raw = match raw_captured {
+                let raw = match diag.raw_tool_result {
                     Some(raw) => raw,
                     None => serde_json::to_value(&result).map_err(|_| {
                         McpError::classified(
@@ -237,15 +270,27 @@ impl McpConnection {
                     self.config.id
                 ),
             )),
-            Err(error) if error.cancelled => Err(error),
-            Err(error) => {
-                if diagnostics.redirect_refused() {
-                    return Err(McpError::classified(
-                        McpFailureKind::Routing,
-                        REDIRECT_REFUSED_MESSAGE,
-                    ));
+            Err(AwaitFailure::Cancelled) => Err(McpError::cancelled()),
+            Err(AwaitFailure::Timeout) => Err(McpError::classified(
+                McpFailureKind::Timeout,
+                "MCP request timed out.",
+            )),
+            Err(AwaitFailure::Service(service_err)) => {
+                let classified = classify_service_error(service_err, &diag);
+                if classified.failure_kind == Some(McpFailureKind::Routing) {
+                    return Err(classified);
                 }
-                if is_connection_level_error(&error, &diagnostics) {
+                if classified.failure_kind == Some(McpFailureKind::Auth) {
+                    return Err(classified);
+                }
+                // SDK strict deserialization may reject content Vesicle accepts;
+                // fall back to the raw payload captured by the transport wrapper.
+                if diag.parse_failed
+                    && let Some(raw) = diag.raw_tool_result
+                {
+                    return Ok(normalize_tool_call_result(&raw));
+                }
+                if is_connection_level_error(&classified, &diag) {
                     // Never replay tools/call after a connection-level failure;
                     // best-effort reconnect for subsequent turns only.
                     let _ = self.reconnect(None).await;
@@ -257,10 +302,7 @@ impl McpConnection {
                         ),
                     ));
                 }
-                if let Some(raw) = raw_captured {
-                    return Ok(normalize_tool_call_result(&raw));
-                }
-                Err(error)
+                Err(classified)
             }
         }
     }
@@ -268,6 +310,7 @@ impl McpConnection {
     pub async fn close(&self) -> Result<(), McpError> {
         let service = {
             let mut guard = self.state.lock().await;
+            guard.closed = true;
             guard.service.take()
         };
         if let Some(service) = service {
@@ -280,7 +323,7 @@ impl McpConnection {
         &self,
         cancel: Option<&McpCancellation>,
     ) -> Result<Vec<McpRawTool>, McpError> {
-        let timeout = request_timeout(&self.config);
+        let timeout = bounded_timeout(self.config.timeout_seconds);
         let mut tools = Vec::new();
         let mut cursor: Option<String> = None;
         let mut seen_cursors = HashSet::new();
@@ -289,7 +332,7 @@ impl McpConnection {
             if cancel.is_some_and(McpCancellation::is_cancelled) {
                 return Err(McpError::cancelled());
             }
-            let (pending, diagnostics) = {
+            let (pending, diag_guard) = {
                 let guard = self.state.lock().await;
                 let Some(service) = guard.service.as_ref() else {
                     return Err(McpError::classified(
@@ -297,7 +340,6 @@ impl McpConnection {
                         format!("MCP server {} is disconnected.", self.config.id),
                     ));
                 };
-                guard.diagnostics.reset_http_state();
                 let request = cursor
                     .as_ref()
                     .map(|c| {
@@ -311,11 +353,14 @@ impl McpConnection {
                 let handle = service
                     .send_cancellable_request(request.into(), options)
                     .await
-                    .map_err(|err| classify_service_error(err, &guard.diagnostics))?;
-                (handle, guard.diagnostics.clone())
+                    .map_err(|err| classify_service_error(err, &RequestDiag::default()))?;
+                let diag_guard =
+                    RequestDiagGuard::new(guard.diagnostics.clone(), handle.id.clone());
+                (handle, diag_guard)
             };
 
             let response = await_cancellable(pending, timeout, cancel).await;
+            let diag = diag_guard.take();
             let result = match response {
                 Ok(ServerResult::ListToolsResult(list)) => list,
                 Ok(_) => {
@@ -327,14 +372,15 @@ impl McpConnection {
                         ),
                     ));
                 }
-                Err(error) => {
-                    if diagnostics.redirect_refused() {
-                        return Err(McpError::classified(
-                            McpFailureKind::Routing,
-                            REDIRECT_REFUSED_MESSAGE,
-                        ));
-                    }
-                    return Err(error);
+                Err(AwaitFailure::Cancelled) => return Err(McpError::cancelled()),
+                Err(AwaitFailure::Timeout) => {
+                    return Err(McpError::classified(
+                        McpFailureKind::Timeout,
+                        "MCP request timed out.",
+                    ));
+                }
+                Err(AwaitFailure::Service(service_err)) => {
+                    return Err(classify_service_error(service_err, &diag));
                 }
             };
 
@@ -367,28 +413,51 @@ impl McpConnection {
                     }
                     cursor = Some(next_cursor);
                 }
-                None => break,
+                None => return Ok(tools),
             }
         }
-        Ok(tools)
+
+        Err(McpError::classified(
+            McpFailureKind::Protocol,
+            format!(
+                "MCP server {} exceeded maximum tools/list pagination depth ({MAX_TOOL_LIST_PAGES}).",
+                self.config.id
+            ),
+        ))
     }
 
     async fn reconnect(&self, cancel: Option<&McpCancellation>) -> bool {
         let (old_service, next_gen) = {
             let mut guard = self.state.lock().await;
+            if guard.closed || guard.reconnecting {
+                return false;
+            }
+            guard.reconnecting = true;
             (guard.service.take(), guard.info.generation + 1)
         };
         if let Some(old) = old_service {
             close_service(old).await;
         }
-        match establish_connection(&self.config, next_gen, cancel).await {
-            Ok(active) => {
-                let mut guard = self.state.lock().await;
-                *guard = active;
-                true
+        let established = establish_connection(&self.config, next_gen, cancel).await;
+        let orphan_to_close = {
+            let mut guard = self.state.lock().await;
+            guard.reconnecting = false;
+            match established {
+                Ok(mut active) => {
+                    if guard.closed {
+                        active.service.take()
+                    } else {
+                        *guard = active;
+                        return true;
+                    }
+                }
+                Err(_) => return false,
             }
-            Err(_) => false,
+        };
+        if let Some(orphan) = orphan_to_close {
+            close_service(orphan).await;
         }
+        false
     }
 }
 
@@ -462,7 +531,7 @@ async fn open_single_era(
     };
 
     let handler = VesicleClientHandler::new(&config.protocol_version);
-    let timeout = request_timeout(config);
+    let timeout = bounded_timeout(config.timeout_seconds);
     let serve_fut = handler.serve_with_lifecycle(transport, lifecycle);
 
     let result = match cancel {
@@ -479,7 +548,8 @@ async fn open_single_era(
     let service = match result {
         Ok(Ok(service)) => service,
         Ok(Err(err)) => {
-            return Err(classify_init_error(err, check_discovery, &diagnostics));
+            let init_diag = diagnostics.take_init_diag();
+            return Err(classify_init_error(err, check_discovery, &init_diag));
         }
         Err(_) => {
             return Err(McpError::classified(
@@ -488,6 +558,9 @@ async fn open_single_era(
             ));
         }
     };
+
+    // Discard startup diagnostics now that handshake/discovery succeeded.
+    diagnostics.reset_init();
 
     let peer_info = service.peer_info();
     let protocol_version = peer_info
@@ -516,14 +589,22 @@ async fn open_single_era(
         service: Some(service),
         diagnostics,
         info,
+        reconnecting: false,
+        closed: false,
     })
+}
+
+enum AwaitFailure {
+    Cancelled,
+    Timeout,
+    Service(ServiceError),
 }
 
 async fn await_cancellable(
     mut handle: rmcp::service::RequestHandle<RoleClient>,
     timeout: Duration,
     cancel: Option<&McpCancellation>,
-) -> Result<ServerResult, McpError> {
+) -> Result<ServerResult, AwaitFailure> {
     match cancel {
         Some(token) => {
             let wait_cancel = token.cancelled();
@@ -538,18 +619,15 @@ async fn await_cancellable(
             };
             match outcome {
                 Ok(Ok(Ok(server_result))) => Ok(server_result),
-                Ok(Ok(Err(service_err))) => Err(classify_raw_service_error(service_err)),
-                Ok(Err(_)) => Err(McpError::classified(
-                    McpFailureKind::Transport,
-                    "MCP transport closed before response completed.",
-                )),
+                Ok(Ok(Err(service_err))) => Err(AwaitFailure::Service(service_err)),
+                Ok(Err(_)) => Err(AwaitFailure::Service(ServiceError::TransportClosed)),
                 Err(true) => {
                     let _ = tokio::time::timeout(
                         Duration::from_secs(2),
                         handle.cancel(Some("cancelled".to_owned())),
                     )
                     .await;
-                    Err(McpError::cancelled())
+                    Err(AwaitFailure::Cancelled)
                 }
                 Err(false) => {
                     let _ = tokio::time::timeout(
@@ -557,16 +635,15 @@ async fn await_cancellable(
                         handle.cancel(Some("timeout".to_owned())),
                     )
                     .await;
-                    Err(McpError::classified(
-                        McpFailureKind::Timeout,
-                        "MCP request timed out.",
-                    ))
+                    Err(AwaitFailure::Timeout)
                 }
             }
         }
         None => match handle.await_response().await {
             Ok(result) => Ok(result),
-            Err(service_err) => Err(classify_raw_service_error(service_err)),
+            Err(ServiceError::Timeout { .. }) => Err(AwaitFailure::Timeout),
+            Err(ServiceError::Cancelled { .. }) => Err(AwaitFailure::Cancelled),
+            Err(service_err) => Err(AwaitFailure::Service(service_err)),
         },
     }
 }
@@ -574,12 +651,12 @@ async fn await_cancellable(
 fn classify_init_error(
     error: ClientInitializeError,
     check_discovery: bool,
-    diagnostics: &TransportDiagnostics,
+    diag: &RequestDiag,
 ) -> McpError {
-    if diagnostics.redirect_refused() {
+    if diag.redirect_refused {
         return McpError::classified(McpFailureKind::Routing, REDIRECT_REFUSED_MESSAGE);
     }
-    if matches!(diagnostics.last_status(), Some(401 | 403)) {
+    if matches!(diag.http_status, Some(401 | 403)) {
         return McpError::classified(McpFailureKind::Auth, redact_message(&error.to_string()));
     }
     match error {
@@ -599,6 +676,12 @@ fn classify_init_error(
             McpError::classified(McpFailureKind::Protocol, redact_message(&err.message))
         }
         ClientInitializeError::TransportError { error, .. } => {
+            if diag.parse_failed {
+                return McpError::classified(
+                    McpFailureKind::Protocol,
+                    redact_message(&error.to_string()),
+                );
+            }
             let text = error.to_string();
             let lower = text.to_ascii_lowercase();
             let kind = if lower.contains("timed out") || lower.contains("timeout") {
@@ -614,17 +697,13 @@ fn classify_init_error(
     }
 }
 
-fn classify_service_error(error: ServiceError, diagnostics: &TransportDiagnostics) -> McpError {
-    if diagnostics.redirect_refused() {
+fn classify_service_error(error: ServiceError, diag: &RequestDiag) -> McpError {
+    if diag.redirect_refused {
         return McpError::classified(McpFailureKind::Routing, REDIRECT_REFUSED_MESSAGE);
     }
-    if matches!(diagnostics.last_status(), Some(401 | 403)) {
+    if matches!(diag.http_status, Some(401 | 403)) {
         return McpError::classified(McpFailureKind::Auth, redact_message(&error.to_string()));
     }
-    classify_raw_service_error(error)
-}
-
-fn classify_raw_service_error(error: ServiceError) -> McpError {
     match error {
         ServiceError::McpError(err) => {
             McpError::classified(McpFailureKind::Protocol, redact_message(&err.message))
@@ -637,22 +716,40 @@ fn classify_raw_service_error(error: ServiceError) -> McpError {
             McpError::classified(McpFailureKind::Transport, "MCP transport closed.")
         }
         ServiceError::TransportSend(err) => {
+            if diag.parse_failed {
+                return McpError::classified(
+                    McpFailureKind::Protocol,
+                    redact_message(&err.to_string()),
+                );
+            }
             let text = err.to_string();
             let lower = text.to_ascii_lowercase();
             if lower.contains("redirect") {
                 return McpError::classified(McpFailureKind::Routing, REDIRECT_REFUSED_MESSAGE);
             }
+            if lower.contains("401")
+                || lower.contains("403")
+                || lower.contains("auth required")
+                || lower.contains("insufficient scope")
+            {
+                return McpError::classified(McpFailureKind::Auth, redact_message(&text));
+            }
+            if diag.http_status == Some(404) || lower.contains("session expired") {
+                return McpError::classified(McpFailureKind::StaleSession, redact_message(&text));
+            }
             if lower.contains("timed out") || lower.contains("timeout") {
                 return McpError::classified(McpFailureKind::Timeout, redact_message(&text));
+            }
+            if lower.contains("unexpected content type")
+                || lower.contains("invalid mcp json")
+                || lower.contains("invalid tools/call json")
+            {
+                return McpError::classified(McpFailureKind::Protocol, redact_message(&text));
             }
             McpError::classified(McpFailureKind::Transport, redact_message(&text))
         }
         other => McpError::classified(McpFailureKind::Protocol, redact_message(&other.to_string())),
     }
-}
-
-fn is_redirect_error(error: &McpError) -> bool {
-    error.failure_kind == Some(McpFailureKind::Routing) || error.message == REDIRECT_REFUSED_MESSAGE
 }
 
 fn should_reconnect_after_list_error(error: &McpError) -> bool {
@@ -662,8 +759,11 @@ fn should_reconnect_after_list_error(error: &McpError) -> bool {
     )
 }
 
-fn is_connection_level_error(error: &McpError, diagnostics: &TransportDiagnostics) -> bool {
-    if matches!(diagnostics.last_status(), Some(404 | 408 | 502 | 503 | 504)) {
+fn is_connection_level_error(error: &McpError, diag: &RequestDiag) -> bool {
+    if diag.redirect_refused || diag.parse_failed || matches!(diag.http_status, Some(401 | 403)) {
+        return false;
+    }
+    if matches!(diag.http_status, Some(404 | 408 | 502 | 503 | 504)) {
         return true;
     }
     matches!(
@@ -682,10 +782,6 @@ fn parse_protocol_version(raw: &str) -> ProtocolVersion {
         other => serde_json::from_value(Value::String(other.to_owned()))
             .unwrap_or(ProtocolVersion::V_2025_03_26),
     }
-}
-
-fn request_timeout(config: &McpServerConfig) -> Duration {
-    Duration::from_secs_f64(config.timeout_seconds.max(1.0))
 }
 
 async fn close_service(service: RunningService<RoleClient, VesicleClientHandler>) {

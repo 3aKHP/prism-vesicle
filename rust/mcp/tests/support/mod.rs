@@ -54,11 +54,29 @@ pub enum MockBehavior {
         target_path: Option<String>,
         tools: Vec<Value>,
     },
+    /// Custom per-request responder for fault-injection & negative discovery tests.
+    Custom(Arc<dyn Fn(&Value) -> CustomResponse + Send + Sync>),
+}
+
+#[derive(Clone)]
+pub enum CustomResponse {
+    Http {
+        status: u16,
+        headers: Vec<(String, String)>,
+        body: Vec<u8>,
+    },
+    /// Hold the connection open until timeout/drop.
+    Hang,
 }
 
 #[derive(Clone)]
 pub enum MockToolOutcome {
     JsonResult(Value),
+    DelayedJsonResult {
+        delay: Duration,
+        result: Value,
+    },
+    RawSseChunks(Vec<Vec<u8>>),
     JsonRpcError {
         code: i64,
         message: String,
@@ -241,6 +259,50 @@ async fn handle_connection(mut stream: TcpStream, state: Arc<ServerState>) {
                 if !keep_going {
                     return;
                 }
+            }
+            MockBehavior::Custom(responder) => {
+                let Ok(parsed) = serde_json::from_slice::<Value>(&req.body) else {
+                    let _ = write_response(&mut stream, 400, "Bad Request", &[], b"").await;
+                    return;
+                };
+                let method = parsed
+                    .get("method")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned();
+                state.observations.lock().unwrap().push(WireObservation {
+                    method,
+                    path: req.path.clone(),
+                    headers: req.headers.clone(),
+                    json_rpc_id: parsed.get("id").cloned(),
+                    has_meta_envelope: false,
+                    tool_name: None,
+                    cancelled_request_id: None,
+                });
+                match responder(&parsed) {
+                    CustomResponse::Http {
+                        status,
+                        headers,
+                        body,
+                    } => {
+                        let hdrs: Vec<(&str, &str)> = headers
+                            .iter()
+                            .map(|(k, v)| (k.as_str(), v.as_str()))
+                            .collect();
+                        let _ = write_response(
+                            &mut stream,
+                            status,
+                            reason_phrase(status),
+                            &hdrs,
+                            &body,
+                        )
+                        .await;
+                    }
+                    CustomResponse::Hang => {
+                        tokio::time::sleep(Duration::from_secs(5)).await;
+                    }
+                }
+                return;
             }
             MockBehavior::Normal {
                 tools,
@@ -453,6 +515,49 @@ async fn handle_json_rpc(
                         &body,
                     )
                     .await;
+                }
+                MockToolOutcome::DelayedJsonResult { delay, mut result } => {
+                    tokio::time::sleep(delay).await;
+                    if state.era == MockEra::Modern
+                        && let Some(obj) = result.as_object_mut()
+                        && !obj.contains_key("resultType")
+                    {
+                        obj.insert("resultType".into(), json!("complete"));
+                        obj.insert("ttlMs".into(), json!(0));
+                        obj.insert("cacheScope".into(), json!("private"));
+                    }
+                    let body = serde_json::to_vec(&json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": result
+                    }))
+                    .unwrap();
+                    let _ = write_response(
+                        stream,
+                        200,
+                        "OK",
+                        &[("Content-Type", "application/json")],
+                        &body,
+                    )
+                    .await;
+                }
+                MockToolOutcome::RawSseChunks(chunks) => {
+                    let header = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n";
+                    if stream.write_all(header.as_bytes()).await.is_ok() {
+                        let _ = stream.flush().await;
+                        for chunk in chunks {
+                            let replaced = String::from_utf8_lossy(&chunk).replace(
+                                "\"__REQ_ID__\"",
+                                &serde_json::to_string(&id).unwrap_or_else(|_| "null".into()),
+                            );
+                            if stream.write_all(replaced.as_bytes()).await.is_err()
+                                || stream.flush().await.is_err()
+                            {
+                                break;
+                            }
+                            tokio::time::sleep(Duration::from_millis(5)).await;
+                        }
+                    }
                 }
                 MockToolOutcome::JsonRpcError { code, message } => {
                     let body = serde_json::to_vec(&json!({
@@ -684,6 +789,7 @@ fn reason_phrase(status: u16) -> &'static str {
     match status {
         200 => "OK",
         202 => "Accepted",
+        302 => "Found",
         307 => "Temporary Redirect",
         308 => "Permanent Redirect",
         400 => "Bad Request",

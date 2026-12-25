@@ -14,8 +14,8 @@ mod types;
 
 pub use config::{
     McpConfigLoadResult, RedactedMcpServerSummary, add_mcp_server, from_config_registry,
-    from_config_server, load_mcp_config, parse_mcp_config, redact_headers, remove_mcp_server,
-    validate_host_config,
+    from_config_server, load_mcp_config, parse_mcp_config, redact_headers, redact_server_url,
+    remove_mcp_server,
 };
 pub use connection::{McpConnection, McpConnectionInfo};
 pub use output_persistence::{

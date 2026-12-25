@@ -26,11 +26,8 @@ pub enum McpPermissionDecision {
 
 /// Every MCP tool is classified as `mutate` regardless of its remote name,
 /// description, schema, or `readOnlyHint` annotation (`docs/dev/TOOLS.md`).
-pub fn mcp_permission_class(tool_alias: &str) -> PermissionClass {
-    match permission_class_for_tool(tool_alias) {
-        PermissionClass::Mutate => PermissionClass::Mutate,
-        _ => PermissionClass::Mutate,
-    }
+pub fn mcp_permission_class(_tool_alias: &str) -> PermissionClass {
+    PermissionClass::Mutate
 }
 
 /// Route an MCP tool invocation through `vesicle-permissions`. Never silently
@@ -43,6 +40,15 @@ pub fn authorize_mcp_call(
     mode: PermissionMode,
     approver: Option<&dyn McpPermissionApprover>,
 ) -> Result<McpPermissionDecision, String> {
+    if !tool_alias.starts_with("mcp_")
+        || permission_class_for_tool(tool_alias) != PermissionClass::Mutate
+    {
+        return Ok(McpPermissionDecision::Denied {
+            reason: format!(
+                "Permission denied: \"{tool_alias}\" is not a valid namespaced MCP tool alias."
+            ),
+        });
+    }
     let class = mcp_permission_class(tool_alias);
     match evaluate_permission_policy(mode, class) {
         PermissionPolicyDecision::Allow => Ok(McpPermissionDecision::Allowed),

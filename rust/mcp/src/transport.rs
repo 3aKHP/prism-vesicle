@@ -12,7 +12,7 @@ use reqwest::{
     header::{ACCEPT, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue},
 };
 use rmcp::{
-    model::{ClientJsonRpcMessage, ClientRequest, ErrorCode, ServerJsonRpcMessage},
+    model::{ClientJsonRpcMessage, ClientRequest, ErrorCode, RequestId, ServerJsonRpcMessage},
     transport::streamable_http_client::{
         AuthRequiredError, HttpStatusError, InsufficientScopeError, SseError, StreamableHttpClient,
         StreamableHttpError, StreamableHttpPostResponse,
@@ -21,12 +21,15 @@ use rmcp::{
 use serde_json::{Value, json};
 use sse_stream::{Sse, SseStream};
 
-use crate::types::{McpError, McpFailureKind, McpServerConfig, redact_message};
+use crate::types::{
+    DEFAULT_TIMEOUT_SECONDS, McpError, McpFailureKind, McpServerConfig, redact_message,
+};
 
 pub(crate) const REDIRECT_REFUSED_MESSAGE: &str =
     "MCP redirect was not followed; configure the intended final endpoint explicitly.";
 
 const MAX_REDIRECTS: usize = 10;
+const MAX_TIMEOUT_SECONDS: f64 = 3600.0;
 const MAX_DISCOVERY_BYTES: usize = 64 * 1024;
 const MAX_ERROR_BODY_BYTES: usize = 64 * 1024;
 const MAX_JSON_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
@@ -35,52 +38,78 @@ pub(crate) const MAX_SSE_EVENT_BYTES: usize = 512 * 1024;
 
 type HttpError = StreamableHttpError<reqwest::Error>;
 
+/// Panic-free bounded conversion from user-configured timeout seconds to `Duration`.
+pub(crate) fn bounded_timeout(seconds: f64) -> Duration {
+    let clamped = if !seconds.is_finite() || seconds <= 0.0 {
+        DEFAULT_TIMEOUT_SECONDS
+    } else {
+        seconds.clamp(1.0, MAX_TIMEOUT_SECONDS)
+    };
+    Duration::try_from_secs_f64(clamped)
+        .unwrap_or(Duration::from_secs(DEFAULT_TIMEOUT_SECONDS as u64))
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct RequestDiag {
+    pub raw_tool_result: Option<Value>,
+    pub http_status: Option<u16>,
+    pub redirect_refused: bool,
+    pub parse_failed: bool,
+}
+
 #[derive(Clone, Default)]
 pub(crate) struct TransportDiagnostics {
-    pub raw_tool_result: Arc<Mutex<Option<Value>>>,
-    pub last_http_status: Arc<Mutex<Option<u16>>>,
-    pub saw_redirect_refusal: Arc<Mutex<bool>>,
+    by_request: Arc<Mutex<HashMap<RequestId, RequestDiag>>>,
+    init_diag: Arc<Mutex<RequestDiag>>,
 }
 
 impl TransportDiagnostics {
-    pub fn reset_call_state(&self) {
-        if let Ok(mut raw) = self.raw_tool_result.lock() {
-            *raw = None;
-        }
-        self.reset_http_state();
-    }
-
-    pub fn reset_http_state(&self) {
-        if let Ok(mut status) = self.last_http_status.lock() {
-            *status = None;
-        }
-        if let Ok(mut redirect) = self.saw_redirect_refusal.lock() {
-            *redirect = false;
+    pub fn reset_init(&self) {
+        if let Ok(mut guard) = self.init_diag.lock() {
+            *guard = RequestDiag::default();
         }
     }
 
-    pub fn take_raw_tool_result(&self) -> Option<Value> {
-        self.raw_tool_result.lock().ok().and_then(|mut g| g.take())
+    pub fn take_init_diag(&self) -> RequestDiag {
+        self.init_diag
+            .lock()
+            .map(|mut g| std::mem::take(&mut *g))
+            .unwrap_or_default()
     }
 
-    pub fn last_status(&self) -> Option<u16> {
-        self.last_http_status.lock().ok().and_then(|g| *g)
+    pub fn take_request_diag(&self, id: &RequestId) -> RequestDiag {
+        self.by_request
+            .lock()
+            .ok()
+            .and_then(|mut map| map.remove(id))
+            .unwrap_or_default()
     }
 
-    pub fn redirect_refused(&self) -> bool {
-        self.saw_redirect_refusal.lock().is_ok_and(|g| *g)
-    }
-
-    fn record_status(&self, status: StatusCode) {
-        if let Ok(mut guard) = self.last_http_status.lock() {
-            *guard = Some(status.as_u16());
+    pub fn remove_request_diag(&self, id: &RequestId) {
+        if let Ok(mut map) = self.by_request.lock() {
+            map.remove(id);
         }
     }
 
-    fn record_redirect_refusal(&self, status: StatusCode) {
-        self.record_status(status);
-        if let Ok(mut guard) = self.saw_redirect_refusal.lock() {
-            *guard = true;
+    fn update(&self, id: Option<&RequestId>, is_init: bool, f: impl Fn(&mut RequestDiag)) {
+        if let Some(req_id) = id
+            && let Ok(mut map) = self.by_request.lock()
+        {
+            f(map.entry(req_id.clone()).or_default());
+        }
+        if is_init && let Ok(mut guard) = self.init_diag.lock() {
+            f(&mut guard);
+        }
+    }
+
+    fn clear_request(&self, id: Option<&RequestId>, is_init: bool) {
+        if let Some(req_id) = id
+            && let Ok(mut map) = self.by_request.lock()
+        {
+            map.remove(req_id);
+        }
+        if is_init {
+            self.reset_init();
         }
     }
 }
@@ -101,7 +130,7 @@ impl VesicleHttpClient {
         let _ = rustls::crypto::ring::default_provider().install_default();
         validate_server_url(&config.id, &config.url)?;
         let default_headers = build_sensitive_headers(&config.id, &config.headers)?;
-        let timeout = Duration::from_secs_f64(config.timeout_seconds.max(1.0));
+        let timeout = bounded_timeout(config.timeout_seconds);
         let http = reqwest::Client::builder()
             .pool_max_idle_per_host(0)
             .redirect(vesicle_redirect_policy())
@@ -175,24 +204,16 @@ fn build_sensitive_headers(
 
 /// Method-preserving MCP HTTP redirects (307/308) permit the same origin
 /// (scheme, host, and port), plus a same-host HTTP-to-HTTPS upgrade between
-/// default ports (`docs/dev/TOOLS.md`). Cross-origin and method-rewriting
-/// redirects stop before credentials or bodies reach the destination.
+/// default ports (`docs/dev/TOOLS.md`). Compares against the immediate
+/// preceding hop (`previous().last()`) so multi-hop `http -> https -> http`
+/// downgrades and redirects with userinfo are refused before credentials or
+/// bodies reach the destination.
 fn vesicle_redirect_policy() -> reqwest::redirect::Policy {
     reqwest::redirect::Policy::custom(|attempt| {
-        let preserves_body = matches!(
-            attempt.status(),
-            StatusCode::TEMPORARY_REDIRECT | StatusCode::PERMANENT_REDIRECT
-        );
-        if !preserves_body {
-            return attempt.stop();
-        }
-        let Some(original) = attempt.previous().first() else {
+        let Some(prev) = attempt.previous().last() else {
             return attempt.stop();
         };
-        let next = attempt.url();
-        let allowed = original.origin() == next.origin()
-            || is_same_host_default_https_upgrade(original, next);
-        if !allowed {
+        if !is_redirect_allowed(attempt.status(), prev, attempt.url()) {
             attempt.stop()
         } else if attempt.previous().len() > MAX_REDIRECTS {
             attempt.error(format!("exceeded {MAX_REDIRECTS} redirects"))
@@ -202,13 +223,34 @@ fn vesicle_redirect_policy() -> reqwest::redirect::Policy {
     })
 }
 
-pub(crate) fn is_same_host_default_https_upgrade(original: &url::Url, next: &url::Url) -> bool {
-    original.scheme() == "http"
+pub(crate) fn is_redirect_allowed(status: StatusCode, prev: &url::Url, next: &url::Url) -> bool {
+    let preserves_body = matches!(
+        status,
+        StatusCode::TEMPORARY_REDIRECT | StatusCode::PERMANENT_REDIRECT
+    );
+    if !preserves_body {
+        return false;
+    }
+    if !next.username().is_empty() || next.password().is_some() {
+        return false;
+    }
+    prev.origin() == next.origin() || is_same_host_default_https_upgrade(prev, next)
+}
+
+pub(crate) fn is_same_host_default_https_upgrade(prev: &url::Url, next: &url::Url) -> bool {
+    prev.scheme() == "http"
         && next.scheme() == "https"
-        && original.host_str().is_some()
-        && original.host_str() == next.host_str()
-        && original.port_or_known_default() == Some(80)
+        && prev.host_str().is_some()
+        && prev.host_str() == next.host_str()
+        && prev.port_or_known_default() == Some(80)
         && next.port_or_known_default() == Some(443)
+}
+
+fn media_type_matches(content_type: Option<&str>, expected: &str) -> bool {
+    content_type
+        .and_then(|ct| ct.split(';').next())
+        .map(str::trim)
+        .is_some_and(|ct| ct.eq_ignore_ascii_case(expected))
 }
 
 impl StreamableHttpClient for VesicleHttpClient {
@@ -242,25 +284,30 @@ impl StreamableHttpClient for VesicleHttpClient {
         custom_headers: HashMap<HeaderName, HeaderValue>,
         max_sse_event_size: usize,
     ) -> Result<StreamableHttpPostResponse, HttpError> {
-        self.diagnostics.reset_http_state();
+        let (req_id, is_init, is_discover, is_call_tool) = match &message {
+            ClientJsonRpcMessage::Request(req) => {
+                let is_discover = matches!(req.request, ClientRequest::DiscoverRequest(_));
+                let is_init =
+                    is_discover || matches!(req.request, ClientRequest::InitializeRequest(_));
+                let is_call_tool = matches!(req.request, ClientRequest::CallToolRequest(_));
+                (Some(req.id.clone()), is_init, is_discover, is_call_tool)
+            }
+            _ => (None, false, false, false),
+        };
 
-        let is_discover = matches!(
-            &message,
-            ClientJsonRpcMessage::Request(req) if matches!(req.request, ClientRequest::DiscoverRequest(_))
-        );
-        let is_call_tool = matches!(
-            &message,
-            ClientJsonRpcMessage::Request(req) if matches!(req.request, ClientRequest::CallToolRequest(_))
-        );
+        self.diagnostics.clear_request(req_id.as_ref(), is_init);
 
         if self.check_discovery && is_discover {
             return self
-                .post_strict_discovery(uri, message, session_id, auth_token, custom_headers)
+                .post_strict_discovery(
+                    uri,
+                    message,
+                    req_id.as_ref(),
+                    session_id,
+                    auth_token,
+                    custom_headers,
+                )
                 .await;
-        }
-
-        if is_call_tool {
-            self.diagnostics.reset_call_state();
         }
 
         let mut request = self
@@ -281,13 +328,18 @@ impl StreamableHttpClient for VesicleHttpClient {
         let response = request.json(&message).send().await?;
         let status = response.status();
         if status.is_redirection() {
-            self.diagnostics.record_redirect_refusal(status);
+            self.diagnostics.update(req_id.as_ref(), is_init, |d| {
+                d.http_status = Some(status.as_u16());
+                d.redirect_refused = true;
+            });
             return Err(HttpError::UnexpectedServerResponse(Cow::Borrowed(
                 REDIRECT_REFUSED_MESSAGE,
             )));
         }
         if status == StatusCode::UNAUTHORIZED {
-            self.diagnostics.record_status(status);
+            self.diagnostics.update(req_id.as_ref(), is_init, |d| {
+                d.http_status = Some(status.as_u16());
+            });
             if let Some(header) = response
                 .headers()
                 .get(reqwest::header::WWW_AUTHENTICATE)
@@ -302,7 +354,9 @@ impl StreamableHttpClient for VesicleHttpClient {
             ))));
         }
         if status == StatusCode::FORBIDDEN {
-            self.diagnostics.record_status(status);
+            self.diagnostics.update(req_id.as_ref(), is_init, |d| {
+                d.http_status = Some(status.as_u16());
+            });
             if let Some(header) = response
                 .headers()
                 .get(reqwest::header::WWW_AUTHENTICATE)
@@ -321,7 +375,9 @@ impl StreamableHttpClient for VesicleHttpClient {
             return Ok(StreamableHttpPostResponse::Accepted);
         }
         if status == StatusCode::NOT_FOUND && session_was_attached {
-            self.diagnostics.record_status(status);
+            self.diagnostics.update(req_id.as_ref(), is_init, |d| {
+                d.http_status = Some(status.as_u16());
+            });
             return Err(HttpError::SessionExpired);
         }
 
@@ -335,15 +391,13 @@ impl StreamableHttpClient for VesicleHttpClient {
             .get(CONTENT_TYPE)
             .and_then(|v| v.to_str().ok())
             .map(str::to_owned);
-        let is_json = content_type
-            .as_deref()
-            .is_some_and(|ct| ct.to_ascii_lowercase().starts_with("application/json"));
-        let is_sse = content_type
-            .as_deref()
-            .is_some_and(|ct| ct.to_ascii_lowercase().starts_with("text/event-stream"));
+        let is_json = media_type_matches(content_type.as_deref(), "application/json");
+        let is_sse = media_type_matches(content_type.as_deref(), "text/event-stream");
 
         if !status.is_success() {
-            self.diagnostics.record_status(status);
+            self.diagnostics.update(req_id.as_ref(), is_init, |d| {
+                d.http_status = Some(status.as_u16());
+            });
             if is_json
                 && let Ok(body) = read_bounded_bytes(response, MAX_ERROR_BODY_BYTES).await
                 && let Ok(parsed @ ServerJsonRpcMessage::Error(_)) =
@@ -400,6 +454,8 @@ impl StreamableHttpClient for VesicleHttpClient {
                     return Ok(StreamableHttpPostResponse::Json(msg, resp_session_id));
                 }
                 Err(ReadBoundedError::TooLarge) => {
+                    self.diagnostics
+                        .update(req_id.as_ref(), is_init, |d| d.parse_failed = true);
                     return Err(HttpError::UnexpectedServerResponse(Cow::Borrowed(
                         "MCP JSON response exceeded safety size bound",
                     )));
@@ -408,7 +464,11 @@ impl StreamableHttpClient for VesicleHttpClient {
             };
 
             if is_call_tool {
-                return self.parse_sanitized_tool_call_response(&body, resp_session_id);
+                return self.parse_sanitized_tool_call_response(
+                    &body,
+                    req_id.as_ref(),
+                    resp_session_id,
+                );
             }
 
             return match serde_json::from_slice::<ServerJsonRpcMessage>(&body) {
@@ -423,13 +483,19 @@ impl StreamableHttpClient for VesicleHttpClient {
                 {
                     Ok(StreamableHttpPostResponse::Accepted)
                 }
-                Err(err) => Err(HttpError::UnexpectedServerResponse(Cow::Owned(format!(
-                    "Invalid MCP JSON-RPC response: {}",
-                    redact_message(&err.to_string())
-                )))),
+                Err(err) => {
+                    self.diagnostics
+                        .update(req_id.as_ref(), is_init, |d| d.parse_failed = true);
+                    Err(HttpError::UnexpectedServerResponse(Cow::Owned(format!(
+                        "Invalid MCP JSON-RPC response: {}",
+                        redact_message(&err.to_string())
+                    ))))
+                }
             };
         }
 
+        self.diagnostics
+            .update(req_id.as_ref(), is_init, |d| d.parse_failed = true);
         Err(HttpError::UnexpectedContentType(content_type))
     }
 
@@ -491,6 +557,7 @@ impl VesicleHttpClient {
         &self,
         uri: Arc<str>,
         message: ClientJsonRpcMessage,
+        req_id: Option<&RequestId>,
         session_id: Option<Arc<str>>,
         auth_token: Option<String>,
         custom_headers: HashMap<HeaderName, HeaderValue>,
@@ -519,39 +586,46 @@ impl VesicleHttpClient {
         let response = builder.json(&message).send().await?;
         let status = response.status();
         if status.is_redirection() {
-            self.diagnostics.record_redirect_refusal(status);
+            self.diagnostics.update(req_id, true, |d| {
+                d.http_status = Some(status.as_u16());
+                d.redirect_refused = true;
+            });
             return Err(HttpError::UnexpectedServerResponse(Cow::Borrowed(
                 REDIRECT_REFUSED_MESSAGE,
             )));
         }
         if status == StatusCode::UNAUTHORIZED {
-            self.diagnostics.record_status(status);
+            self.diagnostics
+                .update(req_id, true, |d| d.http_status = Some(status.as_u16()));
             return Err(HttpError::UnexpectedServerResponse(Cow::Borrowed(
                 "HTTP 401: authentication required",
             )));
         }
         if status == StatusCode::FORBIDDEN {
-            self.diagnostics.record_status(status);
+            self.diagnostics
+                .update(req_id, true, |d| d.http_status = Some(status.as_u16()));
             return Err(HttpError::UnexpectedServerResponse(Cow::Borrowed(
                 "HTTP 403: forbidden",
             )));
         }
         if status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error() {
-            self.diagnostics.record_status(status);
+            self.diagnostics
+                .update(req_id, true, |d| d.http_status = Some(status.as_u16()));
             return Err(HttpStatusError::new(status.as_u16(), None).into());
         }
 
-        let is_json = response
+        let content_type = response
             .headers()
             .get(CONTENT_TYPE)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.split(';').next())
-            .map(str::trim)
-            .is_some_and(|ct| ct.eq_ignore_ascii_case("application/json"));
+            .and_then(|v| v.to_str().ok());
+        let is_json = media_type_matches(content_type, "application/json");
         let has_session_header = response.headers().contains_key("mcp-session-id");
 
         if !is_json || has_session_header {
-            self.diagnostics.record_status(status);
+            self.diagnostics.update(req_id, true, |d| {
+                d.http_status = Some(status.as_u16());
+                d.parse_failed = true;
+            });
             return Err(HttpError::UnexpectedServerResponse(Cow::Borrowed(
                 "unverified discovery response",
             )));
@@ -568,6 +642,8 @@ impl VesicleHttpClient {
         };
 
         let reply: ServerJsonRpcMessage = serde_json::from_slice(&body).map_err(|_| {
+            self.diagnostics
+                .update(req_id, true, |d| d.parse_failed = true);
             HttpError::UnexpectedServerResponse(Cow::Borrowed("unparseable discovery response"))
         })?;
 
@@ -580,6 +656,8 @@ impl VesicleHttpClient {
                     return Ok(StreamableHttpPostResponse::Json(reply, None));
                 }
                 _ => {
+                    self.diagnostics
+                        .update(req_id, true, |d| d.parse_failed = true);
                     return Err(HttpError::UnexpectedServerResponse(Cow::Borrowed(
                         "uncorrelated discovery response",
                     )));
@@ -597,7 +675,8 @@ impl VesicleHttpClient {
             return Ok(StreamableHttpPostResponse::Json(reply, None));
         }
 
-        self.diagnostics.record_status(status);
+        self.diagnostics
+            .update(req_id, true, |d| d.http_status = Some(status.as_u16()));
         Err(HttpError::UnexpectedServerResponse(Cow::Owned(format!(
             "HTTP {status}: discovery failed"
         ))))
@@ -606,9 +685,12 @@ impl VesicleHttpClient {
     fn parse_sanitized_tool_call_response(
         &self,
         body: &[u8],
+        req_id: Option<&RequestId>,
         resp_session_id: Option<String>,
     ) -> Result<StreamableHttpPostResponse, HttpError> {
         let mut parsed: Value = serde_json::from_slice(body).map_err(|err| {
+            self.diagnostics
+                .update(req_id, false, |d| d.parse_failed = true);
             HttpError::UnexpectedServerResponse(Cow::Owned(format!(
                 "Invalid tools/call JSON response: {}",
                 redact_message(&err.to_string())
@@ -619,9 +701,10 @@ impl VesicleHttpClient {
             && let Some(result_val) = obj.get_mut("result")
             && let Some(result_obj) = result_val.as_object_mut()
         {
-            if let Ok(mut guard) = self.diagnostics.raw_tool_result.lock() {
-                *guard = Some(Value::Object(result_obj.clone()));
-            }
+            let captured = Value::Object(result_obj.clone());
+            self.diagnostics.update(req_id, false, |d| {
+                d.raw_tool_result = Some(captured.clone());
+            });
             let is_mrtr_or_task = matches!(
                 result_obj.get("resultType").and_then(Value::as_str),
                 Some("input_required" | "task")
@@ -641,6 +724,8 @@ impl VesicleHttpClient {
         }
 
         let message: ServerJsonRpcMessage = serde_json::from_value(parsed).map_err(|err| {
+            self.diagnostics
+                .update(req_id, false, |d| d.parse_failed = true);
             HttpError::UnexpectedServerResponse(Cow::Owned(format!(
                 "Invalid tools/call JSON-RPC envelope: {}",
                 redact_message(&err.to_string())
@@ -675,47 +760,118 @@ async fn read_bounded_bytes(
     Ok(body)
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+enum SseDelimiterState {
+    #[default]
+    None,
+    Cr,
+    Lf,
+    CrLf,
+    LfCr,
+    CrLfCr,
+}
+
+/// Byte-accurate cross-chunk SSE event size limiter. Checks the size bound
+/// BEFORE resetting on an event terminator (`\n\n`, `\r\n\r\n`, `\r\n\n`, or
+/// `\n\r\n`) and carries delimiter state across arbitrary TCP chunk boundaries.
+#[derive(Clone, Debug)]
+pub(crate) struct SseEventSizeLimiter {
+    max_event_size: usize,
+    current_bytes: usize,
+    state: SseDelimiterState,
+}
+
+impl SseEventSizeLimiter {
+    pub fn new(max_event_size: usize) -> Self {
+        Self {
+            max_event_size,
+            current_bytes: 0,
+            state: SseDelimiterState::None,
+        }
+    }
+
+    pub fn push(&mut self, chunk: &[u8]) -> Result<(), usize> {
+        for &byte in chunk {
+            self.current_bytes = self.current_bytes.saturating_add(1);
+            if self.current_bytes > self.max_event_size {
+                return Err(self.max_event_size);
+            }
+            let boundary = match (self.state, byte) {
+                (SseDelimiterState::None, b'\r') => {
+                    self.state = SseDelimiterState::Cr;
+                    false
+                }
+                (SseDelimiterState::None, b'\n') => {
+                    self.state = SseDelimiterState::Lf;
+                    false
+                }
+                (SseDelimiterState::Cr, b'\n') => {
+                    self.state = SseDelimiterState::CrLf;
+                    false
+                }
+                (SseDelimiterState::Cr, b'\r') => {
+                    // Two consecutive CRs (`\r\r`) terminate an SSE event per WHATWG.
+                    self.state = SseDelimiterState::None;
+                    true
+                }
+                (SseDelimiterState::Lf, b'\n')
+                | (SseDelimiterState::CrLf, b'\n')
+                | (SseDelimiterState::LfCr, b'\n')
+                | (SseDelimiterState::CrLfCr, b'\n') => {
+                    self.state = SseDelimiterState::None;
+                    true
+                }
+                (SseDelimiterState::Lf, b'\r') => {
+                    self.state = SseDelimiterState::LfCr;
+                    false
+                }
+                (SseDelimiterState::CrLf, b'\r') => {
+                    self.state = SseDelimiterState::CrLfCr;
+                    false
+                }
+                (SseDelimiterState::LfCr | SseDelimiterState::CrLfCr, b'\r') => {
+                    self.state = SseDelimiterState::Cr;
+                    false
+                }
+                _ => {
+                    self.state = SseDelimiterState::None;
+                    false
+                }
+            };
+            if boundary {
+                self.current_bytes = 0;
+            }
+        }
+        Ok(())
+    }
+}
+
 fn response_to_sse_stream(
     response: reqwest::Response,
     max_event_size: usize,
 ) -> BoxStream<'static, Result<Sse, SseError>> {
     let byte_stream = futures_util::stream::unfold(
-        (response, 0usize, false),
-        move |(mut resp, mut buffered, failed)| async move {
+        (response, SseEventSizeLimiter::new(max_event_size), false),
+        move |(mut resp, mut limiter, failed)| async move {
             if failed {
                 return None;
             }
             match resp.chunk().await {
                 Ok(Some(chunk)) => {
-                    let next_buffered = count_unterminated_sse_bytes(buffered, &chunk);
-                    if next_buffered > max_event_size {
+                    if let Err(limit) = limiter.push(&chunk) {
                         let err = std::io::Error::other(format!(
-                            "SSE event exceeded maximum size of {max_event_size} bytes"
+                            "SSE event exceeded maximum size of {limit} bytes"
                         ));
-                        return Some((Err(err), (resp, next_buffered, true)));
+                        return Some((Err(err), (resp, limiter, true)));
                     }
-                    buffered = next_buffered;
-                    Some((Ok(chunk), (resp, buffered, false)))
+                    Some((Ok(chunk), (resp, limiter, false)))
                 }
                 Ok(None) => None,
-                Err(err) => Some((Err(std::io::Error::other(err)), (resp, buffered, true))),
+                Err(err) => Some((Err(std::io::Error::other(err)), (resp, limiter, true))),
             }
         },
     );
     SseStream::from_bytes_stream(byte_stream).boxed()
-}
-
-fn count_unterminated_sse_bytes(current: usize, chunk: &[u8]) -> usize {
-    // Reset counter after standard SSE event boundary (`\n\n` or `\r\n\r\n`).
-    if chunk.windows(2).any(|w| w == b"\n\n") || chunk.windows(4).any(|w| w == b"\r\n\r\n") {
-        if let Some(pos) = chunk.windows(2).rposition(|w| w == b"\n\n") {
-            return chunk.len().saturating_sub(pos + 2);
-        }
-        if let Some(pos) = chunk.windows(4).rposition(|w| w == b"\r\n\r\n") {
-            return chunk.len().saturating_sub(pos + 4);
-        }
-    }
-    current.saturating_add(chunk.len())
 }
 
 fn request_id_value(message: &ClientJsonRpcMessage) -> Value {
@@ -761,4 +917,64 @@ fn passes_sdk_content_validation(item: &serde_json::Map<String, Value>) -> bool 
 
 fn is_valid_base64(value: &str) -> bool {
     !value.is_empty() && value.len().is_multiple_of(4) && STANDARD.decode(value).is_ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bounded_timeout_handles_nan_infinity_negative_and_huge_values_without_panicking() {
+        assert_eq!(bounded_timeout(f64::NAN), Duration::from_secs(30));
+        assert_eq!(bounded_timeout(f64::INFINITY), Duration::from_secs(30));
+        assert_eq!(bounded_timeout(f64::NEG_INFINITY), Duration::from_secs(30));
+        assert_eq!(bounded_timeout(-5.0), Duration::from_secs(30));
+        assert_eq!(bounded_timeout(0.0), Duration::from_secs(30));
+        assert_eq!(bounded_timeout(0.2), Duration::from_secs(1));
+        assert_eq!(bounded_timeout(1e30), Duration::from_secs(3600));
+    }
+
+    #[test]
+    fn redirect_policy_rejects_downgrade_userinfo_and_302_while_permitting_upgrade() {
+        let http_url = url::Url::parse("http://example.test/mcp").unwrap();
+        let https_url = url::Url::parse("https://example.test/mcp").unwrap();
+        let userinfo_url = url::Url::parse("https://user:pass@example.test/mcp").unwrap();
+
+        assert!(is_redirect_allowed(
+            StatusCode::TEMPORARY_REDIRECT,
+            &http_url,
+            &https_url
+        ));
+        assert!(!is_redirect_allowed(
+            StatusCode::TEMPORARY_REDIRECT,
+            &https_url,
+            &http_url
+        ));
+        assert!(!is_redirect_allowed(
+            StatusCode::TEMPORARY_REDIRECT,
+            &http_url,
+            &userinfo_url
+        ));
+        assert!(!is_redirect_allowed(
+            StatusCode::FOUND,
+            &http_url,
+            &http_url
+        ));
+    }
+
+    #[test]
+    fn sse_event_size_limiter_blocks_oversized_terminated_event_and_handles_split_delimiters() {
+        // Oversized event ending in \n\n MUST fail BEFORE resetting.
+        let mut limiter = SseEventSizeLimiter::new(16);
+        let mut oversized = vec![b'a'; 20];
+        oversized.extend_from_slice(b"\n\n");
+        assert!(limiter.push(&oversized).is_err());
+
+        // Chunk-split \n\n and \r\n\r\n boundaries reset cleanly.
+        let mut split = SseEventSizeLimiter::new(12);
+        assert!(split.push(b"data: ab\n").is_ok());
+        assert!(split.push(b"\ndata: cd\r").is_ok());
+        assert!(split.push(b"\n\r").is_ok());
+        assert!(split.push(b"\ndata: ef\n\n").is_ok());
+    }
 }

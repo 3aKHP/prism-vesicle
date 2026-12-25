@@ -9,7 +9,9 @@ use std::{
 };
 
 use serde_json::{Map, json};
-use support::{MockBehavior, MockEra, MockMcpServer, MockToolOutcome, simple_normal};
+use support::{
+    CustomResponse, MockBehavior, MockEra, MockMcpServer, MockToolOutcome, simple_normal,
+};
 use tempfile::tempdir;
 use vesicle_mcp::{
     McpCancellation, McpConfig, McpConnection, McpExecutionContext, McpFailureKind,
@@ -427,6 +429,18 @@ async fn cancellation_and_timeout_bound_slow_calls_without_replay_in_both_eras()
                 "legacy cancellation must send notifications/cancelled"
             );
         } else {
+            // Wait briefly for the loopback server task to observe the closed SSE TCP stream.
+            for _ in 0..20 {
+                if srv.closed_slow_streams() >= 1 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            assert_eq!(
+                srv.closed_slow_streams(),
+                1,
+                "modern cancellation must close the in-flight SSE stream"
+            );
             assert!(
                 srv.observations()
                     .iter()
@@ -579,5 +593,332 @@ async fn cross_origin_redirect_is_refused_with_redacted_error_while_same_origin_
         assert!(!res.is_error);
         assert_eq!(res.text, vec!["redirected result from ping"]);
         conn.close().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn concurrent_tool_calls_preserve_isolated_raw_payloads() {
+    let srv = MockMcpServer::start(
+        MockEra::Legacy,
+        MockBehavior::Normal {
+            tools: vec![
+                json!({ "name": "slow_a", "inputSchema": { "type": "object" } }),
+                json!({ "name": "fast_b", "inputSchema": { "type": "object" } }),
+            ],
+            page_size: None,
+            tool_handler: Arc::new(|name, _| match name {
+                "slow_a" => MockToolOutcome::DelayedJsonResult {
+                    delay: Duration::from_millis(80),
+                    result: json!({
+                        "content": [
+                            { "type": "text", "text": "alpha" },
+                            { "type": "custom_alpha", "data": "secret-a" }
+                        ]
+                    }),
+                },
+                _ => MockToolOutcome::JsonResult(json!({
+                    "content": [
+                        { "type": "text", "text": "beta" },
+                        { "type": "custom_beta", "data": "secret-b" }
+                    ]
+                })),
+            }),
+        },
+    )
+    .await;
+
+    let conn = McpConnection::connect(McpServerConfig::minimal("conc", &srv.url), None)
+        .await
+        .unwrap();
+
+    let (res_a, res_b) = tokio::join!(
+        conn.call_tool("slow_a", Map::new(), None),
+        conn.call_tool("fast_b", Map::new(), None),
+    );
+    let res_a = res_a.expect("slow_a result");
+    let res_b = res_b.expect("fast_b result");
+
+    assert_eq!(res_a.text, vec!["alpha"]);
+    assert_eq!(res_a.diagnostics.len(), 1);
+    assert_eq!(
+        res_a.diagnostics[0].declared_type.as_deref(),
+        Some("custom_alpha")
+    );
+
+    assert_eq!(res_b.text, vec!["beta"]);
+    assert_eq!(res_b.diagnostics.len(), 1);
+    assert_eq!(
+        res_b.diagnostics[0].declared_type.as_deref(),
+        Some("custom_beta")
+    );
+
+    conn.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn post_connect_auth_errors_classify_as_auth_and_never_reconnect() {
+    let fail_mode = Arc::new(AtomicUsize::new(0));
+    let fail_ref = fail_mode.clone();
+    let srv = MockMcpServer::start(
+        MockEra::Legacy,
+        MockBehavior::Custom(Arc::new(move |req| {
+            let method = req["method"].as_str().unwrap_or("");
+            let id = req.get("id").cloned().unwrap_or(serde_json::Value::Null);
+            match method {
+                "initialize" => CustomResponse::Http {
+                    status: 200,
+                    headers: vec![
+                        ("Content-Type".into(), "application/json".into()),
+                        ("Mcp-Session-Id".into(), "auth-session-1".into()),
+                    ],
+                    body: serde_json::to_vec(&json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "protocolVersion": "2025-03-26",
+                            "capabilities": { "tools": {} },
+                            "serverInfo": { "name": "auth-mock", "version": "1.0" }
+                        }
+                    }))
+                    .unwrap(),
+                },
+                "notifications/initialized" => CustomResponse::Http {
+                    status: 202,
+                    headers: vec![],
+                    body: vec![],
+                },
+                "tools/call" => CustomResponse::Http {
+                    status: 401,
+                    headers: vec![],
+                    body: b"Unauthorized".to_vec(),
+                },
+                "tools/list" => {
+                    if fail_ref.load(Ordering::SeqCst) == 0 {
+                        CustomResponse::Http {
+                            status: 200,
+                            headers: vec![("Content-Type".into(), "application/json".into())],
+                            body: serde_json::to_vec(&json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": { "tools": [{ "name": "op", "inputSchema": { "type": "object" } }] }
+                            }))
+                            .unwrap(),
+                        }
+                    } else {
+                        CustomResponse::Http {
+                            status: 403,
+                            headers: vec![],
+                            body: b"Forbidden".to_vec(),
+                        }
+                    }
+                }
+                _ => CustomResponse::Http {
+                    status: 400,
+                    headers: vec![],
+                    body: vec![],
+                },
+            }
+        })),
+    )
+    .await;
+
+    let conn = McpConnection::connect(McpServerConfig::minimal("auth_post", &srv.url), None)
+        .await
+        .unwrap();
+
+    // 401 on tools/call -> Auth, no reconnect.
+    let call_err = conn
+        .call_tool("op", Map::new(), None)
+        .await
+        .expect_err("401 on tools/call must fail");
+    assert_eq!(call_err.failure_kind, Some(McpFailureKind::Auth));
+
+    // 403 on tools/list -> Auth, no reconnect.
+    fail_mode.store(1, Ordering::SeqCst);
+    let list_err = conn
+        .list_tools(None)
+        .await
+        .expect_err("403 on tools/list must fail");
+    assert_eq!(list_err.failure_kind, Some(McpFailureKind::Auth));
+
+    let init_count = srv
+        .observations()
+        .iter()
+        .filter(|o| o.method == "initialize")
+        .count();
+    assert_eq!(init_count, 1, "401/403 must never trigger a reconnect");
+    conn.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn same_origin_302_redirect_is_refused() {
+    let srv = MockMcpServer::start_at_path(
+        MockEra::Legacy,
+        "/start",
+        MockBehavior::Redirect {
+            status: 302,
+            location: "/mcp".into(),
+            target_path: Some("/mcp".into()),
+            tools: vec![json!({ "name": "ping", "inputSchema": { "type": "object" } })],
+        },
+    )
+    .await;
+
+    let err = McpConnection::connect(McpServerConfig::minimal("r302", &srv.url), None)
+        .await
+        .err()
+        .expect("302 redirect must be refused");
+    assert_eq!(err.failure_kind, Some(McpFailureKind::Routing));
+    assert_eq!(srv.requests(), 1);
+}
+
+#[tokio::test]
+async fn oversized_sse_event_is_rejected_while_split_sse_delimiters_succeed() {
+    let srv = MockMcpServer::start(
+        MockEra::Legacy,
+        MockBehavior::Normal {
+            tools: vec![
+                json!({ "name": "oversized_sse", "inputSchema": { "type": "object" } }),
+                json!({ "name": "split_sse", "inputSchema": { "type": "object" } }),
+            ],
+            page_size: None,
+            tool_handler: Arc::new(|name, _| match name {
+                "oversized_sse" => {
+                    // Single SSE event exceeding 512 KiB, terminated by \n\n in the same chunk.
+                    let mut huge = b"event: message\ndata: ".to_vec();
+                    huge.extend(std::iter::repeat_n(b'x', 600 * 1024));
+                    huge.extend_from_slice(b"\n\n");
+                    MockToolOutcome::RawSseChunks(vec![huge])
+                }
+                _ => {
+                    // Delimiters \n\n and \r\n\r\n split across separate TCP writes.
+                    let payload = r#"{"jsonrpc":"2.0","id":"__REQ_ID__","result":{"content":[{"type":"text","text":"split ok"}]}}"#;
+                    MockToolOutcome::RawSseChunks(vec![
+                        b": keepalive\r".to_vec(),
+                        b"\n\r".to_vec(),
+                        b"\nevent: message\n".to_vec(),
+                        format!("data: {payload}\n").into_bytes(),
+                        b"\n".to_vec(),
+                    ])
+                }
+            }),
+        },
+    )
+    .await;
+
+    let conn = McpConnection::connect(McpServerConfig::minimal("sse_bounds", &srv.url), None)
+        .await
+        .unwrap();
+
+    let split_ok = conn
+        .call_tool("split_sse", Map::new(), None)
+        .await
+        .expect("split SSE delimiters must succeed");
+    assert_eq!(split_ok.text, vec!["split ok"]);
+
+    let huge_err = conn
+        .call_tool("oversized_sse", Map::new(), None)
+        .await
+        .expect_err("oversized SSE event ending in \\n\\n must fail");
+    assert!(!huge_err.cancelled);
+
+    conn.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn auto_negotiation_rejects_negative_discovery_signals_without_legacy_fallback() {
+    // 1. Uncorrelated ID on -32601
+    let uncorr = MockMcpServer::start(
+        MockEra::Legacy,
+        MockBehavior::Custom(Arc::new(|_| CustomResponse::Http {
+            status: 200,
+            headers: vec![("Content-Type".into(), "application/json".into())],
+            body: serde_json::to_vec(&json!({
+                "jsonrpc": "2.0",
+                "id": 99999,
+                "error": { "code": -32601, "message": "Method not found" }
+            }))
+            .unwrap(),
+        })),
+    )
+    .await;
+
+    // 2. Null ID on -32601
+    let null_id = MockMcpServer::start(
+        MockEra::Legacy,
+        MockBehavior::Custom(Arc::new(|_| CustomResponse::Http {
+            status: 200,
+            headers: vec![("Content-Type".into(), "application/json".into())],
+            body: serde_json::to_vec(&json!({
+                "jsonrpc": "2.0",
+                "id": null,
+                "error": { "code": -32601, "message": "Method not found" }
+            }))
+            .unwrap(),
+        })),
+    )
+    .await;
+
+    // 3. HTTP 302 carrying -32601 body
+    let r302 = MockMcpServer::start(
+        MockEra::Legacy,
+        MockBehavior::Custom(Arc::new(|req| CustomResponse::Http {
+            status: 302,
+            headers: vec![
+                ("Location".into(), "/other".into()),
+                ("Content-Type".into(), "application/json".into()),
+            ],
+            body: serde_json::to_vec(&json!({
+                "jsonrpc": "2.0",
+                "id": req["id"],
+                "error": { "code": -32601, "message": "Method not found" }
+            }))
+            .unwrap(),
+        })),
+    )
+    .await;
+
+    // 4. HTTP 200 with correlated -32603 (not METHOD_NOT_FOUND)
+    let internal_err = MockMcpServer::start(
+        MockEra::Legacy,
+        MockBehavior::Custom(Arc::new(|req| CustomResponse::Http {
+            status: 200,
+            headers: vec![("Content-Type".into(), "application/json".into())],
+            body: serde_json::to_vec(&json!({
+                "jsonrpc": "2.0",
+                "id": req["id"],
+                "error": { "code": -32603, "message": "Internal error" }
+            }))
+            .unwrap(),
+        })),
+    )
+    .await;
+
+    // 5. Discovery timeout
+    let timeout_srv = MockMcpServer::start(
+        MockEra::Legacy,
+        MockBehavior::Custom(Arc::new(|_| CustomResponse::Hang)),
+    )
+    .await;
+
+    for (label, srv) in [
+        ("uncorrelated-id", &uncorr),
+        ("null-id", &null_id),
+        ("http-302", &r302),
+        ("rpc-32603", &internal_err),
+        ("timeout", &timeout_srv),
+    ] {
+        let mut cfg = McpServerConfig::minimal(label, &srv.url);
+        cfg.negotiation = McpNegotiationMode::Auto;
+        cfg.timeout_seconds = 1.0;
+        let err = McpConnection::connect(cfg, None)
+            .await
+            .err()
+            .unwrap_or_else(|| panic!("{label}: auto connect must fail"));
+        assert!(!err.cancelled);
+        assert!(
+            srv.observations().iter().all(|o| o.method != "initialize"),
+            "{label}: must NOT fall back to legacy initialize"
+        );
     }
 }
