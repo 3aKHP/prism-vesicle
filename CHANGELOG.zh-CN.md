@@ -10,6 +10,18 @@
 
 ### 新增
 
+- **Rust S3 跨域恢复门禁与统一宿主运行时。** 在 `vesicle-rust-dev` 中新增基于真实 Registry 装配的 `HostRuntime`，将供应商、MCP、Skills、SubAgents、Quality Guard、Stage、上下文压缩、进程管理与实时标题生成统一纳入同一会话与工具面边界，并新增双平台 CI 冒烟门禁（`bun scripts/smoke/migration/rust-s3-cross-domain.ts`），与 TypeScript `loadSessionSnapshot` 对拍六项跨域恢复场景。
+
+- **Rust 真实供应商适配器、Responses Profile、代理、远端压缩与 Tavily 搜索工具。** 新增 `rust/providers`（`vesicle-providers`），实现 `openai-chat-compatible`、`anthropic-messages`、`gemini-generate-content` 与全部六个 `openai-responses` Profile（`openai-public`、`codex-beta-2026-02-06`、`codex-http-relay`、`mimo-subset-2026-07-30`、`deepseek-subset-2026-07-31`、`deepseek-subset-2026-08-19`）、持久 WebSocket 与 HTTP 回退、`VESICLE_PROVIDER_PROXY` HTTP/CONNECT 代理与脱敏诊断（WebSocket CONNECT 支持 `http://` 代理，`https://` 代理快速失败回退到 HTTP）、带属主缓存的 Responses 远端压缩 v2（`standalone -> 404 -> inline`）、内置搜索门控，以及全部五项 Tavily 宿主工具与搜索互斥。
+
+- **Rust 双代 MCP 运行时。** 新增 `rust/mcp`（`vesicle-mcp`），支持同一 `McpRegistry` 内并发进行 `legacy`（`initialize`）、`modern`（`2026-07-28` `server/discover`）与 `auto` Streamable HTTP 协商，包含同源／HTTP 升 HTTPS 重定向守卫、跨块 SSE 大小限制、默认关闭的 `mutate` 权限、显式拒绝 MRTR／延迟资源／未知媒体、内联图片校验与附件持久化、`tmp/mcp-output/<sessionId>/` 溢出落盘，以及 `vesicle-rust-dev mcp`。
+
+- **Rust Agent Skills 全生命周期与原生一方 Skill。** 新增 `rust/skills`（`vesicle-skills`）、`rust/tools` 中的只读 `skills/` 虚拟挂载、手动与自动压缩时的 Skill 重新附加（`skill-activation-reattach` / `skill-context-lost`）、完整的 `vesicle-rust-dev skills` 管理与 `doctor` 诊断，以及在 Linux 与 Windows 包装脚本上零 TS 回退验证全部四项内置一方 Skill（`vesicle-docs`、`novel-outline-v3`、`skillify`、`update-config`）。
+
+- **Rust SubAgent 编排运行时。** 新增 `rust/subagents`（`vesicle-subagents`）与 `vesicle-rust-dev agents`，实现稀疏覆盖 Profile、Harness Driver 契约校验、严禁递归的子有效工具面控制、可取消调度、规范化路径归属、父级 `ToolPermissionBroker` 转发、带崩溃再生去重的加锁收件箱 JSONL，以及重启中断恢复。
+
+- **Rust Quality Guard、Semantic Judge、Stage 与实时标题生成。** 新增 `rust/quality`（`vesicle-quality`）与 `rust/stage`（`vesicle-stage`），在 `vesicle-config` 中统一类型化加载 `quality.yaml`，并接入 `vesicle-rust-dev quality` 与 `stage`，覆盖已验证 Harness 规则包、UTF-16 `regress` 对拍、流式后置文件哈希、`observe`/`rewrite` 结算与确认门控 Semantic Judge、`--allow-live` 基准执行、Stage Module A/B 冻结与零工具不变量，以及实时会话标题生成。
+
 - **Rust S2 跨模块故障门禁。** 构建 `vesicle-rust-dev` 后运行 `bun scripts/smoke/migration/rust-s2-fault-gate.ts`。Linux 和原生 Windows CI 验证脚本化供应商流提前结束、回合前及持有追加锁时取消压缩、权限续接、文件与指令发布受阻、附件与记录格式故障、锁竞争、候选部分还原后的重试、跨临时根目录移动、子进程取消与完成通知去重，以及旧会话迁移回滚。门禁核对原始字节和实际磁盘状态，并与 TypeScript 的会话投影对比。S3 负责真实供应商接入及扩展，S4 负责终端产品，S5 负责打包及发行候选验证。
 
 - **Rust 持久化指令、/init 与产物校验。** 开发 CLI 可解析和修改指定作用域的指令，支持比较并交换与上一版本备份，可从离线草稿生成项目指令，也可列出产物并通过受保护读取提供预览。非 Stage 回合会在更新后刷新当前指令。Profile 校验器将建议性结果写入会话记录，回合仍会完成。Linux 和原生 Windows 冒烟测试对比这些路径与 TypeScript 的行为。
