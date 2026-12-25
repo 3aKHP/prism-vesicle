@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { cp, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -205,8 +206,41 @@ async function ambiguousRoundsLane() {
   assert.equal((await parity(cross)).headUuid, before.headUuid);
 }
 
-async function skillDeferralLane() {
-  const path = await project("active-skills");
+async function skillReattachLane() {
+  const compactFlags = ["--engine", "etl", "--summary-text", summaryText];
+
+  // 1. Real project Skill activates, compacts cleanly, and reattaches verbatim.
+  const livePath = await project("active-skills-reattach");
+  const skillBody = "Follow the live smoke procedure.\n";
+  const liveHash = createHash("sha256").update(skillBody).digest("hex");
+  await mkdir(join(livePath, ".agents", "skills", "live-skill"), { recursive: true });
+  await writeFile(
+    join(livePath, ".agents", "skills", "live-skill", "SKILL.md"),
+    `---\nname: live-skill\ndescription: Smoke skill for compaction reattach.\n---\n${skillBody}`,
+  );
+  const liveStore = await seed(livePath, 2, true);
+  await liveStore.append({
+    role: "user",
+    content: `[skill_activation name="live-skill" scope="project" hash="${liveHash}" status="activated"]\n${skillBody}[/skill_activation]`,
+    metadata: { kind: "skill-activation", name: "live-skill", scope: "project", contentHash: liveHash },
+  });
+  await liveStore.append({ role: "user", content: "Prompt 3", metadata: { logicalTurnId: "t3", providerRoundId: "t3-r1" } });
+  await liveStore.append({ role: "assistant", content: "Reply 3", metadata: { logicalTurnId: "t3", providerRoundId: "t3-r1" } });
+  const liveBefore = await parity(livePath);
+  assert.deepEqual(deriveSessionActivations(liveBefore.records), [{ name: "live-skill", contentHash: liveHash }]);
+
+  const reattached = await session("compact", livePath, compactFlags);
+  assert.equal(reattached.skillContextLoss, undefined);
+  const liveAfter = await parity(livePath);
+  const liveCheckpoint = parseCompactCheckpoint(checkpointRecord(liveAfter)?.metadata?.checkpoint);
+  const reattachMessage = liveCheckpoint.replacementMessages.find(message => message.kind === "skill-activation-reattach");
+  assert(reattachMessage, "compact checkpoint should embed skill-activation-reattach");
+  assert.match(reattachMessage.content, new RegExp(`\\[skill_activation name="live-skill" scope="project" hash="${liveHash}" status="reattached"\\]`));
+  assert(reattachMessage.content.includes("Follow the live smoke procedure."));
+  assert.deepEqual(deriveSessionActivations(liveAfter.records), [{ name: "live-skill", contentHash: liveHash }]);
+
+  // 2. Unresolvable active Skills report skill-context-lost and clear from TS derivation.
+  const path = await project("active-skills-lost");
   const store = await seed(path, 3, true);
   const first = await assertReplacement(path, await parity(path));
   const hash = "a".repeat(64);
@@ -220,20 +254,28 @@ Procedure.` };
   });
   await store.appendIfHead(sourceHeadUuid, { role: "system", content: "", metadata: { kind: "compact-checkpoint-v1", checkpoint } });
   await store.append({ role: "user", content: "Activate.", metadata: { kind: "skill-activation", name: "user-skill", contentHash: hash } });
+  await store.append({ role: "user", content: "Prompt 4", metadata: { logicalTurnId: "t4", providerRoundId: "t4-r1" } });
+  await store.append({ role: "assistant", content: "", metadata: {
+    logicalTurnId: "t4", providerRoundId: "t4-r1",
+    toolCalls: [{ id: "act-call", name: "activate_skill", arguments: '{"name":"tool-skill"}' }],
+  } });
   await store.append({ role: "tool", content: "Activated.", metadata: {
+    logicalTurnId: "t4", providerRoundId: "t4-r1", toolCallId: "act-call", ok: true,
     skillEvent: { kind: "skill_activation", name: "tool-skill", contentHash: hash },
   } });
-  const compactFlags = ["--engine", "etl", "--summary-text", summaryText];
-  const loss = (name: string) => store.append({ role: "system", content: "", metadata: { kind: "skill-context-lost", skills: [{ name }] } });
-  for (const name of ["retained", "user-skill", "tool-skill"]) {
-    const before = await parity(path);
-    assert.equal(deriveSessionActivations(before.records)[0]?.name, name);
-    const failure = await session("compact", path, compactFlags, "compact.failed");
-    assert.match(failure.message, /Active Skills require reattachment/);
-    assert.equal((await parity(path)).headUuid, before.headUuid);
-    await loss(name);
-  }
+  await store.append({ role: "assistant", content: "Reply 4", metadata: { logicalTurnId: "t4", providerRoundId: "t4-r2" } });
+  await store.append({ role: "user", content: "Prompt 5", metadata: { logicalTurnId: "t5", providerRoundId: "t5-r1" } });
+  await store.append({ role: "assistant", content: "Reply 5", metadata: { logicalTurnId: "t5", providerRoundId: "t5-r1" } });
+  const before = await parity(path);
+  assert.deepEqual(deriveSessionActivations(before.records).map(entry => entry.name), ["retained", "user-skill", "tool-skill"]);
+
+  const lostResult = await session("compact", path, compactFlags);
+  assert.deepEqual(
+    lostResult.skillContextLoss?.map((entry: { name: string }) => entry.name),
+    ["retained", "user-skill", "tool-skill"],
+  );
   const after = await parity(path);
+  assert.equal(kind(after.records.at(-1)!), "skill-context-lost");
   assert.equal(deriveSessionActivations(after.records).length, 0);
   const pivot = await store.append({ role: "user", content: "New prompt" });
   await session("compact-from-point", path, [pivot.uuid, ...compactFlags]);
@@ -597,7 +639,7 @@ try {
   await budgetLane();
   await manualLane();
   await ambiguousRoundsLane();
-  await skillDeferralLane();
+  await skillReattachLane();
   await automaticLane();
   await checkpointObservationLane();
   await titleLane();

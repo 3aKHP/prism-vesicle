@@ -290,3 +290,45 @@ fn cancellation_during_native_compaction_precedes_replacement_validation() {
     ));
     assert_eq!(load_session_records(root, "test").unwrap(), before);
 }
+
+#[test]
+fn low_level_compaction_fails_closed_when_active_skills_lack_reattach_or_loss_plan() {
+    let project = tempfile::tempdir().unwrap();
+    let root = project.path();
+    let store = seed_two_turns(root);
+    store
+        .append(json!({
+            "role": "user",
+            "content": "Activate.",
+            "metadata": { "kind": "skill-activation", "name": "demo", "contentHash": "a".repeat(64) }
+        }))
+        .unwrap();
+    let before = load_session_records(root, "test").unwrap();
+    let session = CompactSession {
+        root,
+        session_id: "test",
+        engine: "etl",
+        model: &ModelRef {
+            provider: "fixture".into(),
+            model: "fixture".into(),
+        },
+        system: &[],
+        generation: None,
+        instructions: None,
+        context_window: None,
+        cancellation: Cancellation::default(),
+    };
+    let error = compact_conversation(
+        &session,
+        &mut CompactionBackend {
+            summarizer: &mut Summary {
+                inspect: &mut |_| panic!("summarizer must not run when active skills lack a plan"),
+            },
+            native_hook: None,
+        },
+    )
+    .unwrap_err();
+    assert_eq!(error.code, "compact.failed");
+    assert!(error.message.contains("Active Skills require reattachment"));
+    assert_eq!(load_session_records(root, "test").unwrap(), before);
+}
