@@ -48,3 +48,73 @@ fn version_identifies_the_development_binary() {
         "vesicle-rust-dev 2.0.0-dev.1\n"
     );
 }
+
+#[test]
+fn provider_discover_and_complete_use_user_registry_and_dotenv() {
+    use std::{
+        fs,
+        io::{Read, Write},
+        net::TcpListener,
+        thread,
+    };
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+    let port = listener.local_addr().unwrap().port();
+
+    let server = thread::spawn(move || {
+        for response_body in [
+            r#"{"data":[{"id":"mock-model"}]}"#,
+            r#"{"id":"chatcmpl-cli","choices":[{"finish_reason":"stop","message":{"content":"CLI ok"}}]}"#,
+        ] {
+            let (mut stream, _) = listener.accept().expect("accept request");
+            let mut buf = [0u8; 4096];
+            let _ = stream.read(&mut buf);
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                response_body.len(),
+                response_body
+            );
+            stream.write_all(reply.as_bytes()).unwrap();
+        }
+    });
+
+    let config_home = tempfile::TempDir::new().unwrap();
+    let app_dir = config_home.path().join("prism-vesicle");
+    fs::create_dir_all(&app_dir).unwrap();
+    fs::write(
+        app_dir.join("providers.yaml"),
+        format!(
+            "default:\n  provider: local-mock\n  model: mock-model\n\nproviders:\n  local-mock:\n    protocol: openai-chat-compatible\n    baseUrl: http://127.0.0.1:{port}/v1\n    apiKeyEnv: LOCAL_MOCK_KEY\n    models:\n      - mock-model\n"
+        ),
+    )
+    .unwrap();
+    fs::write(app_dir.join(".env"), "LOCAL_MOCK_KEY=sk-cli-fixture\n").unwrap();
+
+    let discover = Command::new(env!("CARGO_BIN_EXE_vesicle-rust-dev"))
+        .args(["provider", "discover", "local-mock"])
+        .env("XDG_CONFIG_HOME", config_home.path())
+        .output()
+        .expect("run provider discover");
+    assert!(
+        discover.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&discover.stderr)
+    );
+    let discover_json: serde_json::Value = serde_json::from_slice(&discover.stdout).unwrap();
+    assert_eq!(discover_json["models"], serde_json::json!(["mock-model"]));
+
+    let complete = Command::new(env!("CARGO_BIN_EXE_vesicle-rust-dev"))
+        .args(["provider", "complete", "--prompt", "ping"])
+        .env("XDG_CONFIG_HOME", config_home.path())
+        .output()
+        .expect("run provider complete");
+    assert!(
+        complete.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&complete.stderr)
+    );
+    let complete_json: serde_json::Value = serde_json::from_slice(&complete.stdout).unwrap();
+    assert_eq!(complete_json["response"]["content"], "CLI ok");
+
+    server.join().expect("server thread finished cleanly");
+}

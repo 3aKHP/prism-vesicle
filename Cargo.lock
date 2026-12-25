@@ -2422,6 +2422,7 @@ dependencies = [
  "vesicle-instructions",
  "vesicle-permissions",
  "vesicle-process",
+ "vesicle-providers",
  "vesicle-session",
  "vesicle-tools",
  "vesicle-validators",
@@ -2534,6 +2535,26 @@ dependencies = [
  "sha2",
  "tokio",
  "tokio-tungstenite",
+]
+
+[[package]]
+name = "vesicle-providers"
+version = "2.0.0-dev.1"
+dependencies = [
+ "base64",
+ "chrono",
+ "getrandom 0.4.3",
+ "reqwest",
+ "rustls",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "url",
+ "vesicle-agent-loop",
+ "vesicle-attachments",
+ "vesicle-compact",
+ "vesicle-config",
 ]
 
 [[package]]

@@ -1,0 +1,373 @@
+//! Normalized provider configuration, request options, and runtime controls.
+
+use std::{
+    fmt,
+    path::{Path, PathBuf},
+    str::FromStr,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
+
+use serde::{Deserialize, Serialize};
+use tokio::sync::Notify;
+use vesicle_compact::{
+    GenerationDefaults, ModelRef, ToolDefinition, VesicleMessage, VesicleRequest,
+};
+use vesicle_config::ProviderConfig;
+
+pub const PROVIDER_NATIVE_CHECKPOINT_KIND: &str = "provider-native-checkpoint";
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub enum ProviderProtocol {
+    #[serde(rename = "openai-chat-compatible")]
+    OpenAiChatCompatible,
+    #[serde(rename = "anthropic-messages")]
+    AnthropicMessages,
+    #[serde(rename = "gemini-generate-content")]
+    GeminiGenerateContent,
+}
+
+impl ProviderProtocol {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::OpenAiChatCompatible => "openai-chat-compatible",
+            Self::AnthropicMessages => "anthropic-messages",
+            Self::GeminiGenerateContent => "gemini-generate-content",
+        }
+    }
+}
+
+impl fmt::Display for ProviderProtocol {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for ProviderProtocol {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value.trim() {
+            "openai-chat-compatible" | "openai-chat" => Ok(Self::OpenAiChatCompatible),
+            "anthropic-messages" => Ok(Self::AnthropicMessages),
+            "gemini-generate-content" => Ok(Self::GeminiGenerateContent),
+            "openai-responses" => Err(
+                "Protocol 'openai-responses' is reserved for the OpenAI Responses adapter slice and is not served by the core factory."
+                    .into(),
+            ),
+            other => Err(format!("Unsupported provider protocol: {other}")),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub enum AuthMethod {
+    #[serde(rename = "bearer")]
+    Bearer,
+    #[serde(rename = "x-api-key")]
+    XApiKey,
+    #[serde(rename = "x-goog-api-key")]
+    XGoogApiKey,
+}
+
+impl FromStr for AuthMethod {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value.trim() {
+            "bearer" => Ok(Self::Bearer),
+            "x-api-key" => Ok(Self::XApiKey),
+            "x-goog-api-key" => Ok(Self::XGoogApiKey),
+            other => Err(format!("Unsupported auth method: {other}")),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ReasoningTier {
+    Off,
+    Low,
+    Medium,
+    High,
+    Xhigh,
+    Max,
+}
+
+impl FromStr for ReasoningTier {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "off" => Ok(Self::Off),
+            "low" => Ok(Self::Low),
+            "medium" => Ok(Self::Medium),
+            "high" => Ok(Self::High),
+            "xhigh" => Ok(Self::Xhigh),
+            "max" => Ok(Self::Max),
+            other => Err(format!("Unsupported reasoning tier: {other}")),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RetryPolicy {
+    pub max_retries: u32,
+    pub base_delay_ms: u64,
+    pub max_delay_ms: u64,
+}
+
+impl Default for RetryPolicy {
+    fn default() -> Self {
+        Self {
+            max_retries: 2,
+            base_delay_ms: 500,
+            max_delay_ms: 8_000,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderRetryInfo {
+    pub attempt: u32,
+    pub max_retries: u32,
+    pub delay_ms: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub status: Option<u16>,
+}
+
+pub type RetryObserver = Arc<dyn Fn(ProviderRetryInfo) + Send + Sync>;
+
+/// Cooperative host cancellation token shared across transport retries and SSE streams.
+#[derive(Clone, Debug, Default)]
+pub struct CancelToken {
+    cancelled: Arc<AtomicBool>,
+    notify: Arc<Notify>,
+}
+
+impl CancelToken {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn cancel(&self) {
+        if !self.cancelled.swap(true, Ordering::SeqCst) {
+            self.notify.notify_waiters();
+        }
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::SeqCst)
+    }
+
+    pub async fn cancelled(&self) {
+        if self.is_cancelled() {
+            return;
+        }
+        let notified = self.notify.notified();
+        if self.is_cancelled() {
+            return;
+        }
+        notified.await;
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WebSearchCitation {
+    pub url: String,
+    pub title: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WebSearchReport {
+    pub provider: String,
+    pub queries: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub citations: Vec<WebSearchCitation>,
+}
+
+/// Runtime-only configuration for one core provider adapter instance.
+/// Credentials and proxy URLs are never rendered in `Debug` output.
+#[derive(Clone)]
+pub struct ProviderAdapterConfig {
+    pub provider_id: String,
+    pub protocol: ProviderProtocol,
+    pub base_url: String,
+    pub api_key: String,
+    pub api_key_label: Option<String>,
+    pub auth_method: Option<AuthMethod>,
+    pub user_agent: Option<String>,
+    pub model: String,
+    pub vision_enabled: bool,
+    pub default_generation: Option<GenerationDefaults>,
+    pub default_reasoning_tier: Option<ReasoningTier>,
+    pub default_web_search: bool,
+    pub project_root: Option<PathBuf>,
+    pub connect_timeout: Duration,
+    pub request_timeout: Duration,
+    pub retry_policy: RetryPolicy,
+    pub streaming: bool,
+    pub cancel: CancelToken,
+    pub on_retry: Option<RetryObserver>,
+    /// Optional explicit proxy URL hook (full proxy policy resolution lives in Slice 3).
+    pub proxy_url: Option<String>,
+}
+
+impl fmt::Debug for ProviderAdapterConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ProviderAdapterConfig")
+            .field("provider_id", &self.provider_id)
+            .field("protocol", &self.protocol)
+            .field("base_url", &self.base_url)
+            .field("api_key", &"<redacted>")
+            .field("api_key_label", &self.api_key_label)
+            .field("auth_method", &self.auth_method)
+            .field("user_agent", &self.user_agent)
+            .field("model", &self.model)
+            .field("vision_enabled", &self.vision_enabled)
+            .field("default_generation", &self.default_generation)
+            .field("default_reasoning_tier", &self.default_reasoning_tier)
+            .field("default_web_search", &self.default_web_search)
+            .field("project_root", &self.project_root)
+            .field("connect_timeout", &self.connect_timeout)
+            .field("request_timeout", &self.request_timeout)
+            .field("retry_policy", &self.retry_policy)
+            .field("streaming", &self.streaming)
+            .field("proxy_configured", &self.proxy_url.is_some())
+            .finish()
+    }
+}
+
+impl ProviderAdapterConfig {
+    pub fn new(
+        provider_id: impl Into<String>,
+        protocol: ProviderProtocol,
+        base_url: impl Into<String>,
+        api_key: impl Into<String>,
+        model: impl Into<String>,
+    ) -> Self {
+        Self {
+            provider_id: provider_id.into(),
+            protocol,
+            base_url: base_url.into().trim_end_matches('/').to_owned(),
+            api_key: api_key.into(),
+            api_key_label: None,
+            auth_method: None,
+            user_agent: None,
+            model: model.into(),
+            vision_enabled: false,
+            default_generation: None,
+            default_reasoning_tier: None,
+            default_web_search: false,
+            project_root: None,
+            connect_timeout: Duration::from_secs(30),
+            request_timeout: Duration::from_secs(300),
+            retry_policy: RetryPolicy::default(),
+            streaming: true,
+            cancel: CancelToken::new(),
+            on_retry: None,
+            proxy_url: None,
+        }
+    }
+
+    pub fn from_registry(
+        selected: &ProviderConfig<'_>,
+        api_key: impl Into<String>,
+    ) -> Result<Self, String> {
+        let protocol = ProviderProtocol::from_str(&selected.profile.protocol)?;
+        let auth_method = selected
+            .profile
+            .auth_method
+            .as_deref()
+            .map(AuthMethod::from_str)
+            .transpose()?;
+        let default_generation =
+            selected
+                .model
+                .generation
+                .as_ref()
+                .map(|gen_cfg| GenerationDefaults {
+                    max_tokens: gen_cfg.max_tokens,
+                    temperature: gen_cfg.temperature,
+                });
+        let vision_enabled = selected.model.capabilities.get("vision") == Some(&true);
+        let streaming = selected.model.capabilities.get("streaming") != Some(&false);
+        let default_web_search = selected.model.web_search_default == Some(true)
+            && selected.model.capabilities.get("builtinWebSearch") == Some(&true);
+
+        let mut config = Self::new(
+            selected.profile.id.clone(),
+            protocol,
+            selected.base_url,
+            api_key,
+            selected.model.id.clone(),
+        );
+        config.api_key_label = Some(selected.profile.api_key_env.clone());
+        config.auth_method = auth_method;
+        config.user_agent = selected.profile.user_agent.clone();
+        config.vision_enabled = vision_enabled;
+        config.default_generation = default_generation;
+        config.default_web_search = default_web_search;
+        config.streaming = streaming;
+        Ok(config)
+    }
+}
+
+/// Normalized request passed to async adapter methods.
+#[derive(Clone)]
+pub struct ProviderRequest<'a> {
+    pub id: &'a str,
+    pub model: &'a ModelRef,
+    pub system: &'a [String],
+    pub messages: &'a [VesicleMessage],
+    pub tools: &'a [ToolDefinition],
+    pub generation: Option<GenerationDefaults>,
+    pub reasoning_tier: Option<ReasoningTier>,
+    pub web_search: bool,
+    pub project_root: Option<&'a Path>,
+    pub cancel: Option<&'a CancelToken>,
+    pub on_retry: Option<&'a RetryObserver>,
+}
+
+impl<'a> ProviderRequest<'a> {
+    pub fn from_vesicle(
+        request: &'a VesicleRequest<'a>,
+        defaults: &'a ProviderAdapterConfig,
+    ) -> Self {
+        let generation = merge_generation(defaults.default_generation, request.generation);
+        Self {
+            id: request.id,
+            model: request.model,
+            system: request.system,
+            messages: request.messages,
+            tools: request.tools,
+            generation,
+            reasoning_tier: defaults.default_reasoning_tier,
+            web_search: defaults.default_web_search,
+            project_root: defaults.project_root.as_deref(),
+            cancel: Some(&defaults.cancel),
+            on_retry: defaults.on_retry.as_ref(),
+        }
+    }
+}
+
+fn merge_generation(
+    defaults: Option<GenerationDefaults>,
+    override_value: Option<GenerationDefaults>,
+) -> Option<GenerationDefaults> {
+    match (defaults, override_value) {
+        (None, None) => None,
+        (Some(base), None) => Some(base),
+        (None, Some(over)) => Some(over),
+        (Some(base), Some(over)) => Some(GenerationDefaults {
+            max_tokens: over.max_tokens.or(base.max_tokens),
+            temperature: over.temperature.or(base.temperature),
+        }),
+    }
+}
