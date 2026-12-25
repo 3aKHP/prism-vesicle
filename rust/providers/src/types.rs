@@ -24,6 +24,8 @@ pub const PROVIDER_NATIVE_CHECKPOINT_KIND: &str = "provider-native-checkpoint";
 pub enum ProviderProtocol {
     #[serde(rename = "openai-chat-compatible")]
     OpenAiChatCompatible,
+    #[serde(rename = "openai-responses")]
+    OpenAiResponses,
     #[serde(rename = "anthropic-messages")]
     AnthropicMessages,
     #[serde(rename = "gemini-generate-content")]
@@ -34,6 +36,7 @@ impl ProviderProtocol {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::OpenAiChatCompatible => "openai-chat-compatible",
+            Self::OpenAiResponses => "openai-responses",
             Self::AnthropicMessages => "anthropic-messages",
             Self::GeminiGenerateContent => "gemini-generate-content",
         }
@@ -52,14 +55,138 @@ impl FromStr for ProviderProtocol {
     fn from_str(value: &str) -> Result<Self, Self::Err> {
         match value.trim() {
             "openai-chat-compatible" => Ok(Self::OpenAiChatCompatible),
+            "openai-responses" => Ok(Self::OpenAiResponses),
             "anthropic-messages" => Ok(Self::AnthropicMessages),
             "gemini-generate-content" => Ok(Self::GeminiGenerateContent),
-            "openai-responses" => Err(
-                "Protocol 'openai-responses' is reserved for the OpenAI Responses adapter slice and is not served by the core factory."
-                    .into(),
-            ),
             other => Err(format!("Unsupported provider protocol: {other}")),
         }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
+pub enum ResponsesProfile {
+    #[serde(rename = "openai-public")]
+    OpenAiPublic,
+    #[serde(rename = "codex-http-relay")]
+    CodexHttpRelay,
+    #[serde(rename = "codex-beta-2026-02-06")]
+    CodexBeta20260206,
+    #[serde(rename = "mimo-subset-2026-07-30")]
+    MimoSubset20260730,
+    #[serde(rename = "deepseek-subset-2026-07-31")]
+    DeepSeekSubset20260731,
+    #[serde(rename = "deepseek-subset-2026-08-19")]
+    DeepSeekSubset20260819,
+}
+
+impl ResponsesProfile {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::OpenAiPublic => "openai-public",
+            Self::CodexHttpRelay => "codex-http-relay",
+            Self::CodexBeta20260206 => "codex-beta-2026-02-06",
+            Self::MimoSubset20260730 => "mimo-subset-2026-07-30",
+            Self::DeepSeekSubset20260731 => "deepseek-subset-2026-07-31",
+            Self::DeepSeekSubset20260819 => "deepseek-subset-2026-08-19",
+        }
+    }
+
+    pub const fn is_deepseek_subset(self) -> bool {
+        matches!(
+            self,
+            Self::DeepSeekSubset20260731 | Self::DeepSeekSubset20260819
+        )
+    }
+
+    pub const fn is_stateless_http_subset(self) -> bool {
+        matches!(self, Self::MimoSubset20260730) || self.is_deepseek_subset()
+    }
+
+    pub const fn is_reasoning_text_profile(self) -> bool {
+        self.is_stateless_http_subset()
+    }
+
+    pub const fn supports_web_search(self) -> bool {
+        matches!(self, Self::OpenAiPublic | Self::DeepSeekSubset20260819)
+    }
+
+    pub const fn admits_encrypted_reasoning_token(self) -> bool {
+        matches!(self, Self::DeepSeekSubset20260819)
+    }
+
+    pub const fn supports_websocket(self) -> bool {
+        matches!(self, Self::OpenAiPublic | Self::CodexBeta20260206)
+    }
+}
+
+impl fmt::Display for ResponsesProfile {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for ResponsesProfile {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value.trim() {
+            "openai-public" => Ok(Self::OpenAiPublic),
+            "codex-http-relay" => Ok(Self::CodexHttpRelay),
+            "codex-beta-2026-02-06" => Ok(Self::CodexBeta20260206),
+            "mimo-subset-2026-07-30" => Ok(Self::MimoSubset20260730),
+            "deepseek-subset-2026-07-31" => Ok(Self::DeepSeekSubset20260731),
+            "deepseek-subset-2026-08-19" => Ok(Self::DeepSeekSubset20260819),
+            other => Err(format!("Unsupported responses profile: {other}")),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ResponsesTransport {
+    Http,
+    WebSocket,
+}
+
+impl ResponsesTransport {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Http => "http",
+            Self::WebSocket => "websocket",
+        }
+    }
+}
+
+impl fmt::Display for ResponsesTransport {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for ResponsesTransport {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value.trim() {
+            "http" => Ok(Self::Http),
+            "websocket" => Ok(Self::WebSocket),
+            other => Err(format!("Unsupported responses transport: {other}")),
+        }
+    }
+}
+
+/// Returns true if the protocol/profile combination admits provider-native built-in web search.
+pub const fn protocol_admits_builtin_web_search(
+    protocol: ProviderProtocol,
+    responses_profile: Option<ResponsesProfile>,
+) -> bool {
+    match protocol {
+        ProviderProtocol::GeminiGenerateContent => true,
+        ProviderProtocol::OpenAiResponses => match responses_profile {
+            Some(profile) => profile.supports_web_search(),
+            None => false,
+        },
+        ProviderProtocol::OpenAiChatCompatible | ProviderProtocol::AnthropicMessages => false,
     }
 }
 
@@ -181,6 +308,18 @@ impl CancelToken {
 pub struct WebSearchCitation {
     pub url: String,
     pub title: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub start_index: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub end_index: Option<u64>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WebSearchCallRecord {
+    pub id: String,
+    pub status: String,
+    pub action: serde_json::Map<String, serde_json::Value>,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -190,6 +329,8 @@ pub struct WebSearchReport {
     pub queries: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub citations: Vec<WebSearchCitation>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub calls: Vec<WebSearchCallRecord>,
 }
 
 /// Runtime-only configuration for one core provider adapter instance.
@@ -203,15 +344,20 @@ pub struct ProviderAdapterConfig {
     pub api_key_label: Option<String>,
     pub auth_method: Option<AuthMethod>,
     pub user_agent: Option<String>,
+    pub responses_profile: Option<ResponsesProfile>,
+    pub responses_transport: Option<ResponsesTransport>,
     pub model: String,
     pub vision_enabled: bool,
     pub builtin_web_search_capable: bool,
+    pub remote_compact_capable: bool,
     pub default_generation: Option<GenerationDefaults>,
     pub default_reasoning_tier: Option<ReasoningTier>,
     pub default_web_search: bool,
     pub project_root: Option<PathBuf>,
+    pub session_id: Option<String>,
     pub connect_timeout: Duration,
     pub request_timeout: Duration,
+    pub websocket_request_timeout: Duration,
     pub retry_policy: RetryPolicy,
     pub streaming: bool,
     pub cancel: CancelToken,
@@ -230,18 +376,23 @@ impl fmt::Debug for ProviderAdapterConfig {
             .field("api_key_label", &self.api_key_label)
             .field("auth_method", &self.auth_method)
             .field("user_agent", &self.user_agent)
+            .field("responses_profile", &self.responses_profile)
+            .field("responses_transport", &self.responses_transport)
             .field("model", &self.model)
             .field("vision_enabled", &self.vision_enabled)
             .field(
                 "builtin_web_search_capable",
                 &self.builtin_web_search_capable,
             )
+            .field("remote_compact_capable", &self.remote_compact_capable)
             .field("default_generation", &self.default_generation)
             .field("default_reasoning_tier", &self.default_reasoning_tier)
             .field("default_web_search", &self.default_web_search)
             .field("project_root", &self.project_root)
+            .field("session_id", &self.session_id)
             .field("connect_timeout", &self.connect_timeout)
             .field("request_timeout", &self.request_timeout)
+            .field("websocket_request_timeout", &self.websocket_request_timeout)
             .field("retry_policy", &self.retry_policy)
             .field("streaming", &self.streaming)
             .field("proxy_configured", &self.proxy_url.is_some())
@@ -265,15 +416,20 @@ impl ProviderAdapterConfig {
             api_key_label: None,
             auth_method: None,
             user_agent: None,
+            responses_profile: None,
+            responses_transport: None,
             model: model.into(),
             vision_enabled: false,
             builtin_web_search_capable: false,
+            remote_compact_capable: false,
             default_generation: None,
             default_reasoning_tier: None,
             default_web_search: false,
             project_root: None,
+            session_id: None,
             connect_timeout: Duration::from_secs(30),
             request_timeout: Duration::from_secs(300),
+            websocket_request_timeout: Duration::from_secs(120),
             retry_policy: RetryPolicy::default(),
             streaming: true,
             cancel: CancelToken::new(),
@@ -293,6 +449,18 @@ impl ProviderAdapterConfig {
             .as_deref()
             .map(AuthMethod::from_str)
             .transpose()?;
+        let responses_profile = selected
+            .profile
+            .responses_profile
+            .as_deref()
+            .map(ResponsesProfile::from_str)
+            .transpose()?;
+        let responses_transport = selected
+            .profile
+            .responses_transport
+            .as_deref()
+            .map(ResponsesTransport::from_str)
+            .transpose()?;
         let default_generation =
             selected
                 .model
@@ -305,9 +473,12 @@ impl ProviderAdapterConfig {
         let vision_enabled = selected.model.capabilities.get("vision") == Some(&true);
         let builtin_web_search_capable =
             selected.model.capabilities.get("builtinWebSearch") == Some(&true);
+        let remote_compact_capable =
+            selected.model.capabilities.get("remoteCompact") == Some(&true);
         let streaming = selected.model.capabilities.get("streaming") != Some(&false);
-        let default_web_search =
-            selected.model.web_search_default == Some(true) && builtin_web_search_capable;
+        let default_web_search = selected.model.web_search_default == Some(true)
+            && builtin_web_search_capable
+            && protocol_admits_builtin_web_search(protocol, responses_profile);
 
         let mut config = Self::new(
             selected.profile.id.clone(),
@@ -319,8 +490,11 @@ impl ProviderAdapterConfig {
         config.api_key_label = Some(selected.profile.api_key_env.clone());
         config.auth_method = auth_method;
         config.user_agent = selected.profile.user_agent.clone();
+        config.responses_profile = responses_profile;
+        config.responses_transport = responses_transport;
         config.vision_enabled = vision_enabled;
         config.builtin_web_search_capable = builtin_web_search_capable;
+        config.remote_compact_capable = remote_compact_capable;
         config.default_generation = default_generation;
         config.default_web_search = default_web_search;
         config.streaming = streaming;

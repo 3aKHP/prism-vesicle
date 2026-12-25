@@ -18,6 +18,25 @@ pub fn open_ai_chat_headers(user_agent: Option<&str>) -> Result<HeaderMap, Provi
     Ok(map)
 }
 
+pub fn open_ai_responses_headers(
+    stream: bool,
+    user_agent: Option<&str>,
+) -> Result<HeaderMap, ProviderError> {
+    let mut map = HeaderMap::new();
+    insert(
+        &mut map,
+        "accept",
+        if stream {
+            "text/event-stream"
+        } else {
+            "application/json"
+        },
+    )?;
+    insert(&mut map, "content-type", "application/json")?;
+    insert_ua(&mut map, user_agent)?;
+    Ok(map)
+}
+
 pub fn anthropic_messages_headers(user_agent: Option<&str>) -> Result<HeaderMap, ProviderError> {
     let mut map = HeaderMap::new();
     insert(&mut map, "accept", "application/json")?;

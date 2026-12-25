@@ -192,6 +192,8 @@ fn web_search_report(
             Some(WebSearchCitation {
                 url: url.to_owned(),
                 title: title.to_owned(),
+                start_index: None,
+                end_index: None,
             })
         })
         .collect();
@@ -200,6 +202,7 @@ fn web_search_report(
         provider: provider_id.to_owned(),
         queries,
         citations,
+        calls: Vec::new(),
     })
 }
 

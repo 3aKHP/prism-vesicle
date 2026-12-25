@@ -21,6 +21,7 @@ use vesicle_permissions::PermissionRuntimeOptions;
 use vesicle_providers::{
     AuthMethod, DiscoveryRequest, ProviderAdapterConfig, ProviderProtocol, ProviderRequest,
     ReasoningTier, create_core_provider_adapter, discover_models, merge_generation,
+    protocol_admits_builtin_web_search,
 };
 use vesicle_session::SessionError;
 
@@ -228,6 +229,7 @@ fn run_loop<'a>(mut args: impl Iterator<Item = &'a OsStr>) -> Result<Value, Sess
     }
     adapter_config.streaming = stream;
     adapter_config.project_root = Some(root.to_path_buf());
+    adapter_config.session_id = flags.get("--session").copied().map(str::to_owned);
 
     let vision_enabled = adapter_config.vision_enabled;
     let model_ref = ModelRef {
@@ -350,14 +352,18 @@ fn parse_generation_override(
 }
 
 fn require_web_search_support(config: &ProviderAdapterConfig) -> Result<(), SessionError> {
-    if config.protocol != ProviderProtocol::GeminiGenerateContent {
-        return Err(error(
-            "provider.web_search_unsupported",
-            format!(
+    if !protocol_admits_builtin_web_search(config.protocol, config.responses_profile) {
+        let detail = match config.responses_profile {
+            Some(profile) => format!(
+                "Protocol '{}' with profile '{}' does not admit provider-native built-in web search.",
+                config.protocol, profile
+            ),
+            None => format!(
                 "Protocol '{}' does not support provider-native built-in web search in the core provider runtime.",
                 config.protocol
             ),
-        ));
+        };
+        return Err(error("provider.web_search_unsupported", detail));
     }
     if !config.builtin_web_search_capable {
         return Err(error(
