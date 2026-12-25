@@ -67,6 +67,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ### Fixed
 
+- **Dependency audit fixes (semver and parse5).** Pinned `semver` 6.3.2 (`GHSA-rfgr-cjwv-66j6`) and `parse5` 8.1.1 (`GHSA-wp8c-jm64-5g84`) to clear dev-only transitive audit drift.
+
 - **Rust session append and replay.** Windows retries transient lockfile access errors within the existing deadline. Unix anchors session files and locks to the opened sessions directory. Appends reject stale compact checkpoints, invalid assistant provider state and broken explicit-parent ancestry before writing, and report uncertain commits if rollback cannot be confirmed. Candidate trees reject inactive cycles, and snapshots can read TypeScript diagnostics containing lone surrogate escapes.
 
 - **Dependency audit fixes (cross-spawn and minimatch).** Pinned `cross-spawn` 7.1.2 (`GHSA-w3gc-668g-rf8f`) and `minimatch` 11.0.10 (`GHSA-3924-r96c-gp9w`) to clear transitive audit drift.
