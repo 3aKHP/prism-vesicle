@@ -26,8 +26,14 @@ pub async fn execute_web_fetch_tool(
     };
     let urls_val = args
         .get("urls")
+        .filter(|v| !v.is_null())
         .cloned()
-        .or_else(|| args.get("url").cloned().map(|u| Value::Array(vec![u])));
+        .or_else(|| {
+            args.get("url")
+                .filter(|v| !v.is_null())
+                .cloned()
+                .map(|u| Value::Array(vec![u]))
+        });
     let urls = match normalize_urls(urls_val.as_ref(), "web_fetch", 5) {
         Ok(urls) => urls,
         Err(msg) => return WebToolExecutionResult::failure(&call.id, &call.name, msg),

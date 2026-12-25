@@ -266,7 +266,7 @@ pub(super) fn run(
                 engine,
                 array(&snapshot["records"]),
                 persisted.as_ref(),
-                None,
+                context_window,
                 &catalog_registry,
                 &ResolveFilesystemSkillsOptions::default(),
             );

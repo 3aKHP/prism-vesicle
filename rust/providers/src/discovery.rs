@@ -54,7 +54,17 @@ impl fmt::Debug for DiscoveryRequest {
             .field("api_key", &"<redacted>")
             .field("auth_method", &self.auth_method)
             .field("user_agent", &self.user_agent)
-            .field("proxy_configured", &self.proxy_url.is_some())
+            .field(
+                "proxy_configured",
+                &(self.proxy_url.is_some()
+                    || matches!(
+                        self.proxy_policy,
+                        Some(
+                            ProviderProxyPolicy::Explicit { .. }
+                                | ProviderProxyPolicy::Environment { .. }
+                        )
+                    )),
+            )
             .field("timeout", &self.timeout)
             .field("max_bytes", &self.max_bytes)
             .finish()
@@ -208,7 +218,12 @@ pub async fn discover_models(request: &DiscoveryRequest) -> Result<DiscoveryResu
                     redact_secrets(&err.to_string(), &secrets)
                 )
             };
-            ProviderError::new(ProviderErrorKind::NetworkError, message).with_retryable(true)
+            let mut out =
+                ProviderError::new(ProviderErrorKind::NetworkError, message).with_retryable(true);
+            if proxy_active {
+                out = out.with_code("proxy_connect_failed");
+            }
+            out
         })?;
 
         let status = response.status();

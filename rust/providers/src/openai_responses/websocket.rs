@@ -469,6 +469,7 @@ impl ResponsesWebSocketSession {
             &self.options.provider_id,
             self.options.request_timeout,
             secrets,
+            self.options.proxy_url.is_some(),
         )
         .await;
 
@@ -652,8 +653,10 @@ async fn connect_via_http_connect_proxy(
     let endpoint =
         parse_proxy_endpoint(&secret_proxy).map_err(|err| err.with_provider(provider_id))?;
     if endpoint.scheme == ProxyScheme::Https {
-        // Never silently bypass an https:// proxy on the WebSocket path.
-        return Err(proxy_connect_failed(provider_id));
+        // Never silently bypass an https:// proxy on the WebSocket path; fail fast
+        // non-retryably so the adapter can immediately fall back to HTTP where
+        // reqwest natively supports https:// proxies without burning WS retries.
+        return Err(proxy_connect_failed(provider_id).with_retryable(false));
     }
 
     let target = Url::parse(ws_url).map_err(|_| {
@@ -728,7 +731,7 @@ async fn connect_via_http_connect_proxy(
         .with_code("proxy_authentication_required")
         .with_retryable(false));
     }
-    if status_code != 200 {
+    if !(200..=299).contains(&status_code) {
         return Err(proxy_connect_failed(provider_id));
     }
 
@@ -767,6 +770,7 @@ fn proxy_connect_failed(provider_id: &str) -> ProviderError {
     .with_retryable(true)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn receive_terminal(
     stream: &mut WebSocketStream<MaybeTlsStream<TcpStream>>,
     payload: String,
@@ -775,6 +779,7 @@ async fn receive_terminal(
     provider_id: &str,
     timeout: Duration,
     secrets: &[&str],
+    proxy_active: bool,
 ) -> Result<Vec<String>, ProviderError> {
     let work = async {
         if cancel.is_some_and(CancelToken::is_cancelled) {
@@ -823,13 +828,17 @@ async fn receive_terminal(
             }
         };
         if let Err(err) = send_res {
-            let detail = redact_secrets(&err.to_string(), secrets);
-            return Err(ProviderError::new(
-                ProviderErrorKind::StreamError,
-                format!("Responses WebSocket failed while sending a request: {detail}"),
-            )
-            .with_provider(provider_id)
-            .with_retryable(true));
+            let message = if proxy_active {
+                "Provider proxy WebSocket send failed.".to_owned()
+            } else {
+                format!(
+                    "Responses WebSocket failed while sending a request: {}",
+                    redact_secrets(&err.to_string(), secrets)
+                )
+            };
+            return Err(ProviderError::new(ProviderErrorKind::StreamError, message)
+                .with_provider(provider_id)
+                .with_retryable(true));
         }
 
         let mut payloads = Vec::new();
@@ -893,13 +902,17 @@ async fn receive_terminal(
                 }
                 Some(Ok(Message::Ping(data))) => {
                     if let Err(err) = stream.send(Message::Pong(data)).await {
-                        let detail = redact_secrets(&err.to_string(), secrets);
-                        return Err(ProviderError::new(
-                            ProviderErrorKind::StreamError,
-                            format!("Responses WebSocket failed before a terminal event: {detail}"),
-                        )
-                        .with_provider(provider_id)
-                        .with_retryable(true));
+                        let message = if proxy_active {
+                            "Provider proxy WebSocket stream failed.".to_owned()
+                        } else {
+                            format!(
+                                "Responses WebSocket failed before a terminal event: {}",
+                                redact_secrets(&err.to_string(), secrets)
+                            )
+                        };
+                        return Err(ProviderError::new(ProviderErrorKind::StreamError, message)
+                            .with_provider(provider_id)
+                            .with_retryable(true));
                     }
                 }
                 Some(Ok(Message::Pong(_))) => {}
@@ -919,13 +932,17 @@ async fn receive_terminal(
                     .with_provider(provider_id));
                 }
                 Some(Err(err)) => {
-                    let detail = redact_secrets(&err.to_string(), secrets);
-                    return Err(ProviderError::new(
-                        ProviderErrorKind::StreamError,
-                        format!("Responses WebSocket failed before a terminal event: {detail}"),
-                    )
-                    .with_provider(provider_id)
-                    .with_retryable(true));
+                    let message = if proxy_active {
+                        "Provider proxy WebSocket stream failed.".to_owned()
+                    } else {
+                        format!(
+                            "Responses WebSocket failed before a terminal event: {}",
+                            redact_secrets(&err.to_string(), secrets)
+                        )
+                    };
+                    return Err(ProviderError::new(ProviderErrorKind::StreamError, message)
+                        .with_provider(provider_id)
+                        .with_retryable(true));
                 }
             }
         }

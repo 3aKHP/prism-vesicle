@@ -295,7 +295,7 @@ fn run_loop<'a>(mut args: impl Iterator<Item = &'a OsStr>) -> Result<Value, Sess
             }),
     );
 
-    let mut web_executor = tavily_api_key.map(TavilyToolExecutor::new);
+    let mut web_executor = tavily_api_key.map(TavilyToolExecutor::new).transpose()?;
     let executor = GuardedFsToolExecutor::new(
         &assets,
         web_executor
@@ -398,11 +398,15 @@ fn run_web_tool<'a>(mut args: impl Iterator<Item = &'a OsStr>) -> Result<Value, 
 
 struct TavilyToolExecutor {
     api_key: String,
+    runtime: tokio::runtime::Runtime,
 }
 
 impl TavilyToolExecutor {
-    fn new(api_key: String) -> Self {
-        Self { api_key }
+    fn new(api_key: String) -> Result<Self, SessionError> {
+        Ok(Self {
+            api_key,
+            runtime: build_runtime()?,
+        })
     }
 }
 
@@ -418,20 +422,19 @@ impl ToolExecutor for TavilyToolExecutor {
                 call.name
             ));
         }
-        let runtime = match build_runtime() {
-            Ok(rt) => rt,
-            Err(err) => return ToolExecutionResult::failure(err.message),
-        };
         let options = WebToolExecutionOptions {
             api_key: Some(&self.api_key),
             ..WebToolExecutionOptions::default()
         };
-        let outcome = runtime.block_on(execute_web_tool(call, &options));
+        let outcome = self.runtime.block_on(execute_web_tool(call, &options));
         ToolExecutionResult {
             ok: outcome.ok,
             result: outcome.content,
             file_event: None,
             process_event: None,
+            web_event: outcome
+                .web_event
+                .and_then(|event| serde_json::to_value(event).ok()),
             images: None,
         }
     }

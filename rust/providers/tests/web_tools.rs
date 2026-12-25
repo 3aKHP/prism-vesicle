@@ -566,3 +566,201 @@ fn builtin_web_search_state_and_tavily_mutual_exclusion_matrix() {
     clear_session_web_search_override("ws-s2");
     clear_session_web_search_override("ws-s3");
 }
+
+#[tokio::test]
+async fn web_research_deadline_cancel_failed_null_urls_blank_key_shadow_and_no_provider_proxy() {
+    use std::collections::HashMap;
+
+    // 1. web_research strict deadline timeout (202 until deadline expires) +
+    //    mid-poll CancelToken cancellation + status: "failed" +
+    //    web_fetch with {"urls": null, "url": "..."}.
+    let server = MockServer::start(vec![
+        // Case 1: research deadline timeout (queue 201, poll 202, poll hangs > remaining deadline).
+        MockResponse::json(
+            201,
+            json!({ "request_id": "res-timeout", "status": "pending" }),
+        ),
+        MockResponse::json(
+            202,
+            json!({ "request_id": "res-timeout", "status": "in_progress" }),
+        ),
+        MockResponse::Hang {
+            delay: Duration::from_secs(5),
+        },
+        // Case 2: research mid-poll cancellation (cancels during 2s sleep after first 202).
+        MockResponse::json(
+            201,
+            json!({ "request_id": "res-cancel", "status": "pending" }),
+        ),
+        MockResponse::json(
+            202,
+            json!({ "request_id": "res-cancel", "status": "in_progress" }),
+        ),
+        // Case 3: research status: "failed".
+        MockResponse::json(
+            201,
+            json!({ "request_id": "res-fail", "status": "pending" }),
+        ),
+        MockResponse::json(200, json!({ "request_id": "res-fail", "status": "failed" })),
+        // Case 4: web_fetch with {"urls": null, "url": "..."}.
+        MockResponse::json(
+            200,
+            json!({
+                "results": [{
+                    "url": "https://example.com/null-urls",
+                    "raw_content": "extracted ok"
+                }],
+                "failed_results": []
+            }),
+        ),
+    ])
+    .await;
+
+    // Case 1: strict total_timeout caps hanging poll cleanly.
+    let started = std::time::Instant::now();
+    let timed_out = execute_web_tool(
+        &call("r-to", "web_research", json!({ "input": "slow task" })),
+        &WebToolExecutionOptions {
+            api_key: Some("tvly-key"),
+            base_url: &server.base_url,
+            request_timeout: Duration::from_secs(5),
+            research_poll_interval: Duration::from_millis(10),
+            research_timeout_override: Some(Duration::from_millis(100)),
+            ..WebToolExecutionOptions::default()
+        },
+    )
+    .await;
+    assert!(!timed_out.ok);
+    assert!(!timed_out.cancelled);
+    assert!(timed_out.content.contains("timed out"));
+    assert!(timed_out.content.contains("res-timeout"));
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "research deadline must bound hanging poll"
+    );
+
+    // Case 2: mid-poll CancelToken cancels promptly during sleep.
+    let cancel = CancelToken::new();
+    let trigger = cancel.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        trigger.cancel();
+    });
+    let cancelled = execute_web_tool(
+        &call(
+            "r-can",
+            "web_research",
+            json!({ "input": "cancel mid poll" }),
+        ),
+        &WebToolExecutionOptions {
+            api_key: Some("tvly-key"),
+            base_url: &server.base_url,
+            research_poll_interval: Duration::from_secs(2),
+            research_timeout_override: Some(Duration::from_secs(5)),
+            cancel: Some(&cancel),
+            ..WebToolExecutionOptions::default()
+        },
+    )
+    .await;
+    assert!(!cancelled.ok);
+    assert!(cancelled.cancelled);
+
+    // Case 3: status == "failed" reports failure with request_id.
+    let failed = execute_web_tool(
+        &call("r-fail", "web_research", json!({ "input": "fail task" })),
+        &WebToolExecutionOptions {
+            api_key: Some("tvly-key"),
+            base_url: &server.base_url,
+            research_poll_interval: Duration::from_millis(5),
+            ..WebToolExecutionOptions::default()
+        },
+    )
+    .await;
+    assert!(!failed.ok);
+    assert!(failed.content.contains("res-fail"));
+
+    // Case 4: {"urls": null, "url": "..."} falls back cleanly to `url`.
+    let null_urls = execute_web_tool(
+        &call(
+            "f-null",
+            "web_fetch",
+            json!({ "urls": null, "url": "https://example.com/null-urls" }),
+        ),
+        &WebToolExecutionOptions {
+            api_key: Some("tvly-key"),
+            base_url: &server.base_url,
+            ..WebToolExecutionOptions::default()
+        },
+    )
+    .await;
+    assert!(
+        null_urls.ok,
+        "expected fallback to url, got: {}",
+        null_urls.content
+    );
+    let parsed: Value = serde_json::from_str(&null_urls.content).unwrap();
+    assert_eq!(parsed["results"][0]["content"], "extracted ok");
+
+    // Case 5: Blank user-file TAVILY_API_KEY shadows process env (matching TS effectiveEnv).
+    let mut user_env = HashMap::new();
+    user_env.insert("TAVILY_API_KEY".to_owned(), "   ".to_owned());
+    let mut proc_env = HashMap::new();
+    proc_env.insert(
+        "TAVILY_API_KEY".to_owned(),
+        "tvly-fallback-ignored".to_owned(),
+    );
+    // Also set a dead VESICLE_PROVIDER_PROXY in user_env/proc_env — Tavily never inherits it.
+    user_env.insert(
+        "VESICLE_PROVIDER_PROXY".to_owned(),
+        "http://dead:pass@127.0.0.1:9".to_owned(),
+    );
+    let shadowed = execute_web_tool(
+        &call("s-blank", "web_search", json!({ "query": "shadow check" })),
+        &WebToolExecutionOptions {
+            user_file_env: Some(&user_env),
+            process_env: Some(&proc_env),
+            base_url: &server.base_url,
+            ..WebToolExecutionOptions::default()
+        },
+    )
+    .await;
+    assert!(!shadowed.ok);
+    assert!(shadowed.content.contains("TAVILY_API_KEY"));
+
+    // Case 6: Tavily executes directly even when VESICLE_PROVIDER_PROXY / HTTP_PROXY
+    //         are set to an unreachable/407 proxy.
+    let direct_server = MockServer::start(vec![MockResponse::json(
+        200,
+        json!({ "results": [{ "title": "Direct", "url": "https://example.com/d", "content": "ok" }] }),
+    )])
+    .await;
+    let mut proxy_env = HashMap::new();
+    proxy_env.insert("TAVILY_API_KEY".to_owned(), "tvly-direct".to_owned());
+    proxy_env.insert(
+        "VESICLE_PROVIDER_PROXY".to_owned(),
+        "http://dead:pass@127.0.0.1:9".to_owned(),
+    );
+    proxy_env.insert(
+        "HTTP_PROXY".to_owned(),
+        "http://dead:pass@127.0.0.1:9".to_owned(),
+    );
+    let direct_ok = execute_web_tool(
+        &call(
+            "s-direct",
+            "web_search",
+            json!({ "query": "no provider proxy" }),
+        ),
+        &WebToolExecutionOptions {
+            process_env: Some(&proxy_env),
+            base_url: &direct_server.base_url,
+            ..WebToolExecutionOptions::default()
+        },
+    )
+    .await;
+    assert!(
+        direct_ok.ok,
+        "Tavily must not inherit provider proxy: {}",
+        direct_ok.content
+    );
+    assert_eq!(direct_server.captured().len(), 1);
+}

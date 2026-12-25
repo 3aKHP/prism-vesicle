@@ -47,10 +47,9 @@ pub(crate) fn normalize_url(value: Option<&Value>, tool_name: &str) -> Result<St
         .map_err(|_| format!("{tool_name} requires a valid URL, got \"{raw}\"."))?;
     if !matches!(parsed.scheme(), "http" | "https") {
         return Err(format!(
-            "{tool_name} supports only http:// or https:// URLs, got \"{}: \".",
-            parsed.scheme()
-        )
-        .replace(": \".", ":\"."));
+            "{tool_name} supports only http:// or https:// URLs, got \"{scheme}:\".",
+            scheme = parsed.scheme()
+        ));
     }
     Ok(parsed.to_string())
 }

@@ -343,7 +343,22 @@ pub fn load_provider_proxy_policy_from_dotenv(
     if let Some(value) = dotenv.file_value(PROVIDER_PROXY_ENV_KEY) {
         user_file_env.insert(PROVIDER_PROXY_ENV_KEY.to_owned(), value.to_owned());
     }
-    let process_env: HashMap<String, String> = env::vars().collect();
+    // Look up each known key via `env::var` so Windows case-insensitive lookups
+    // resolve properly while POSIX keeps exact lowercase > uppercase precedence.
+    let mut process_env = HashMap::new();
+    for key in [
+        PROVIDER_PROXY_ENV_KEY,
+        "https_proxy",
+        "HTTPS_PROXY",
+        "http_proxy",
+        "HTTP_PROXY",
+        "NO_PROXY",
+        "no_proxy",
+    ] {
+        if let Ok(value) = env::var(key) {
+            process_env.insert(key.to_owned(), value);
+        }
+    }
     load_provider_proxy_policy(&user_file_env, &process_env)
 }
 

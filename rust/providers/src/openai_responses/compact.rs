@@ -33,8 +33,6 @@ use crate::{
     types::{CancelToken, RetryObserver, RetryPolicy},
 };
 
-const COMPACT_MAX_RETRIES: u32 = 5;
-
 /// Negotiated remote compaction wire variant for a Responses owner.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ResponsesCompactVariant {
@@ -231,11 +229,7 @@ impl OpenAiResponsesAdapter {
         let secrets = [self.config.api_key.as_str()];
         let cancel = request.cancel.or(Some(&self.config.cancel));
         let retry_policy = RetryPolicy {
-            max_retries: self
-                .config
-                .retry_policy
-                .max_retries
-                .min(COMPACT_MAX_RETRIES),
+            max_retries: self.compact_max_retries,
             base_delay_ms: self.config.retry_policy.base_delay_ms,
             max_delay_ms: self.config.retry_policy.max_delay_ms,
         };
@@ -297,7 +291,7 @@ impl OpenAiResponsesAdapter {
         variant: ResponsesCompactVariant,
     ) -> Result<ProviderCompactResult, ProviderError> {
         validate_responses_compact_items(output, &self.config.provider_id)?;
-        let envelope = build_provider_state_envelope(
+        let provider_state = build_provider_state_envelope(
             OPEN_AI_RESPONSES_PROTOCOL,
             &self.config.provider_id,
             &request.model.model,
@@ -308,13 +302,6 @@ impl OpenAiResponsesAdapter {
                 "compactedInput": output,
             }),
         )?;
-        let provider_state = serde_json::to_value(envelope).map_err(|err| {
-            ProviderError::new(
-                ProviderErrorKind::MalformedResponse,
-                format!("Failed to serialize provider compaction state envelope: {err}"),
-            )
-            .with_provider(&self.config.provider_id)
-        })?;
         Ok(ProviderCompactResult {
             provider_state,
             usage: usage_from_responses(usage_raw),

@@ -198,11 +198,14 @@ async fn handle_proxy_client(
     let target = parts.next().unwrap_or("");
 
     let mut proxy_auth: Option<String> = None;
+    let mut content_length: usize = 0;
     for line in lines {
-        if let Some((name, value)) = line.split_once(':')
-            && name.trim().eq_ignore_ascii_case("proxy-authorization")
-        {
-            proxy_auth = Some(value.trim().to_owned());
+        if let Some((name, value)) = line.split_once(':') {
+            if name.trim().eq_ignore_ascii_case("proxy-authorization") {
+                proxy_auth = Some(value.trim().to_owned());
+            } else if name.trim().eq_ignore_ascii_case("content-length") {
+                content_length = value.trim().parse().unwrap_or(0);
+            }
         }
     }
     let auth_present = proxy_auth.is_some();
@@ -240,6 +243,13 @@ async fn handle_proxy_client(
         let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
     } else {
         // Plain HTTP proxy forwarding (e.g. http://provider-http.test/v1/responses).
+        // Drain request body before responding so Windows Winsock never emits WSAECONNRESET.
+        if content_length > 0 {
+            let mut body = vec![0u8; content_length];
+            if client.read_exact(&mut body).await.is_err() {
+                return;
+            }
+        }
         observer.plain_forwards.fetch_add(1, Ordering::SeqCst);
         if !auth_valid {
             let _ = client
@@ -300,6 +310,8 @@ impl<S: Write> Write for ReplayStream<S> {
 }
 
 fn handle_tls_origin_connection(tcp: std::net::TcpStream, server_config: Arc<ServerConfig>) {
+    let _ = tcp.set_read_timeout(Some(std::time::Duration::from_secs(10)));
+    let _ = tcp.set_write_timeout(Some(std::time::Duration::from_secs(10)));
     let Ok(conn) = ServerConnection::new(server_config) else {
         return;
     };

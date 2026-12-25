@@ -22,32 +22,32 @@ pub const DEFAULT_TAVILY_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 pub const DEFAULT_TAVILY_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Resolve `TAVILY_API_KEY` from user-level `.env` (highest precedence) or process env.
-/// Blank/whitespace values are treated as absent.
+/// Matches TS `effectiveEnv`: an explicit user-file entry shadows `process_env`
+/// (even when blank), and a blank effective value is treated as absent.
 pub fn load_tavily_api_key(
     user_file_env: Option<&HashMap<String, String>>,
     process_env: Option<&HashMap<String, String>>,
 ) -> Option<String> {
-    if let Some(raw) = user_file_env
-        .and_then(|map| map.get(TAVILY_API_KEY_ENV))
-        .map(|s| s.trim())
-        .filter(|s| !s.is_empty())
-    {
-        return Some(raw.to_owned());
+    if let Some(raw) = user_file_env.and_then(|map| map.get(TAVILY_API_KEY_ENV)) {
+        let trimmed = raw.trim();
+        return (!trimmed.is_empty()).then(|| trimmed.to_owned());
     }
-    if let Some(raw) = process_env
-        .and_then(|map| map.get(TAVILY_API_KEY_ENV))
-        .map(|s| s.trim())
-        .filter(|s| !s.is_empty())
-    {
-        return Some(raw.to_owned());
+    if let Some(raw) = process_env.and_then(|map| map.get(TAVILY_API_KEY_ENV)) {
+        let trimmed = raw.trim();
+        return (!trimmed.is_empty()).then(|| trimmed.to_owned());
     }
     None
 }
 
 /// Resolve `TAVILY_API_KEY` from a loaded user-level [`Dotenv`] with process environment fallback.
+/// An explicit user-file entry shadows process env even if empty, matching TS `effectiveEnv`.
 pub fn load_tavily_api_key_from_dotenv(dotenv: &Dotenv) -> Option<String> {
-    dotenv
-        .effective_value(TAVILY_API_KEY_ENV)
+    if let Some(raw) = dotenv.file_value(TAVILY_API_KEY_ENV) {
+        let trimmed = raw.trim();
+        return (!trimmed.is_empty()).then(|| trimmed.to_owned());
+    }
+    env::var(TAVILY_API_KEY_ENV)
+        .ok()
         .map(|v| v.trim().to_owned())
         .filter(|v| !v.is_empty())
 }

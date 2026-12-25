@@ -150,58 +150,98 @@ pub async fn execute_web_research_tool(
         "{base}/research/{}",
         percent_encode_path_segment(&request_id)
     );
-    let started = Instant::now();
-    while started.elapsed() <= total_timeout {
+    let deadline = Instant::now() + total_timeout;
+    const MAX_RESEARCH_POLLS: usize = 1_000;
+
+    for _ in 0..MAX_RESEARCH_POLLS {
+        let Some(remaining) = deadline
+            .checked_duration_since(Instant::now())
+            .filter(|d| !d.is_zero())
+        else {
+            break;
+        };
         if options.cancel.is_some_and(CancelToken::is_cancelled) {
             return WebToolExecutionResult::cancelled(&call.id, &call.name);
         }
-        let result_response = match send_tavily_request(
-            &client,
-            Method::GET,
-            &poll_url,
-            &api_key,
-            None,
-            options.cancel,
+        let result_response = match tokio::time::timeout(
+            remaining,
+            send_tavily_request(
+                &client,
+                Method::GET,
+                &poll_url,
+                &api_key,
+                None,
+                options.cancel,
+            ),
         )
         .await
         {
-            Ok(resp) => resp,
-            Err(TavilyHttpError::Cancelled) => {
+            Ok(Ok(resp)) => resp,
+            Ok(Err(TavilyHttpError::Cancelled)) => {
                 return WebToolExecutionResult::cancelled(&call.id, &call.name);
             }
-            Err(TavilyHttpError::Failed(msg)) => {
+            Ok(Err(TavilyHttpError::Failed(msg))) => {
                 return WebToolExecutionResult::failure(&call.id, &call.name, msg);
             }
+            Err(_) => break,
         };
 
         if result_response.status().as_u16() == 202 {
-            if sleep_or_cancel(poll_interval, options.cancel).await {
+            let Some(sleep_remaining) = deadline
+                .checked_duration_since(Instant::now())
+                .filter(|d| !d.is_zero())
+            else {
+                break;
+            };
+            if sleep_or_cancel(poll_interval.min(sleep_remaining), options.cancel).await {
                 return WebToolExecutionResult::cancelled(&call.id, &call.name);
             }
             continue;
         }
         if !result_response.status().is_success() {
-            return match tavily_http_error("research", result_response, &api_key, options.cancel)
-                .await
+            let Some(err_remaining) = deadline
+                .checked_duration_since(Instant::now())
+                .filter(|d| !d.is_zero())
+            else {
+                break;
+            };
+            return match tokio::time::timeout(
+                err_remaining,
+                tavily_http_error("research", result_response, &api_key, options.cancel),
+            )
+            .await
             {
-                Ok(msg) => WebToolExecutionResult::failure(&call.id, &call.name, msg),
-                Err(TavilyHttpError::Cancelled) => {
+                Ok(Ok(msg)) => WebToolExecutionResult::failure(&call.id, &call.name, msg),
+                Ok(Err(TavilyHttpError::Cancelled)) => {
                     WebToolExecutionResult::cancelled(&call.id, &call.name)
                 }
-                Err(TavilyHttpError::Failed(msg)) => {
+                Ok(Err(TavilyHttpError::Failed(msg))) => {
                     WebToolExecutionResult::failure(&call.id, &call.name, msg)
                 }
+                Err(_) => break,
             };
         }
 
-        let poll_text = match read_tavily_text(result_response, &api_key, options.cancel).await {
-            Ok(text) => text,
-            Err(TavilyHttpError::Cancelled) => {
+        let Some(read_remaining) = deadline
+            .checked_duration_since(Instant::now())
+            .filter(|d| !d.is_zero())
+        else {
+            break;
+        };
+        let poll_text = match tokio::time::timeout(
+            read_remaining,
+            read_tavily_text(result_response, &api_key, options.cancel),
+        )
+        .await
+        {
+            Ok(Ok(text)) => text,
+            Ok(Err(TavilyHttpError::Cancelled)) => {
                 return WebToolExecutionResult::cancelled(&call.id, &call.name);
             }
-            Err(TavilyHttpError::Failed(msg)) => {
+            Ok(Err(TavilyHttpError::Failed(msg))) => {
                 return WebToolExecutionResult::failure(&call.id, &call.name, msg);
             }
+            Err(_) => break,
         };
         let payload: Value = match serde_json::from_str(&poll_text) {
             Ok(val) => val,
@@ -225,7 +265,13 @@ pub async fn execute_web_research_tool(
             );
         }
         if status != Some("completed") {
-            if sleep_or_cancel(poll_interval, options.cancel).await {
+            let Some(sleep_remaining) = deadline
+                .checked_duration_since(Instant::now())
+                .filter(|d| !d.is_zero())
+            else {
+                break;
+            };
+            if sleep_or_cancel(poll_interval.min(sleep_remaining), options.cancel).await {
                 return WebToolExecutionResult::cancelled(&call.id, &call.name);
             }
             continue;
@@ -233,8 +279,8 @@ pub async fn execute_web_research_tool(
 
         let full_content = match payload.get("content") {
             Some(Value::String(s)) => s.clone(),
+            Some(Value::Null) | None => String::new(),
             Some(other) => other.to_string(),
-            None => String::new(),
         };
         let report = truncate_chars(&full_content, max_chars);
         let report_chars = report.chars().count();

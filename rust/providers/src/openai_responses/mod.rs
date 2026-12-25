@@ -64,6 +64,7 @@ pub struct OpenAiResponsesAdapter {
     proxy_active: bool,
     stream_retry_base_ms: u64,
     stream_retry_max_ms: u64,
+    compact_max_retries: u32,
     ws_rotate_after: Duration,
 }
 
@@ -83,6 +84,7 @@ impl OpenAiResponsesAdapter {
             proxy_active,
             stream_retry_base_ms: DEFAULT_STREAM_RETRY_BASE_MS,
             stream_retry_max_ms: DEFAULT_STREAM_RETRY_MAX_MS,
+            compact_max_retries: MAX_RESPONSES_STREAM_RETRIES,
             ws_rotate_after: DEFAULT_WS_ROTATE_AFTER,
         })
     }
@@ -91,6 +93,12 @@ impl OpenAiResponsesAdapter {
     pub fn with_stream_retry_backoff(mut self, base_ms: u64, max_ms: u64) -> Self {
         self.stream_retry_base_ms = base_ms;
         self.stream_retry_max_ms = max_ms;
+        self
+    }
+
+    /// Override remote compaction retry count (defaults to 5 matching TS `adapter.ts`).
+    pub fn with_compact_max_retries(mut self, max_retries: u32) -> Self {
+        self.compact_max_retries = max_retries;
         self
     }
 
@@ -568,6 +576,26 @@ impl OpenAiResponsesAdapter {
                     let missing_continuation =
                         err.code.as_deref() == Some("previous_response_not_found");
                     session.reset_connection("request recovery");
+
+                    if err.code.as_deref() == Some("proxy_connect_failed") && !err.retryable {
+                        // Fail fast on non-retryable WS proxy incompatibilities (e.g. https:// proxy):
+                        // disable WS for this session and fall back directly to HTTP without burning retries.
+                        emit(ProviderStreamEvent::AttemptStarted { attempt });
+                        emit(ProviderStreamEvent::AttemptDiscarded { attempt });
+                        session.disable();
+                        return self
+                            .stream_http(
+                                request,
+                                messages,
+                                req_ctx,
+                                attempt,
+                                0,
+                                true,
+                                prewarm_usage,
+                                emit,
+                            )
+                            .await;
+                    }
 
                     if !missing_continuation
                         && !is_proxy_auth_error(&err)

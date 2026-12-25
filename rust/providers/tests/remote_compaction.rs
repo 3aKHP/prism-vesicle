@@ -16,8 +16,11 @@ use std::{
 };
 
 use common::{MockResponse, MockServer};
+use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
 use tempfile::TempDir;
+use tokio::net::TcpListener;
+use tokio_tungstenite::{accept_async, tungstenite::Message};
 use vesicle_compact::{
     Cancellation, CompactPhase, CompactReason, CompactSession, CompactTrigger, CompactionBackend,
     CompactionSummarizer, MessageRole, ModelRef, PortableCompactionOptions,
@@ -29,8 +32,9 @@ use vesicle_providers::{
     ProviderCompactRequest, ProviderErrorKind, ProviderProtocol, ProviderRequest,
     ResponsesCompactVariant, ResponsesNativeCompactionHook, ResponsesProfile, RetryPolicy,
     cached_responses_compact_variant, close_provider_session,
-    openai_responses::websocket::{
-        DEFAULT_WS_ROTATE_AFTER, SessionSocketOptions, responses_websocket_session,
+    openai_responses::{
+        owner::responses_endpoint_fingerprint,
+        websocket::{DEFAULT_WS_ROTATE_AFTER, SessionSocketOptions, responses_websocket_session},
     },
     reset_responses_compact_variant_cache,
 };
@@ -191,12 +195,40 @@ async fn standalone_200_caches_variant_installs_checkpoint_and_invalidates_ws_co
     let session_id = "compact-standalone-session";
     let jsonl_path = seed_multi_turn_session(tmp.path(), session_id);
 
-    // Register a WebSocket session with an existing continuation to verify commit_compact clears it.
+    // Establish a LIVE WebSocket continuation before compaction so we prove
+    // `commit_compact()` genuinely clears an active continuation.
+    let ws_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ws_port = ws_listener.local_addr().unwrap().port();
+    let ws_task = tokio::spawn(async move {
+        if let Ok((stream, _)) = ws_listener.accept().await
+            && let Ok(mut ws) = accept_async(stream).await
+            && let Some(Ok(Message::Text(_))) = ws.next().await
+        {
+            let _ = ws
+                .send(Message::Text(
+                    json!({
+                        "type": "response.completed",
+                        "response": {
+                            "id": "resp_ws_live",
+                            "object": "response",
+                            "status": "completed",
+                            "output": []
+                        }
+                    })
+                    .to_string()
+                    .into(),
+                ))
+                .await;
+            // Keep socket open briefly so mark_completed observes an alive socket.
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        }
+    });
+
     close_provider_session(session_id);
     let ws_session = responses_websocket_session(SessionSocketOptions {
         session_id: session_id.into(),
         owner: "o".into(),
-        base_url: format!("{}/v1", server.base_url),
+        base_url: format!("http://127.0.0.1:{ws_port}/v1"),
         provider_id: "openai".into(),
         headers: vec![],
         request_timeout: Duration::from_secs(5),
@@ -205,7 +237,17 @@ async fn standalone_200_caches_variant_installs_checkpoint_and_invalidates_ws_co
         proxy_fingerprint: None,
         tls_ca_pems: Vec::new(),
     });
-    assert!(ws_session.needs_prewarm());
+    let frames = ws_session
+        .request(&json!({ "type": "response.create" }), None, None, &[])
+        .await
+        .unwrap();
+    assert_eq!(frames.len(), 1);
+    ws_session.mark_completed(Some("resp_ws_live"));
+    assert_eq!(
+        ws_session.last_response_id().as_deref(),
+        Some("resp_ws_live")
+    );
+    assert!(!ws_session.needs_prewarm());
 
     let cfg = responses_config(
         &server.base_url,
@@ -213,7 +255,9 @@ async fn standalone_200_caches_variant_installs_checkpoint_and_invalidates_ws_co
         ResponsesProfile::OpenAiPublic,
         Some(session_id),
     );
-    let adapter = OpenAiResponsesAdapter::new(cfg).unwrap();
+    let adapter = OpenAiResponsesAdapter::new(cfg)
+        .unwrap()
+        .with_compact_max_retries(0);
     let owner = adapter.owner_key("gpt-5.6-standalone").unwrap();
     let mut hook = ResponsesNativeCompactionHook::new(adapter.clone());
 
@@ -257,6 +301,8 @@ async fn standalone_200_caches_variant_installs_checkpoint_and_invalidates_ws_co
         Some(ResponsesCompactVariant::Standalone)
     );
     assert!(ws_session.last_response_id().is_none());
+    assert!(ws_session.needs_prewarm());
+    ws_task.abort();
 
     // Subsequent remote compact hits /responses/compact directly.
     let model = ModelRef {
@@ -502,7 +548,9 @@ async fn non_404_standalone_failure_stays_terminal_and_double_failure_reports_bo
         ResponsesProfile::OpenAiPublic,
         None,
     );
-    let adapter = OpenAiResponsesAdapter::new(cfg).unwrap();
+    let adapter = OpenAiResponsesAdapter::new(cfg)
+        .unwrap()
+        .with_compact_max_retries(0);
     let model = ModelRef {
         provider: "openai".into(),
         model: "gpt-5.6-err".into(),
@@ -644,7 +692,9 @@ async fn mid_flight_cancel_leaves_zero_checkpoint_and_remote_failure_preserves_p
         ResponsesProfile::OpenAiPublic,
         Some(sid_fail),
     );
-    let adapter_fail = OpenAiResponsesAdapter::new(cfg_fail).unwrap();
+    let adapter_fail = OpenAiResponsesAdapter::new(cfg_fail)
+        .unwrap()
+        .with_compact_max_retries(0);
     let root_fail = tmp_fail.path().to_path_buf();
     let (fail_outcome, fail_hook) = tokio::task::spawn_blocking(move || {
         let model = ModelRef {
@@ -713,4 +763,259 @@ async fn mid_flight_cancel_leaves_zero_checkpoint_and_remote_failure_preserves_p
         }
         other => panic!("expected portable completion despite remote failure, got {other:?}"),
     }
+}
+
+fn cancel_at_publication_hook() -> Result<(), SummaryError> {
+    Err(SummaryError::Cancelled(
+        "Cancelled under append lock before publication.".into(),
+    ))
+}
+
+#[tokio::test]
+async fn publication_cancel_skips_commit_compact_malformed_items_rejected_and_v2_degrades_search() {
+    reset_responses_compact_variant_cache();
+
+    // 1. Cancellation::AtPublication prevents checkpoint install AND skips commit_compact().
+    let server = MockServer::start(vec![
+        standalone_compact_ok("enc_uncommitted"),
+        // 2a. Malformed standalone compact with 0 compaction items.
+        MockResponse::json(
+            200,
+            json!({
+                "id": "cmp_zero",
+                "object": "response.compaction",
+                "output": [{ "type": "message", "role": "assistant", "content": [{ "type": "output_text", "text": "no compact item" }] }]
+            }),
+        ),
+        // 2b. Malformed standalone compact with 2 compaction items.
+        MockResponse::json(
+            200,
+            json!({
+                "id": "cmp_two",
+                "object": "response.compaction",
+                "output": [
+                    { "type": "compaction", "encrypted_content": "tok1" },
+                    { "type": "compaction", "encrypted_content": "tok2" }
+                ]
+            }),
+        ),
+        // 3. Inline v2 with a search-coupled assistant item in the source window.
+        MockResponse::json(404, json!({ "error": { "message": "not found" } })),
+        inline_v2_compact_ok("enc_v2_search_degraded"),
+    ])
+    .await;
+
+    let tmp = TempDir::new().unwrap();
+    let sid = "compact-at-pub-cancel";
+    let jsonl = seed_multi_turn_session(tmp.path(), sid);
+    let before_bytes = fs::read(&jsonl).unwrap();
+
+    let cfg = responses_config(
+        &server.base_url,
+        "gpt-5.6-at-pub",
+        ResponsesProfile::OpenAiPublic,
+        Some(sid),
+    );
+    let adapter = OpenAiResponsesAdapter::new(cfg)
+        .unwrap()
+        .with_compact_max_retries(0);
+    let root = tmp.path().to_path_buf();
+    let (outcome, hook) = tokio::task::spawn_blocking(move || {
+        let model = ModelRef {
+            provider: "openai".into(),
+            model: "gpt-5.6-at-pub".into(),
+        };
+        let system = vec!["System prompt.".to_owned()];
+        let session = CompactSession {
+            root: &root,
+            session_id: sid,
+            engine: "etl",
+            model: &model,
+            system: &system,
+            generation: None,
+            instructions: None,
+            context_window: None,
+            cancellation: Cancellation::AtPublication(cancel_at_publication_hook),
+        };
+        let mut summarizer = StaticSummarizer("<summary>Canceled at publication.</summary>".into());
+        let mut hook = ResponsesNativeCompactionHook::new(adapter);
+        let mut backend = CompactionBackend {
+            summarizer: &mut summarizer,
+            native_hook: Some(&mut hook),
+        };
+        let outcome = run_portable_compaction(
+            &session,
+            PortableCompactionOptions {
+                expected_head: None,
+                trigger: CompactTrigger::Manual,
+                phase: CompactPhase::Manual,
+                reason: CompactReason::Requested,
+                reattach: &[],
+                lost_skills: &[],
+                automatic_budget: None,
+            },
+            &mut backend,
+        )
+        .unwrap();
+        (outcome, hook)
+    })
+    .await
+    .unwrap();
+
+    assert!(matches!(
+        outcome,
+        PortableCompactionOutcome::Cancelled { .. }
+    ));
+    assert_eq!(
+        hook.last_variant(),
+        Some(ResponsesCompactVariant::Standalone)
+    );
+    assert!(!hook.commit_called());
+    assert_eq!(fs::read(&jsonl).unwrap(), before_bytes);
+
+    // 2. Malformed compaction responses (0 items or 2 items) fail closed and do not cache.
+    let cfg_bad = responses_config(
+        &server.base_url,
+        "gpt-5.6-malformed",
+        ResponsesProfile::OpenAiPublic,
+        None,
+    );
+    let adapter_bad = OpenAiResponsesAdapter::new(cfg_bad)
+        .unwrap()
+        .with_compact_max_retries(0);
+    let owner_bad = adapter_bad.owner_key("gpt-5.6-malformed").unwrap();
+    let model_bad = ModelRef {
+        provider: "openai".into(),
+        model: "gpt-5.6-malformed".into(),
+    };
+    let simple_msgs = vec![VesicleMessage {
+        role: MessageRole::User,
+        content: "hello".into(),
+        kind: None,
+        reasoning_content: None,
+        thinking_blocks: None,
+        tool_call_id: None,
+        tool_ok: None,
+        tool_calls: Vec::new(),
+        provider_state: None,
+        web_search: None,
+        images: None,
+    }];
+    for _ in 0..2 {
+        let err = adapter_bad
+            .compact_remote(&ProviderCompactRequest {
+                id: "cmp-bad",
+                model: &model_bad,
+                messages: &simple_msgs,
+                project_root: None,
+                cancel: None,
+                on_retry: None,
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind, ProviderErrorKind::MalformedResponse);
+        assert!(
+            err.message
+                .contains("exactly one encrypted compaction Item")
+        );
+    }
+    assert_eq!(cached_responses_compact_variant(&owner_bad), None);
+
+    // 3. Search-coupled assistant item in inline v2 degrades to portable assistant projection
+    //    (zero `web_search_call` items emitted on wire before `compaction_trigger`).
+    let base_v1 = format!("{}/v1", server.base_url);
+    let fp = responses_endpoint_fingerprint(&base_v1).unwrap();
+    let cfg_search = responses_config(
+        &server.base_url,
+        "gpt-5.6-search-v2",
+        ResponsesProfile::OpenAiPublic,
+        None,
+    );
+    let adapter_search = OpenAiResponsesAdapter::new(cfg_search)
+        .unwrap()
+        .with_compact_max_retries(0);
+    let model_search = ModelRef {
+        provider: "openai".into(),
+        model: "gpt-5.6-search-v2".into(),
+    };
+    let search_msgs = vec![
+        VesicleMessage {
+            role: MessageRole::User,
+            content: "Find latest Prism release notes.".into(),
+            kind: None,
+            reasoning_content: None,
+            thinking_blocks: None,
+            tool_call_id: None,
+            tool_ok: None,
+            tool_calls: Vec::new(),
+            provider_state: None,
+            web_search: None,
+            images: None,
+        },
+        VesicleMessage {
+            role: MessageRole::Assistant,
+            content: "Grounded answer text.".into(),
+            kind: None,
+            reasoning_content: None,
+            thinking_blocks: None,
+            tool_call_id: None,
+            tool_ok: None,
+            tool_calls: Vec::new(),
+            provider_state: Some(json!({
+                "version": 1,
+                "protocol": "openai-responses",
+                "providerId": "openai",
+                "model": "gpt-5.6-search-v2",
+                "endpointFingerprint": fp,
+                "payload": {
+                    "version": 1,
+                    "profile": "openai-public",
+                    "responseId": "resp_search_1",
+                    "output": [
+                        { "type": "web_search_call", "id": "ws_1", "status": "completed", "action": { "type": "search", "query": "prism" } },
+                        { "type": "message", "role": "assistant", "content": [{ "type": "output_text", "text": "Grounded answer text." }] }
+                    ]
+                }
+            })),
+            web_search: Some(json!({
+                "provider": "openai",
+                "queries": ["prism"],
+                "calls": [{ "id": "ws_1", "status": "completed", "action": { "type": "search", "query": "prism" } }]
+            })),
+            images: None,
+        },
+    ];
+    let compacted = adapter_search
+        .compact_remote(&ProviderCompactRequest {
+            id: "cmp-search-v2",
+            model: &model_search,
+            messages: &search_msgs,
+            project_root: None,
+            cancel: None,
+            on_retry: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(compacted.variant, ResponsesCompactVariant::InlineV2);
+
+    let captured = server.captured();
+    let v2_req = captured.last().unwrap().json_body();
+    let input = v2_req["input"].as_array().unwrap();
+    assert!(
+        !input
+            .iter()
+            .any(|item| item["type"].as_str() == Some("web_search_call")),
+        "inline compact v2 must degrade search-coupled items: {input:?}"
+    );
+    assert!(
+        input.iter().any(|item| {
+            item["role"].as_str() == Some("assistant")
+                && item["content"].as_str() == Some("Grounded answer text.")
+        }),
+        "portable assistant projection must remain in inline compact v2 input: {input:?}"
+    );
+    assert_eq!(
+        input.last().unwrap(),
+        &json!({ "type": "compaction_trigger" })
+    );
 }
