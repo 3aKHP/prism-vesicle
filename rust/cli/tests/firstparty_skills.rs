@@ -30,9 +30,10 @@ use vesicle_tools::execute_with_skills;
 
 fn repo_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../..")
-        .canonicalize()
+        .parent()
+        .and_then(Path::parent)
         .expect("resolve repository root")
+        .to_path_buf()
 }
 
 fn host_assets_dir() -> PathBuf {
@@ -100,20 +101,24 @@ fn isolated_base_env_without_bun(sandbox: &Path) -> Vec<(OsString, OsString)> {
             OsString::from("/nonexistent/override-config"),
         ),
         (
+            OsString::from("VESICLE_PROVIDERS_FILE"),
+            OsString::from("/nonexistent/override-providers/providers.yaml"),
+        ),
+        (
+            OsString::from("APPDATA"),
+            sandbox.join("decoy-appdata").into_os_string(),
+        ),
+        (
+            OsString::from("XDG_CONFIG_HOME"),
+            sandbox.join("decoy-xdg").into_os_string(),
+        ),
+        (
             OsString::from("OPENAI_API_KEY"),
             OsString::from("sk-host-secret-must-not-leak"),
         ),
     ];
 
-    for passthrough in [
-        "PATHEXT",
-        "SystemRoot",
-        "WINDIR",
-        "COMSPEC",
-        "ProgramFiles",
-        "TEMP",
-        "TMP",
-    ] {
+    for passthrough in ["PATHEXT", "SystemRoot", "WINDIR", "COMSPEC", "TEMP", "TMP"] {
         if let Some(value) = env::var_os(passthrough) {
             vars.push((OsString::from(passthrough), value));
         }
@@ -349,6 +354,7 @@ fn firstparty_bundled_vesicle_docs_discovery_mount_and_read_only_boundary() {
     let cli_list = Command::new(vesicle_bin())
         .args(["skills", "list"])
         .current_dir(&project)
+        .env_remove("VESICLE_PROVIDERS_FILE")
         .env("VESICLE_CONFIG_DIR", &config)
         .env("VESICLE_HOST_ASSETS_DIR", &host_dir)
         .output()
@@ -472,11 +478,13 @@ fn firstparty_bundled_novel_outline_v3_discovery_resources_and_mount() {
             "skills",
             "validate",
             host_dir
-                .join("skills/novel-outline-v3")
+                .join("skills")
+                .join("novel-outline-v3")
                 .to_str()
                 .expect("utf-8 skill path"),
         ])
         .current_dir(&project)
+        .env_remove("VESICLE_PROVIDERS_FILE")
         .env("VESICLE_CONFIG_DIR", &config)
         .output()
         .expect("run vesicle-rust-dev skills validate");
@@ -550,14 +558,18 @@ async fn firstparty_skillify_end_to_end_via_rust_host_zero_ts_fallback() {
     assert!(read_wrapper.content.contains("VESICLE_SELF_EXECUTABLE"));
 
     // Author a valid Unicode draft under tmp/skillify/workflow-alpha/.
-    let draft_root = project.join("tmp/skillify/workflow-alpha");
+    let draft_root = project.join("tmp").join("skillify").join("workflow-alpha");
     fs::create_dir_all(draft_root.join("references")).unwrap();
     fs::create_dir_all(draft_root.join("scripts")).unwrap();
     let draft_skill_md = "---\nname: workflow-alpha\ndescription: \"可复用的章节审校工作流\"\n---\n\n# workflow-alpha\n\n步骤一：校验草稿。\n";
     let draft_ref = "术语表：张力闭合与角色弧线。\n";
     fs::write(draft_root.join("SKILL.md"), draft_skill_md).unwrap();
-    fs::write(draft_root.join("references/guide.md"), draft_ref).unwrap();
-    fs::write(draft_root.join("scripts/check.sh"), "#!/bin/sh\necho ok\n").unwrap();
+    fs::write(draft_root.join("references").join("guide.md"), draft_ref).unwrap();
+    fs::write(
+        draft_root.join("scripts").join("check.sh"),
+        "#!/bin/sh\necho ok\n",
+    )
+    .unwrap();
 
     // 1. Validate valid draft through wrapper -> vesicle-rust-dev (ZERO bun on PATH!).
     let validated = execute_run_skill_script(
@@ -573,6 +585,17 @@ async fn firstparty_skillify_end_to_end_via_rust_host_zero_ts_fallback() {
     )
     .await;
     assert!(validated.ok, "validate failed:\n{}", validated.content);
+    let bin_str = vesicle_bin().to_string_lossy().into_owned();
+    let process_event_json = serde_json::to_string(&validated.process_event).unwrap();
+    let skill_event_json = serde_json::to_string(&validated.skill_event).unwrap();
+    assert!(
+        !process_event_json.contains(&bin_str),
+        "process_event must not leak executable path: {process_event_json}"
+    );
+    assert!(
+        !skill_event_json.contains(&bin_str),
+        "skill_event must not leak executable path: {skill_event_json}"
+    );
     let val_json = parse_wrapper_json(&validated.content);
     assert_eq!(val_json["schema"], "vesicle.skill-draft/v1");
     assert_eq!(val_json["operation"], "validate");
@@ -588,7 +611,7 @@ async fn firstparty_skillify_end_to_end_via_rust_host_zero_ts_fallback() {
     assert!(val_json["version"].as_str().unwrap().starts_with("sha-"));
 
     // 2. Invalid draft (frontmatter name mismatch) returns structured bundle-invalid JSON.
-    let bad_draft = project.join("tmp/skillify/bad-draft");
+    let bad_draft = project.join("tmp").join("skillify").join("bad-draft");
     fs::create_dir_all(&bad_draft).unwrap();
     fs::write(
         bad_draft.join("SKILL.md"),
@@ -680,18 +703,21 @@ async fn firstparty_skillify_end_to_end_via_rust_host_zero_ts_fallback() {
     assert_eq!(pub_proj_json["bundleSha256"], bundle_hash);
     assert_eq!(pub_proj_json["draftRetained"], true);
 
+    let published_root = project
+        .join(".agents")
+        .join("skills")
+        .join("workflow-alpha");
     assert_eq!(
-        fs::read_to_string(project.join(".agents/skills/workflow-alpha/SKILL.md")).unwrap(),
+        fs::read_to_string(published_root.join("SKILL.md")).unwrap(),
         draft_skill_md
     );
     assert_eq!(
-        fs::read_to_string(project.join(".agents/skills/workflow-alpha/references/guide.md"))
-            .unwrap(),
+        fs::read_to_string(published_root.join("references").join("guide.md")).unwrap(),
         draft_ref
     );
     assert!(draft_root.join("SKILL.md").is_file());
     assert!(
-        fs::read_dir(project.join(".agents/skills"))
+        fs::read_dir(project.join(".agents").join("skills"))
             .unwrap()
             .filter_map(Result::ok)
             .all(|e| !e.file_name().to_string_lossy().starts_with(".staging-"))
@@ -778,10 +804,8 @@ async fn firstparty_skillify_end_to_end_via_rust_host_zero_ts_fallback() {
 
     // 8. Pre-execution SHA-256 drift gate: mutating a copied wrapper fails closed before spawn.
     let copied_host = tmp.path().join("copied-host-assets");
-    copy_dir_recursive(
-        &host_dir.join("skills/skillify"),
-        &copied_host.join("skills/skillify"),
-    );
+    let copied_skillify = copied_host.join("skills").join("skillify");
+    copy_dir_recursive(&host_dir.join("skills").join("skillify"), &copied_skillify);
     let drift_opts = bundled_fs_options(&copied_host);
     let drift_reg = SessionCatalogRegistry::new();
     let drift_act = ActivationRegistry::new();
@@ -800,7 +824,9 @@ async fn firstparty_skillify_end_to_end_via_rust_host_zero_ts_fallback() {
     drift_tool_opts.base_env = Some(isolated_base_env_without_bun(&sandbox));
     assert!(execute_activate_skill("d1", r#"{"name":"skillify"}"#, &drift_tool_opts).ok);
 
-    let wrapper_path = copied_host.join("skills/skillify").join(&wrapper);
+    let wrapper_path = wrapper
+        .split('/')
+        .fold(copied_skillify, |acc, seg| acc.join(seg));
     let mut tampered = fs::read_to_string(&wrapper_path).unwrap();
     tampered.push_str("\n# tampered after freeze\n");
     fs::write(&wrapper_path, tampered).unwrap();
@@ -1061,8 +1087,9 @@ async fn firstparty_update_config_end_to_end_via_rust_host_zero_ts_fallback() {
     )
     .await;
     assert!(set_theme.ok, "set theme failed:\n{}", set_theme.content);
+    let prefs_file = project.join(".vesicle").join("preferences.yaml");
     assert!(
-        fs::read_to_string(project.join(".vesicle/preferences.yaml"))
+        fs::read_to_string(&prefs_file)
             .unwrap()
             .contains("theme: dark")
     );
@@ -1073,7 +1100,7 @@ async fn firstparty_update_config_end_to_end_via_rust_host_zero_ts_fallback() {
     .await;
     assert!(unset_theme.ok);
     assert_eq!(parse_wrapper_json(&unset_theme.content)["removed"], true);
-    assert!(!project.join(".vesicle/preferences.yaml").exists());
+    assert!(!prefs_file.exists());
 
     // 6. Settings + Quality validation guard.
     let set_editor = run_cfg(
@@ -1292,11 +1319,19 @@ async fn firstparty_update_config_end_to_end_via_rust_host_zero_ts_fallback() {
     {
         for (script, args) in [
             (
-                host_dir.join("skills/update-config/scripts/update_config.sh"),
+                host_dir
+                    .join("skills")
+                    .join("update-config")
+                    .join("scripts")
+                    .join("update_config.sh"),
                 vec!["path"],
             ),
             (
-                host_dir.join("skills/skillify/scripts/publish_skill.sh"),
+                host_dir
+                    .join("skills")
+                    .join("skillify")
+                    .join("scripts")
+                    .join("publish_skill.sh"),
                 vec!["validate", "tmp/skillify/bad\"name"],
             ),
         ] {
@@ -1317,21 +1352,37 @@ async fn firstparty_update_config_end_to_end_via_rust_host_zero_ts_fallback() {
 
     #[cfg(windows)]
     {
-        let ps_exe = [
-            PathBuf::from(r"C:\Program Files\PowerShell\7\pwsh.exe"),
-            PathBuf::from(r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe"),
-        ]
-        .into_iter()
-        .find(|p| p.is_file())
-        .unwrap_or_else(|| PathBuf::from("powershell.exe"));
+        let pwsh_on_path = env::var_os("PATH").and_then(|paths| {
+            env::split_paths(&paths)
+                .map(|dir| dir.join("pwsh.exe"))
+                .find(|candidate| candidate.is_file())
+        });
+        let ps_exe = pwsh_on_path
+            .or_else(|| {
+                [
+                    PathBuf::from(r"C:\Program Files\PowerShell\7\pwsh.exe"),
+                    PathBuf::from(r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe"),
+                ]
+                .into_iter()
+                .find(|p| p.is_file())
+            })
+            .unwrap_or_else(|| PathBuf::from("powershell.exe"));
 
         for (script, args) in [
             (
-                host_dir.join("skills/update-config/scripts/update_config.ps1"),
+                host_dir
+                    .join("skills")
+                    .join("update-config")
+                    .join("scripts")
+                    .join("update_config.ps1"),
                 vec!["path"],
             ),
             (
-                host_dir.join("skills/skillify/scripts/publish_skill.ps1"),
+                host_dir
+                    .join("skills")
+                    .join("skillify")
+                    .join("scripts")
+                    .join("publish_skill.ps1"),
                 vec!["validate", "tmp/skillify/bad-name"],
             ),
         ] {
@@ -1345,7 +1396,11 @@ async fn firstparty_update_config_end_to_end_via_rust_host_zero_ts_fallback() {
                 .output()
                 .expect("run ps1 wrapper without self-invocation");
             assert_eq!(out.status.code(), Some(1));
-            let parsed: Value = serde_json::from_slice(&out.stdout)
+            let body = out
+                .stdout
+                .strip_prefix(&[0xef, 0xbb, 0xbf])
+                .unwrap_or(&out.stdout);
+            let parsed: Value = serde_json::from_slice(body)
                 .expect("unconfigured ps1 wrapper must emit valid JSON");
             assert_eq!(parsed["ok"], false);
         }

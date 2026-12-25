@@ -111,8 +111,8 @@ pub struct SkillToolRuntimeOptions<'a> {
     pub session_id: Option<&'a str>,
     pub cancellation: ProcessCancellation,
     /// Host-owned additional env vars injected into `run_skill_script` child
-    /// processes (e.g. `VESICLE_SELF_EXECUTABLE`, `VESICLE_SELF_ENTRYPOINT`,
-    /// `VESICLE_HOST_CONFIG_DIR`).
+    /// processes (e.g. `VESICLE_SELF_EXECUTABLE`, `VESICLE_HOST_CONFIG_DIR`;
+    /// `VESICLE_SELF_ENTRYPOINT` is omitted for Rust hosts).
     pub self_invocation_env: Vec<(OsString, OsString)>,
     /// Optional explicit base env override (defaults to filtered `env::vars_os()`).
     pub base_env: Option<Vec<(OsString, OsString)>>,
@@ -730,7 +730,7 @@ pub async fn execute_run_skill_script(
     };
 
     let mut full_argv = interpreter.argv_prefix;
-    full_argv.push(absolute_path.to_string_lossy().into_owned());
+    full_argv.push(script_argv_path(&absolute_path));
     full_argv.extend(script_args);
 
     let call_cancellation = ProcessCancellation::default();
@@ -847,6 +847,23 @@ pub async fn execute_run_skill_script(
         skill_event: Some(provenance),
         process_event: Some(process_event),
     }
+}
+
+#[cfg(windows)]
+fn script_argv_path(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{unc}")
+    } else if let Some(stripped) = raw.strip_prefix(r"\\?\") {
+        stripped.to_owned()
+    } else {
+        raw.into_owned()
+    }
+}
+
+#[cfg(not(windows))]
+fn script_argv_path(path: &Path) -> String {
+    path.to_string_lossy().into_owned()
 }
 
 struct ResolvedInterpreter {
