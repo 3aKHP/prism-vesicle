@@ -1,9 +1,9 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fs,
-    path::{Path, PathBuf},
+    path::Path,
 };
 
+use regex_syntax::ast::{self, Ast, RepetitionKind, RepetitionRange};
 use regress::{Flags, Regex};
 use serde_json::{Map, Value};
 use vesicle_harness::{QualityMode, VerifiedPack};
@@ -29,6 +29,7 @@ const MAX_METRIC_PATTERN_QUANTIFIERS: usize = 25;
 const MAX_METRIC_PATTERN_REPETITION: usize = 64;
 const MAX_METRIC_PATTERN_COMBINATIONS: usize = 4_096;
 const MAX_METRIC_PATTERN_BRANCHES: usize = 64;
+const MAX_METRIC_PATTERN_BRANCHING_GROUPS: usize = 3;
 
 const REQUIRED_PROTECTED_REGIONS: [&str; 5] = [
     "markdown-fenced-code",
@@ -124,58 +125,6 @@ pub fn load_quality_runtime_from_pack(
         pack_version: harness_manifest.version.clone(),
         source_commit: harness_manifest.source_commit.clone(),
         manifest_sha256: inventory.manifest_sha256().to_owned(),
-        rule_manifest,
-        rules: loaded.rules,
-        guidance: loaded.guidance,
-        judge: loaded.judge,
-        semantic_rewrite_policy: loaded.semantic_rewrite_policy,
-        engine_modes,
-        agent_modes,
-    })
-}
-
-/// Load and validate a standalone Rule Pack directory (e.g., `assets/quality/anti-ai-flavor`)
-/// with caller-supplied Harness metadata. Verifies every artifact's SHA-256 and schemas.
-pub fn load_quality_runtime_from_module_dir(
-    module_directory: &Path,
-    pack_id: &str,
-    pack_version: &str,
-    source_commit: &str,
-    manifest_sha256: &str,
-    engine_modes: BTreeMap<String, QualityMode>,
-    agent_modes: BTreeMap<String, QualityMode>,
-) -> Result<QualityRuntimeContext, QualityError> {
-    let manifest_path = resolve_contained(module_directory, "manifest.json", "Rule Pack")?;
-    let manifest_bytes = fs::read(&manifest_path).map_err(|error| {
-        QualityError::new(
-            "quality.missing_manifest",
-            format!("Cannot load anti-ai-flavor Rule Pack manifest: {error}"),
-        )
-    })?;
-    let manifest_value: Value = serde_json::from_slice(&manifest_bytes).map_err(|error| {
-        QualityError::new(
-            "quality.invalid_manifest",
-            format!("Cannot parse anti-ai-flavor Rule Pack manifest: {error}"),
-        )
-    })?;
-    let rule_manifest = parse_rule_pack_manifest(&manifest_value)?;
-    let reader = |rel: &str| -> Result<Vec<u8>, QualityError> {
-        let path = resolve_contained(module_directory, rel, "Rule Pack")?;
-        fs::read(&path).map_err(|error| {
-            QualityError::new(
-                "quality.missing_artifact",
-                format!("Cannot load Rule Pack artifact {rel}: {error}"),
-            )
-        })
-    };
-    let loaded = load_verified_artifacts(&rule_manifest, &reader)?;
-
-    Ok(QualityRuntimeContext {
-        pack_directory: module_directory.display().to_string(),
-        pack_id: pack_id.to_owned(),
-        pack_version: pack_version.to_owned(),
-        source_commit: source_commit.to_owned(),
-        manifest_sha256: manifest_sha256.to_owned(),
         rule_manifest,
         rules: loaded.rules,
         guidance: loaded.guidance,
@@ -1363,7 +1312,7 @@ fn compile_regress(pattern: &str, flags: &str, label: &str) -> Result<Regex, Qua
 }
 
 fn assert_safe_metric_pattern(pattern: &str, flags: &str, label: &str) -> Result<(), QualityError> {
-    bounded_metric_pattern(pattern, label)?;
+    reject_backreferences(pattern, label)?;
     let compiled = compile_regress(pattern, flags, label)?;
     if compiled.find("").is_some() {
         return Err(QualityError::new(
@@ -1371,7 +1320,26 @@ fn assert_safe_metric_pattern(pattern: &str, flags: &str, label: &str) -> Result
             format!("{label} is invalid: pattern must not match empty text."),
         ));
     }
-    let consuming = without_lookarounds(pattern, label)?;
+
+    let mut counters = PatternSafetyCounters::default();
+    let consuming = inspect_pattern_with_lookarounds(pattern, label, false, &mut counters)?;
+    if counters.quantifiers > MAX_METRIC_PATTERN_QUANTIFIERS {
+        return Err(QualityError::new(
+            "quality.unsafe_regex",
+            format!(
+                "{label} must not contain more than {MAX_METRIC_PATTERN_QUANTIFIERS} quantifiers."
+            ),
+        ));
+    }
+    if counters.branching_groups > MAX_METRIC_PATTERN_BRANCHING_GROUPS {
+        return Err(QualityError::new(
+            "quality.unsafe_regex",
+            format!(
+                "{label} must not contain more than {MAX_METRIC_PATTERN_BRANCHING_GROUPS} branching groups."
+            ),
+        ));
+    }
+
     let hir = regex_syntax::ParserBuilder::new()
         .nest_limit(64)
         .build()
@@ -1388,18 +1356,71 @@ fn assert_safe_metric_pattern(pattern: &str, flags: &str, label: &str) -> Result
             format!("{label} must consume at least one character."),
         ));
     }
-    if nested_repetition(&hir, false) {
-        return Err(QualityError::new(
-            "quality.unsafe_regex",
-            format!("{label} contains nested repeating quantifiers."),
-        ));
+    Ok(())
+}
+
+#[derive(Default)]
+struct PatternSafetyCounters {
+    quantifiers: usize,
+    branching_groups: usize,
+}
+
+fn reject_backreferences(pattern: &str, label: &str) -> Result<(), QualityError> {
+    let mut bytes = pattern.bytes();
+    let mut in_set = false;
+    while let Some(byte) = bytes.next() {
+        match byte {
+            b'\\' => {
+                let escaped = bytes.next().ok_or_else(|| {
+                    QualityError::new("quality.unsafe_regex", format!("{label} trailing escape."))
+                })?;
+                if !in_set && (escaped.is_ascii_digit() || escaped == b'k') {
+                    return Err(QualityError::new(
+                        "quality.unsafe_regex",
+                        format!("{label} backreferences are not allowed."),
+                    ));
+                }
+            }
+            b'[' => in_set = true,
+            b']' => in_set = false,
+            _ => {}
+        }
     }
     Ok(())
 }
 
-fn without_lookarounds(source: &str, label: &str) -> Result<String, QualityError> {
+/// Extract lookaround inner bodies, recursively validate every lookaround body with the
+/// same AST safety rules, and validate the outer pattern AST. Returns the lookaround-stripped
+/// consuming fragment for `minimum_len` checking.
+fn inspect_pattern_with_lookarounds(
+    source: &str,
+    label: &str,
+    in_lookaround: bool,
+    counters: &mut PatternSafetyCounters,
+) -> Result<String, QualityError> {
+    let (stripped, lookarounds) = split_lookarounds(source, label)?;
+    for body in &lookarounds {
+        inspect_pattern_with_lookarounds(body, label, true, counters)?;
+    }
+
+    let parsed = ast::parse::ParserBuilder::new()
+        .nest_limit(64)
+        .build()
+        .parse(&stripped)
+        .map_err(|error| {
+            QualityError::new(
+                "quality.unsafe_regex",
+                format!("{label} is invalid: {error}"),
+            )
+        })?;
+    inspect_ast(&parsed, label, in_lookaround, false, counters)?;
+    Ok(stripped)
+}
+
+fn split_lookarounds(source: &str, label: &str) -> Result<(String, Vec<String>), QualityError> {
     let bytes = source.as_bytes();
     let mut output = Vec::with_capacity(bytes.len());
+    let mut lookarounds = Vec::new();
     let mut index = 0;
     let mut in_set = false;
     while index < bytes.len() {
@@ -1415,14 +1436,25 @@ fn without_lookarounds(source: &str, label: &str) -> Result<String, QualityError
             continue;
         }
         let tail = &bytes[index..];
-        if !in_set
-            && [b"(?=".as_slice(), b"(?!", b"(?<=", b"(?<!"]
-                .iter()
-                .any(|head| tail.starts_with(head))
-        {
-            index += lookaround_end(tail, label)?;
-            output.extend_from_slice(b"(?:)");
-            continue;
+        if !in_set {
+            let prefix_len = if tail.starts_with(b"(?<=") || tail.starts_with(b"(?<!") {
+                Some(4)
+            } else if tail.starts_with(b"(?=") || tail.starts_with(b"(?!") {
+                Some(3)
+            } else {
+                None
+            };
+            if let Some(prefix_len) = prefix_len {
+                let total_len = lookaround_end(tail, label)?;
+                let body_bytes = &tail[prefix_len..total_len - 1];
+                let body = std::str::from_utf8(body_bytes).map_err(|_| {
+                    QualityError::new("quality.unsafe_regex", format!("{label} is not UTF-8."))
+                })?;
+                lookarounds.push(body.to_owned());
+                index += total_len;
+                output.extend_from_slice(b"(?:)");
+                continue;
+            }
         }
         match bytes[index] {
             b'[' => in_set = true,
@@ -1432,8 +1464,9 @@ fn without_lookarounds(source: &str, label: &str) -> Result<String, QualityError
         output.push(bytes[index]);
         index += 1;
     }
-    String::from_utf8(output)
-        .map_err(|_| QualityError::new("quality.unsafe_regex", format!("{label} is not UTF-8.")))
+    let stripped = String::from_utf8(output)
+        .map_err(|_| QualityError::new("quality.unsafe_regex", format!("{label} is not UTF-8.")))?;
+    Ok((stripped, lookarounds))
 }
 
 fn lookaround_end(tail: &[u8], label: &str) -> Result<usize, QualityError> {
@@ -1465,105 +1498,157 @@ fn lookaround_end(tail: &[u8], label: &str) -> Result<usize, QualityError> {
     ))
 }
 
-fn nested_repetition(expression: &regex_syntax::hir::Hir, quantified: bool) -> bool {
-    use regex_syntax::hir::HirKind;
-    match expression.kind() {
-        HirKind::Repetition(repetition) => {
-            (quantified && repetition.max != Some(0))
-                || nested_repetition(&repetition.sub, repetition.max.is_none_or(|max| max > 1))
+/// Walk a parsed regex AST, returning its bounded backtracking combination count
+/// while enforcing quantifier, repetition, nesting, branching-group, and
+/// repeated-alternation invariants.
+fn inspect_ast(
+    node: &Ast,
+    label: &str,
+    in_group_or_lookaround: bool,
+    parent_repeating: bool,
+    counters: &mut PatternSafetyCounters,
+) -> Result<usize, QualityError> {
+    match node {
+        Ast::Alternation(alt) => {
+            if alt.asts.len() > MAX_METRIC_PATTERN_BRANCHES {
+                return Err(QualityError::new(
+                    "quality.unsafe_regex",
+                    format!(
+                        "{label} must not contain more than {MAX_METRIC_PATTERN_BRANCHES} alternatives."
+                    ),
+                ));
+            }
+            if in_group_or_lookaround && alt.asts.len() > 1 {
+                counters.branching_groups += 1;
+                if counters.branching_groups > MAX_METRIC_PATTERN_BRANCHING_GROUPS {
+                    return Err(QualityError::new(
+                        "quality.unsafe_regex",
+                        format!(
+                            "{label} must not contain more than {MAX_METRIC_PATTERN_BRANCHING_GROUPS} branching groups."
+                        ),
+                    ));
+                }
+            }
+            let mut sum = 0usize;
+            for branch in &alt.asts {
+                let c = inspect_ast(branch, label, false, parent_repeating, counters)?;
+                sum = capped_sum(sum, c);
+            }
+            if sum > MAX_METRIC_PATTERN_COMBINATIONS {
+                return Err(QualityError::new(
+                    "quality.unsafe_regex",
+                    format!(
+                        "{label} backtracking combinations must not exceed {MAX_METRIC_PATTERN_COMBINATIONS}."
+                    ),
+                ));
+            }
+            Ok(sum)
         }
-        HirKind::Capture(group) => nested_repetition(&group.sub, quantified),
-        HirKind::Concat(parts) | HirKind::Alternation(parts) => {
-            parts.iter().any(|part| nested_repetition(part, quantified))
+        Ast::Concat(concat) => {
+            let mut product = 1usize;
+            for part in &concat.asts {
+                let c = inspect_ast(part, label, false, parent_repeating, counters)?;
+                product = capped_product(product, c);
+                if product > MAX_METRIC_PATTERN_COMBINATIONS {
+                    return Err(QualityError::new(
+                        "quality.unsafe_regex",
+                        format!(
+                            "{label} backtracking combinations must not exceed {MAX_METRIC_PATTERN_COMBINATIONS}."
+                        ),
+                    ));
+                }
+            }
+            Ok(product)
         }
+        Ast::Group(group) => inspect_ast(&group.ast, label, true, parent_repeating, counters),
+        Ast::Repetition(rep) => {
+            counters.quantifiers += 1;
+            if counters.quantifiers > MAX_METRIC_PATTERN_QUANTIFIERS {
+                return Err(QualityError::new(
+                    "quality.unsafe_regex",
+                    format!(
+                        "{label} must not contain more than {MAX_METRIC_PATTERN_QUANTIFIERS} quantifiers."
+                    ),
+                ));
+            }
+            let (min, max) = match &rep.op.kind {
+                RepetitionKind::ZeroOrOne => (0usize, 1usize),
+                RepetitionKind::ZeroOrMore | RepetitionKind::OneOrMore => {
+                    return Err(QualityError::new(
+                        "quality.unsafe_regex",
+                        format!("{label} unbounded quantifiers are not allowed."),
+                    ));
+                }
+                RepetitionKind::Range(range) => match range {
+                    RepetitionRange::Exactly(n) => (*n as usize, *n as usize),
+                    RepetitionRange::AtLeast(_) => {
+                        return Err(QualityError::new(
+                            "quality.unsafe_regex",
+                            format!("{label} unbounded repetition is not allowed."),
+                        ));
+                    }
+                    RepetitionRange::Bounded(lo, hi) => (*lo as usize, *hi as usize),
+                },
+            };
+            if max > MAX_METRIC_PATTERN_REPETITION {
+                return Err(QualityError::new(
+                    "quality.unsafe_regex",
+                    format!(
+                        "{label} repetition upper bounds must not exceed {MAX_METRIC_PATTERN_REPETITION}."
+                    ),
+                ));
+            }
+            if parent_repeating && max > 0 {
+                return Err(QualityError::new(
+                    "quality.unsafe_regex",
+                    format!("{label} nested repeating quantifiers are not allowed."),
+                ));
+            }
+            if max > 1 && is_alternating_group(&rep.ast) {
+                return Err(QualityError::new(
+                    "quality.unsafe_regex",
+                    format!("{label} repeated groups with alternatives are not allowed."),
+                ));
+            }
+            let inner = inspect_ast(&rep.ast, label, false, max > 1, counters)?;
+            let choices = max.saturating_sub(min).saturating_add(1);
+            let combined = capped_product(choices, inner);
+            if combined > MAX_METRIC_PATTERN_COMBINATIONS {
+                return Err(QualityError::new(
+                    "quality.unsafe_regex",
+                    format!(
+                        "{label} backtracking combinations must not exceed {MAX_METRIC_PATTERN_COMBINATIONS}."
+                    ),
+                ));
+            }
+            Ok(combined)
+        }
+        _ => Ok(1),
+    }
+}
+
+fn is_alternating_group(node: &Ast) -> bool {
+    match node {
+        Ast::Group(group) => match group.ast.as_ref() {
+            Ast::Alternation(alt) => alt.asts.len() > 1,
+            other => is_alternating_group(other),
+        },
+        Ast::Alternation(alt) => alt.asts.len() > 1,
         _ => false,
     }
 }
 
-fn bounded_metric_pattern(pattern: &str, label: &str) -> Result<(), QualityError> {
-    let mut tokens = pattern.bytes().peekable();
-    let mut in_set = false;
-    let mut previous = None;
-    let mut choices = 1_usize;
-    let mut branches = 1_usize;
-    let mut quantifiers = 0_usize;
-    while let Some(byte) = tokens.next() {
-        let count = match byte {
-            b'\\' => {
-                let escaped = tokens.next().ok_or_else(|| {
-                    QualityError::new("quality.unsafe_regex", format!("{label} trailing escape."))
-                })?;
-                if !in_set && (escaped.is_ascii_digit() || escaped == b'k') {
-                    return Err(QualityError::new(
-                        "quality.unsafe_regex",
-                        format!("{label} backreferences are not allowed."),
-                    ));
-                }
-                1
-            }
-            b'[' => {
-                in_set = true;
-                1
-            }
-            b']' => {
-                in_set = false;
-                1
-            }
-            b'*' | b'+' if !in_set => {
-                return Err(QualityError::new(
-                    "quality.unsafe_regex",
-                    format!("{label} unbounded quantifiers are not allowed."),
-                ));
-            }
-            b'?' if !in_set && previous != Some(b'(') => 2,
-            b'|' if !in_set => {
-                branches += 1;
-                1
-            }
-            b'{' if !in_set && tokens.peek().is_some_and(u8::is_ascii_digit) => {
-                let bound: Vec<u8> = tokens.by_ref().take_while(|b| *b != b'}').collect();
-                let bound = std::str::from_utf8(&bound).map_err(|_| {
-                    QualityError::new(
-                        "quality.unsafe_regex",
-                        format!("{label} invalid repetition."),
-                    )
-                })?;
-                let upper = bound
-                    .rsplit(',')
-                    .next()
-                    .and_then(|part| part.parse::<usize>().ok())
-                    .filter(|value| *value <= MAX_METRIC_PATTERN_REPETITION)
-                    .ok_or_else(|| {
-                        QualityError::new(
-                            "quality.unsafe_regex",
-                            format!("{label} repetition upper bound exceeds {MAX_METRIC_PATTERN_REPETITION}."),
-                        )
-                    })?;
-                upper + 1
-            }
-            _ => 1,
-        };
-        if count > 1 {
-            choices = choices.checked_mul(count).ok_or_else(|| {
-                QualityError::new(
-                    "quality.unsafe_regex",
-                    format!("{label} backtracking combinations overflowed."),
-                )
-            })?;
-            quantifiers += 1;
-        }
-        if choices > MAX_METRIC_PATTERN_COMBINATIONS
-            || branches > MAX_METRIC_PATTERN_BRANCHES
-            || quantifiers > MAX_METRIC_PATTERN_QUANTIFIERS
-        {
-            return Err(QualityError::new(
-                "quality.unsafe_regex",
-                format!("{label} exceeds regex safety limits."),
-            ));
-        }
-        previous = Some(byte);
+fn capped_product(left: usize, right: usize) -> usize {
+    if left > MAX_METRIC_PATTERN_COMBINATIONS || right > MAX_METRIC_PATTERN_COMBINATIONS {
+        return MAX_METRIC_PATTERN_COMBINATIONS + 1;
     }
-    Ok(())
+    left.saturating_mul(right)
+        .min(MAX_METRIC_PATTERN_COMBINATIONS + 1)
+}
+
+fn capped_sum(left: usize, right: usize) -> usize {
+    left.saturating_add(right)
+        .min(MAX_METRIC_PATTERN_COMBINATIONS + 1)
 }
 
 fn validate_published_schemas(
@@ -1620,22 +1705,187 @@ fn validate_published_schemas(
                 format!("Published schema {path} has an unsupported contract."),
             ));
         }
+        match path {
+            "schemas/judge-rules.schema.json" => validate_judge_rules_schema(&schema, path)?,
+            "schemas/judge-result.schema.json" => validate_judge_result_schema(&schema, path)?,
+            "schemas/semantic-rewrite-policy.schema.json" => {
+                validate_semantic_rewrite_policy_schema(&schema, path)?;
+            }
+            _ => {}
+        }
     }
     Ok(())
 }
 
-fn resolve_contained(root: &Path, rel: &str, label: &str) -> Result<PathBuf, QualityError> {
-    if !is_safe_artifact_path(rel) {
+fn validate_judge_rules_schema(schema: &Value, path: &str) -> Result<(), QualityError> {
+    let properties = &schema["properties"];
+    let rules = &properties["rules"];
+    let item = &rules["items"];
+    let evidence = &item["properties"]["evidence"];
+    let ok = schema_required(schema, &["schema", "module", "language", "rules"])
+        && properties["schema"]["const"] == "judge-rules/v1"
+        && rules["type"] == "array"
+        && rules["minItems"] == 1
+        && schema_object(item)
+        && schema_required(
+            item,
+            &[
+                "id", "title", "severity", "maturity", "targets", "source", "evidence",
+            ],
+        )
+        && schema_object(evidence)
+        && schema_required(evidence, &["mode", "minCodePoints", "maxCodePoints"])
+        && evidence["properties"]["mode"]["const"] == "exact-substring"
+        && evidence["properties"]["maxCodePoints"]["maximum"] == 512;
+    if !ok {
         return Err(QualityError::new(
-            "quality.unsafe_path",
-            format!("Unsafe {label} path: {rel}."),
+            "quality.invalid_schema",
+            format!("Published schema {path} has an unsupported Judge rules contract."),
         ));
     }
-    let mut path = root.to_path_buf();
-    for segment in rel.split('/') {
-        path.push(segment);
+    Ok(())
+}
+
+fn validate_judge_result_schema(schema: &Value, path: &str) -> Result<(), QualityError> {
+    let properties = &schema["properties"];
+    let findings = &properties["findings"];
+    let item = &findings["items"];
+    let fields = &item["properties"];
+    let ok = schema_required(schema, &["schema", "verdict", "confidence", "findings"])
+        && properties["schema"]["const"] == "quality-judge-result/v1"
+        && schema_string_set(&properties["verdict"]["enum"], &["pass", "rewrite"])
+        && findings["type"] == "array"
+        && schema_object(item)
+        && schema_required(
+            item,
+            &[
+                "ruleId",
+                "evidence",
+                "confidence",
+                "explanation",
+                "rewriteInstruction",
+            ],
+        )
+        && fields["evidence"]["maxLength"] == 240
+        && fields["explanation"]["maxLength"] == 500
+        && fields["rewriteInstruction"]["maxLength"] == 500;
+    if !ok {
+        return Err(QualityError::new(
+            "quality.invalid_schema",
+            format!("Published schema {path} has an unsupported Judge result contract."),
+        ));
     }
-    Ok(path)
+    Ok(())
+}
+
+fn validate_semantic_rewrite_policy_schema(schema: &Value, path: &str) -> Result<(), QualityError> {
+    let properties = &schema["properties"];
+    let types = &properties["targetTypes"];
+    let ids = &properties["blockingRuleIds"];
+    let thresholds = &properties["minimumConfidenceByRule"];
+    let confidence = &thresholds["additionalProperties"];
+    let scopes = &properties["modelScopes"];
+    let scope = &scopes["items"];
+    let fields = &scope["properties"];
+    let calibration = &properties["calibration"];
+    let metadata = &calibration["properties"];
+    let list = |v: &Value| v["type"] == "array" && v["minItems"] == 1;
+    let lower = "^[a-z0-9]+(?:-[a-z0-9]+)*$";
+    let digest = "^[a-f0-9]{64}$";
+    let ok = schema_required(
+        schema,
+        &[
+            "schema",
+            "module",
+            "policyVersion",
+            "activation",
+            "targetTypes",
+            "blockingRuleIds",
+            "minimumConfidenceByRule",
+            "modelScopes",
+            "onUnknownModel",
+            "onInconclusive",
+            "multiTargetAction",
+            "calibration",
+        ],
+    ) && properties["schema"]["const"] == "quality-semantic-rewrite-policy/v1"
+        && properties["module"]["const"] == "anti-ai-flavor"
+        && properties["policyVersion"]["const"] == "quality-policy/v2"
+        && schema_string_set(&properties["activation"]["enum"], &["active", "inactive"])
+        && list(types)
+        && types["uniqueItems"] == true
+        && schema_string_set(&types["items"]["enum"], &["runtime.prose"])
+        && list(ids)
+        && ids["uniqueItems"] == true
+        && ids["items"]["type"] == "string"
+        && ids["items"]["pattern"] == lower
+        && thresholds["type"] == "object"
+        && thresholds["minProperties"] == 1
+        && thresholds["propertyNames"]["pattern"] == lower
+        && confidence["type"] == "number"
+        && confidence["minimum"] == 0
+        && confidence["maximum"] == 1
+        && properties["onUnknownModel"]["const"] == "observe"
+        && properties["onInconclusive"]["const"] == "observe"
+        && schema_string_set(
+            &properties["multiTargetAction"]["enum"],
+            &["inconclusive", "rewrite-with-warning"],
+        )
+        && list(scopes)
+        && schema_object(scope)
+        && schema_required(scope, &["protocol", "modelFamily", "modelIds"])
+        && schema_string_set(
+            &fields["protocol"]["enum"],
+            &[
+                "openai-chat-compatible",
+                "anthropic-messages",
+                "gemini-generate-content",
+            ],
+        )
+        && fields["modelFamily"]["type"] == "string"
+        && fields["modelFamily"]["minLength"] == 1
+        && list(&fields["modelIds"])
+        && fields["modelIds"]["uniqueItems"] == true
+        && schema_object(calibration)
+        && schema_required(
+            calibration,
+            &["corpusSha256", "reportSha256", "thresholdVersion"],
+        )
+        && metadata["corpusSha256"]["type"] == "string"
+        && metadata["corpusSha256"]["pattern"] == digest
+        && metadata["reportSha256"]["type"] == "string"
+        && metadata["reportSha256"]["pattern"] == digest
+        && metadata["thresholdVersion"]["type"] == "string"
+        && metadata["thresholdVersion"]["minLength"] == 1;
+    if !ok {
+        return Err(QualityError::new(
+            "quality.invalid_schema",
+            format!("Published schema {path} has an unsupported Semantic Rewrite Policy contract."),
+        ));
+    }
+    Ok(())
+}
+
+fn schema_object(node: &Value) -> bool {
+    node["type"] == "object" && node["additionalProperties"] == false
+}
+
+fn schema_required(node: &Value, expected: &[&str]) -> bool {
+    schema_string_set(&node["required"], expected)
+}
+
+fn schema_string_set(value: &Value, expected: &[&str]) -> bool {
+    let Some(arr) = value.as_array() else {
+        return false;
+    };
+    if arr.len() != expected.len() {
+        return false;
+    }
+    let Some(actual): Option<BTreeSet<&str>> = arr.iter().map(Value::as_str).collect() else {
+        return false;
+    };
+    let wanted: BTreeSet<&str> = expected.iter().copied().collect();
+    actual == wanted
 }
 
 fn is_safe_artifact_path(path: &str) -> bool {

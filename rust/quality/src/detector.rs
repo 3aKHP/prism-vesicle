@@ -164,12 +164,15 @@ fn match_rule(
     let units = text_units(source, unit_kind);
     let mut findings = Vec::new();
 
-    for unit in units {
-        let slice = &source[unit.start..unit.end];
-        match &rule.matcher {
-            QualityMatcher::Literal { value, .. } => {
-                let needle: Vec<u16> = value.encode_utf16().collect();
-                if needle.is_empty() || needle.len() > slice.len() {
+    match &rule.matcher {
+        QualityMatcher::Literal { value, .. } => {
+            let needle: Vec<u16> = value.encode_utf16().collect();
+            if needle.is_empty() {
+                return findings;
+            }
+            for unit in units {
+                let slice = &source[unit.start..unit.end];
+                if needle.len() > slice.len() {
                     continue;
                 }
                 let mut offset = 0;
@@ -184,27 +187,49 @@ fn match_rule(
                     }
                 }
             }
-            QualityMatcher::Regex { value, flags, .. } => {
-                let cleaned_flags: String = flags
-                    .as_deref()
-                    .unwrap_or("")
-                    .chars()
-                    .filter(|c| *c != 'g' && *c != 'y')
-                    .collect();
-                let Ok(regex) = Regex::with_flags(value, Flags::from(cleaned_flags.as_str()))
-                else {
-                    continue;
-                };
+        }
+        QualityMatcher::Regex { value, flags, .. } => {
+            let cleaned_flags: String = flags
+                .as_deref()
+                .unwrap_or("")
+                .chars()
+                .filter(|c| *c != 'g' && *c != 'y')
+                .collect();
+            let Ok(regex) = Regex::with_flags(value, Flags::from(cleaned_flags.as_str())) else {
+                return findings;
+            };
+            for unit in units {
+                let slice = &source[unit.start..unit.end];
                 for m in regex.find_from_utf16(slice, 0) {
                     let start = unit.start + m.start();
                     let end = start + (m.end() - m.start()).max(1);
                     findings.push(build_finding(rule, original, start, end, None));
                 }
             }
-            QualityMatcher::Metric { metric, .. } => {
-                if let Some(metric_finding) =
-                    match_metric(rule, original, source, &unit, metric, budget)
-                {
+        }
+        QualityMatcher::Metric { metric, .. } => {
+            let compiled_patterns: Vec<(&QualityMetricPattern, Regex)> = metric
+                .patterns
+                .as_deref()
+                .unwrap_or(&[])
+                .iter()
+                .filter_map(|pattern| {
+                    let flags_str = pattern.flags.as_deref().unwrap_or("u");
+                    Regex::with_flags(&pattern.value, Flags::from(flags_str))
+                        .ok()
+                        .map(|regex| (pattern, regex))
+                })
+                .collect();
+            for unit in units {
+                if let Some(metric_finding) = match_metric(
+                    rule,
+                    original,
+                    source,
+                    &unit,
+                    metric,
+                    &compiled_patterns,
+                    budget,
+                ) {
                     findings.push(metric_finding);
                 }
             }
@@ -219,6 +244,7 @@ fn match_metric(
     source_full: &[u16],
     unit: &TextUnit,
     metric: &QualityMetric,
+    compiled_patterns: &[(&QualityMetricPattern, Regex)],
     budget: &mut DocumentMetricBudget,
 ) -> Option<QualityFinding> {
     if metric.signal == QualityMetricSignal::EmDashPer100Chars {
@@ -293,14 +319,10 @@ fn match_metric(
     let mut core_matches = 0usize;
     let mut buckets = BTreeSet::new();
 
-    'pattern_loop: for pattern in metric.patterns.as_deref().unwrap_or(&[]) {
+    'pattern_loop: for (pattern, regex) in compiled_patterns {
         if budget.exhausted {
             break;
         }
-        let flags_str = pattern.flags.as_deref().unwrap_or("u");
-        let Ok(regex) = Regex::with_flags(&pattern.value, Flags::from(flags_str)) else {
-            continue;
-        };
         for m in regex.find_from_utf16(narrative, 0) {
             if budget.remaining_matches == 0 {
                 budget.exhausted = true;

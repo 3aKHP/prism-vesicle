@@ -3,7 +3,7 @@ use std::{fs, path::PathBuf};
 use tempfile::tempdir;
 use vesicle_harness::{EngineProfile, QualityMode};
 use vesicle_permissions::PermissionMode;
-use vesicle_session::{SnapshotOptions, load_session_snapshot};
+use vesicle_session::{SessionStore, SnapshotOptions, load_session_snapshot};
 use vesicle_stage::{
     SegmentKind, StageNormalRenderPart, StartStageSessionOptions, inspect_stage_session,
     list_stage_card_paths, normal_stage_markdown_segments, normal_stage_render_parts,
@@ -133,6 +133,16 @@ fn freezes_module_a_b_detects_drift_and_enforces_zero_tools_and_zero_stop_gates(
     let snapshot =
         load_session_snapshot(dir.path(), "stage-frozen-1", SnapshotOptions::default()).unwrap();
     assert_eq!(snapshot["engine"], "stage");
+    assert!(
+        snapshot["assets"]["sha256"]
+            .as_str()
+            .is_some_and(|s| s.len() == 64)
+    );
+    assert!(
+        snapshot["assets"]["files"]
+            .as_array()
+            .is_some_and(|f| !f.is_empty())
+    );
     assert_eq!(snapshot["messages"][0]["kind"], "stage-bootstrap-opening");
     assert_eq!(snapshot["messages"][0]["content"], started.opening);
 
@@ -286,4 +296,86 @@ Strategy: Wait quietly for the signal light.
     assert_eq!(segments.len(), 1);
     assert_eq!(segments[0].kind, SegmentKind::Markdown);
     assert_eq!(segments[0].raw, literal);
+}
+
+#[test]
+fn inspect_stage_session_fails_closed_on_missing_effective_model_tools_and_rejects_symlinks() {
+    let dir = tempdir().unwrap();
+    let user_cfg = dir.path().join("user-cfg");
+    fs::create_dir_all(&user_cfg).unwrap();
+    fs::create_dir_all(dir.path().join("workspace")).unwrap();
+
+    // Missing `effectiveModelTools` in persisted Stage profile must report `invariants_ok == false`.
+    let session = SessionStore::create(dir.path(), "stage-missing-effective").unwrap();
+    session
+        .append(serde_json::json!({
+            "role": "system",
+            "content": "sys",
+            "metadata": {
+                "engine": "stage",
+                "profile": {
+                    "tools": [],
+                    "stopGates": [],
+                },
+                "stageBootstrap": {
+                    "schema": "prism-stage-bootstrap/v1",
+                    "contextVersion": "stage-context/v2",
+                    "character": { "path": "workspace/character.md", "sha256": "a".repeat(64) },
+                    "scenario": { "path": "workspace/scenario.md", "sha256": "b".repeat(64) },
+                    "renderedCharacterContext": "char",
+                    "renderedOpening": "open",
+                }
+            }
+        }))
+        .unwrap();
+    let inspected = inspect_stage_session(dir.path(), "stage-missing-effective").unwrap();
+    assert!(!inspected.invariants_ok);
+
+    #[cfg(unix)]
+    {
+        let outside = dir.path().join("secret.md");
+        fs::write(&outside, CHARACTER_CARD).unwrap();
+        std::os::unix::fs::symlink(&outside, dir.path().join("workspace/symlink_char.md")).unwrap();
+        fs::write(dir.path().join("workspace/real_scen.md"), SCENARIO_CARD).unwrap();
+
+        let bundle = repo_root();
+        let err = start_stage_session(&StartStageSessionOptions {
+            root_dir: dir.path(),
+            user_config_dir: &user_cfg,
+            bundle_root: &bundle,
+            character_path: "workspace/symlink_char.md",
+            scenario_path: "workspace/real_scen.md",
+            provider: "openai-chat-compatible",
+            provider_id: "fixture",
+            model: "fixture-model",
+            permission_mode: PermissionMode::Momentum,
+            reasoning_tier: None,
+            session_id: Some("stage-symlink-rejected"),
+        })
+        .unwrap_err();
+        assert_eq!(err.code, "stage.symlink_rejected");
+
+        // Replacing a previously frozen regular file with a symlink reports drift!
+        fs::write(dir.path().join("workspace/real_char.md"), CHARACTER_CARD).unwrap();
+        let started = start_stage_session(&StartStageSessionOptions {
+            root_dir: dir.path(),
+            user_config_dir: &user_cfg,
+            bundle_root: &bundle,
+            character_path: "workspace/real_char.md",
+            scenario_path: "workspace/real_scen.md",
+            provider: "openai-chat-compatible",
+            provider_id: "fixture",
+            model: "fixture-model",
+            permission_mode: PermissionMode::Momentum,
+            reasoning_tier: None,
+            session_id: Some("stage-symlink-drift"),
+        })
+        .unwrap();
+        fs::remove_file(dir.path().join("workspace/real_char.md")).unwrap();
+        std::os::unix::fs::symlink(&outside, dir.path().join("workspace/real_char.md")).unwrap();
+        assert_eq!(
+            stage_source_drift(dir.path(), &started.bootstrap),
+            vec!["workspace/real_char.md".to_owned()]
+        );
+    }
 }

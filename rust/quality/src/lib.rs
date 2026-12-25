@@ -41,8 +41,8 @@ pub use judge::{
     parse_quality_judge_response, run_quality_judge, validate_experimental_judge_gate,
 };
 pub use loader::{
-    load_quality_runtime_from_module_dir, load_quality_runtime_from_pack, parse_detector_rules,
-    parse_judge_rules, parse_rule_pack_manifest, parse_semantic_rewrite_policy,
+    load_quality_runtime_from_pack, parse_detector_rules, parse_judge_rules,
+    parse_rule_pack_manifest, parse_semantic_rewrite_policy,
 };
 pub use metrics::{
     DOCUMENT_METRIC_SIGNALS, QUALITY_METRIC_SIGNALS, is_document_metric_signal,

@@ -231,46 +231,15 @@ pub(super) fn preferences(source: &str) -> Result<String, ConfigError> {
 }
 
 pub(super) fn quality(source: &str) -> Result<String, ConfigError> {
-    let fields = read_fields(source, true, false)?;
-    known(
-        &fields,
-        &[
-            "version",
-            "mode",
-            "providerAlias",
-            "modelId",
-            "judgeTimeoutMs",
-        ],
-    )?;
-    version(&fields, &["1", "2"], false)?;
-    let mode = get(&fields, "mode")
-        .filter(|mode| matches!(*mode, "off" | "observe" | "rewrite"))
-        .ok_or("config.invalid_quality_mode")?;
-    let present = ["providerAlias", "modelId", "judgeTimeoutMs"]
-        .into_iter()
-        .filter(|key| get(&fields, key).is_some_and(|value| !value.is_empty()))
-        .count();
-    if mode == "off" && present == 0 {
-        return Ok("mode=off".into());
-    }
-    if present != 3 || (mode == "off" && get(&fields, "version") == Some("1")) {
-        return Err("config.invalid_quality_tuple".into());
-    }
-    let timeout = get(&fields, "judgeTimeoutMs").ok_or("config.invalid_quality_timeout")?;
-    if !timeout.bytes().all(|byte| byte.is_ascii_digit())
-        || timeout
-            .parse::<u32>()
-            .ok()
-            .is_none_or(|value| !(1_000..=180_000).contains(&value))
-    {
-        return Err("config.invalid_quality_timeout".into());
-    }
-    Ok(format!("mode={mode}"))
+    let parsed =
+        crate::quality::parse_experimental_quality_settings(source, Path::new("quality.yaml"))?;
+    Ok(format!("mode={}", parsed.mode.as_str()))
 }
 
 pub(super) fn quality_provider(source: &str) -> Result<Option<String>, ConfigError> {
-    quality(source)?;
-    Ok(read_fields(source, true, false)?.remove("providerAlias"))
+    let parsed =
+        crate::quality::parse_experimental_quality_settings(source, Path::new("quality.yaml"))?;
+    Ok(parsed.provider_alias)
 }
 
 fn get<'a>(fields: &'a Fields<'_>, key: &str) -> Option<&'a str> {

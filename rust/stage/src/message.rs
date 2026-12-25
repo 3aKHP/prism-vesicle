@@ -408,7 +408,20 @@ fn skip_blank_lines(units: &[u16], mut cursor: usize) -> usize {
 }
 
 fn is_ws(u: u16) -> bool {
-    matches!(u, 0x0009..=0x000D | 0x0020 | 0x00A0 | 0x3000 | 0xFEFF)
+    matches!(
+        u,
+        0x0009..=0x000D
+            | 0x0020
+            | 0x00A0
+            | 0x1680
+            | 0x2000..=0x200A
+            | 0x2028
+            | 0x2029
+            | 0x202F
+            | 0x205F
+            | 0x3000
+            | 0xFEFF
+    )
 }
 
 fn is_line_start(units: &[u16], index: usize) -> bool {

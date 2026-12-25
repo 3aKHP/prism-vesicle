@@ -554,11 +554,16 @@ pub fn read_benchmark_evaluations(
         })?;
         if record.schema != "quality-judge-benchmark-evaluation/v1"
             || record.result.status == QualityJudgeStatus::NotRun
+            || record.repeat < 1
+            || record.case_id.is_empty()
+            || !is_sha256_hex(&record.candidate_sha256)
+            || record.model.provider_alias.is_empty()
+            || record.model.model_id.is_empty()
         {
             return Err(QualityError::new(
                 "quality.invalid_benchmark_output",
                 format!(
-                    "Benchmark output line {} has an invalid schema or status.",
+                    "Benchmark output line {} has an invalid schema, status, or identity field.",
                     index + 1
                 ),
             ));
@@ -983,22 +988,27 @@ fn budget_reservation_reason(
     pricing: &QualityBenchmarkPricing,
     policy: &QualityBenchmarkPolicy,
 ) -> Option<&'static str> {
-    let used_requests: usize = evaluations.iter().map(|e| e.result.request_count).sum();
-    let used_tokens: usize = evaluations.iter().map(|e| e.charge.charged_tokens).sum();
+    let used_requests: u128 = evaluations.iter().fold(0u128, |acc, e| {
+        acc.saturating_add(e.result.request_count as u128)
+    });
+    let used_tokens: u128 = evaluations.iter().fold(0u128, |acc, e| {
+        acc.saturating_add(e.charge.charged_tokens as u128)
+    });
     let used_usd: f64 = evaluations.iter().map(|e| e.charge.charged_usd).sum();
-    let max_out = MAX_QUALITY_JUDGE_OUTPUT_TOKENS as usize;
-    let reserved_tokens = 2 * (policy.max_input_tokens_per_request + max_out);
+    let max_in = policy.max_input_tokens_per_request as u128;
+    let max_out = u128::from(MAX_QUALITY_JUDGE_OUTPUT_TOKENS);
+    let reserved_tokens = 2u128.saturating_mul(max_in.saturating_add(max_out));
     let reserved_usd = 2.0
         * ((policy.max_input_tokens_per_request as f64 * pricing.input_usd_per_million_tokens
-            + max_out as f64 * pricing.output_usd_per_million_tokens)
+            + MAX_QUALITY_JUDGE_OUTPUT_TOKENS as f64 * pricing.output_usd_per_million_tokens)
             / 1_000_000.0);
-    if used_requests + 2 > policy.request_cap {
+    if used_requests.saturating_add(2) > policy.request_cap as u128 {
         return Some("budget reserved: request cap");
     }
-    if used_tokens + reserved_tokens > policy.token_cap {
+    if used_tokens.saturating_add(reserved_tokens) > policy.token_cap as u128 {
         return Some("budget reserved: token cap");
     }
-    if used_usd + reserved_usd > policy.cost_cap_usd {
+    if !reserved_usd.is_finite() || used_usd + reserved_usd > policy.cost_cap_usd {
         return Some("budget reserved: cost cap");
     }
     None
@@ -1010,8 +1020,11 @@ fn charge_for_result(
     pricing: &QualityBenchmarkPricing,
     policy: &QualityBenchmarkPolicy,
 ) -> QualityBenchmarkCharge {
-    let max_out = MAX_QUALITY_JUDGE_OUTPUT_TOKENS as usize;
-    let reserved_tokens = request_count * (policy.max_input_tokens_per_request + max_out);
+    let max_in = policy.max_input_tokens_per_request as u128;
+    let max_out = u128::from(MAX_QUALITY_JUDGE_OUTPUT_TOKENS);
+    let reserved_tokens_u128 =
+        (request_count as u128).saturating_mul(max_in.saturating_add(max_out));
+    let reserved_tokens = usize::try_from(reserved_tokens_u128).unwrap_or(usize::MAX);
     let input = usage.and_then(|u| u.input_tokens).filter(|v| v.is_finite());
     let output = usage
         .and_then(|u| u.output_tokens)
@@ -1030,7 +1043,7 @@ fn charge_for_result(
                 / 1_000_000.0
         }
         _ => {
-            reserved_tokens as f64
+            reserved_tokens_u128 as f64
                 * pricing
                     .input_usd_per_million_tokens
                     .max(pricing.output_usd_per_million_tokens)
@@ -1091,6 +1104,29 @@ fn validate_options(options: &RunQualityBenchmarkOptions<'_>) -> Result<(), Qual
         ));
     }
     let p = options.policy;
+    if p.confidence_interval != "wilson-95" {
+        return Err(QualityError::new(
+            "quality.invalid_benchmark_plan",
+            "Benchmark confidenceInterval must be wilson-95.",
+        ));
+    }
+    const SUPPORTED_SLICES: [&str; 6] = [
+        "rule",
+        "genre",
+        "modelFamily",
+        "lengthBucket",
+        "pov",
+        "targetType",
+    ];
+    let mut seen_slices = BTreeSet::new();
+    for slice in &p.major_slices {
+        if !SUPPORTED_SLICES.contains(&slice.as_str()) || !seen_slices.insert(slice.as_str()) {
+            return Err(QualityError::new(
+                "quality.invalid_benchmark_plan",
+                format!("Benchmark majorSlices entry is invalid or duplicated: {slice}."),
+            ));
+        }
+    }
     if p.repeats_per_case < 1
         || p.minimum_slice_n < 1
         || p.request_cap < 1
@@ -1100,6 +1136,16 @@ fn validate_options(options: &RunQualityBenchmarkOptions<'_>) -> Result<(), Qual
         return Err(QualityError::new(
             "quality.invalid_benchmark_plan",
             "Benchmark integer caps must be positive.",
+        ));
+    }
+    if p.max_input_tokens_per_request
+        .checked_add(MAX_QUALITY_JUDGE_OUTPUT_TOKENS as usize)
+        .and_then(|per_req| per_req.checked_mul(2))
+        .is_none()
+    {
+        return Err(QualityError::new(
+            "quality.invalid_benchmark_plan",
+            "Benchmark maxInputTokensPerRequest exceeds reservation bounds.",
         ));
     }
     if !(1_000..=180_000).contains(&p.judge_timeout_ms) {
@@ -1232,12 +1278,16 @@ fn benchmark_plan_hash(options: &RunQualityBenchmarkOptions<'_>) -> String {
         .cases
         .iter()
         .map(|c| {
-            json!({
-                "caseId": c.case_id,
-                "candidateSha256": c.candidate_sha256,
-                "expectedVerdict": c.expected_verdict,
-                "expectedRuleIds": c.expected_rule_ids,
-            })
+            let mut obj = serde_json::Map::new();
+            obj.insert("caseId".into(), json!(c.case_id));
+            obj.insert("candidateSha256".into(), json!(c.candidate_sha256));
+            if let Some(verdict) = c.expected_verdict {
+                obj.insert("expectedVerdict".into(), json!(verdict));
+            }
+            if let Some(rules) = &c.expected_rule_ids {
+                obj.insert("expectedRuleIds".into(), json!(rules));
+            }
+            Value::Object(obj)
         })
         .collect();
     cases.sort_by_key(Value::to_string);

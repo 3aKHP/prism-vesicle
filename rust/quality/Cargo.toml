@@ -11,15 +11,15 @@ workspace = true
 
 [dependencies]
 chrono.workspace = true
-icu_normalizer = "=2.4.0"
-regex-syntax = "=0.8.12"
+icu_normalizer.workspace = true
+regex-syntax.workspace = true
 regress.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
-tempfile.workspace = true
 vesicle-agent-loop = { path = "../agent-loop" }
 vesicle-compact = { path = "../compact" }
+vesicle-config = { path = "../config" }
 vesicle-harness = { path = "../harness" }
 vesicle-permissions = { path = "../permissions" }
 vesicle-session = { path = "../session" }

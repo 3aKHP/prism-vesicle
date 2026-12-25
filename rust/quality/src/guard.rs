@@ -619,8 +619,14 @@ pub fn verify_quality_retry_identity(
         ));
     }
     if let Some(expected_judge) = &persisted.experimental_judge {
-        let matches = active_experimental_judge
-            .is_some_and(|active| active.config_identity == expected_judge.config_identity);
+        let matches = active_experimental_judge.is_some_and(|active| {
+            active.config_identity == expected_judge.config_identity
+                && active.mode == expected_judge.mode
+                && active.provider_id == expected_judge.provider_id
+                && active.model_id == expected_judge.model_id
+                && active.protocol == expected_judge.protocol
+                && active.judge_timeout_ms == expected_judge.judge_timeout_ms
+        });
         if !matches {
             return Err(QualityError::new(
                 "quality.judge_identity_mismatch",
@@ -631,7 +637,8 @@ pub fn verify_quality_retry_identity(
     Ok(())
 }
 
-/// Settle a pending `QualityDecisionPoint` (`accept`, `stop`, or `retry`) durably in the session.
+/// Settle a pending `QualityDecisionPoint` or interrupted `pendingQualityRewrite`
+/// (`accept`, `stop`, or `retry`) durably in the session.
 pub fn settle_quality_decision(
     root: &Path,
     session_id: &str,
@@ -641,23 +648,72 @@ pub fn settle_quality_decision(
     active_experimental_judge: Option<&ExperimentalQualityProfileSnapshot>,
 ) -> Result<QualityDecisionSettlement, QualityError> {
     let snapshot = load_session_snapshot(root, session_id, SnapshotOptions::default())?;
-    let point: QualityDecisionPoint = snapshot
+    let point: Option<QualityDecisionPoint> = snapshot
         .get("pendingQualityDecision")
         .filter(|v| !v.is_null())
-        .ok_or_else(|| {
-            QualityError::new(
-                "quality.no_pending_decision",
-                "Session does not have a pending Output Quality Guard decision.",
-            )
-        })
-        .and_then(|v| {
+        .map(|v| {
             serde_json::from_value(v.clone()).map_err(|error| {
                 QualityError::new(
                     "quality.invalid_pending_decision",
                     format!("Malformed pending quality decision: {error}"),
                 )
             })
-        })?;
+        })
+        .transpose()?;
+    let pending_rewrite: Option<DurableQualityState> = snapshot
+        .get("pendingQualityRewrite")
+        .filter(|v| !v.is_null())
+        .map(|v| {
+            serde_json::from_value(v.clone()).map_err(|error| {
+                QualityError::new(
+                    "quality.invalid_pending_rewrite",
+                    format!("Malformed pending quality rewrite: {error}"),
+                )
+            })
+        })
+        .transpose()?;
+
+    if let Some(point) = point {
+        return settle_decision_point(
+            root,
+            session_id,
+            &snapshot,
+            point,
+            runtime,
+            expected_engine,
+            action,
+            active_experimental_judge,
+        );
+    }
+    if let Some(pending) = pending_rewrite {
+        return settle_interrupted_rewrite(
+            root,
+            session_id,
+            &snapshot,
+            pending,
+            runtime,
+            expected_engine,
+            action,
+            active_experimental_judge,
+        );
+    }
+    Err(QualityError::new(
+        "quality.no_pending_decision",
+        "Session does not have a pending Output Quality Guard decision.",
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn settle_decision_point(
+    root: &Path,
+    session_id: &str,
+    snapshot: &Value,
+    point: QualityDecisionPoint,
+    runtime: &QualityRuntimeContext,
+    expected_engine: &str,
+    action: QualityDecisionAction,
+    active_experimental_judge: Option<&ExperimentalQualityProfileSnapshot>,
+) -> Result<QualityDecisionSettlement, QualityError> {
     if point.request.producer != expected_engine {
         return Err(QualityError::new(
             "quality.engine_mismatch",
@@ -666,7 +722,8 @@ pub fn settle_quality_decision(
     }
 
     let session = SessionStore::open(root, session_id)?;
-    let answered_ids = durable_answered_call_ids(&snapshot);
+    let answered_ids = durable_answered_call_ids(snapshot);
+    let recorded_assistant_calls = durable_assistant_call_ids(snapshot);
 
     match action {
         QualityDecisionAction::Retry => {
@@ -706,7 +763,14 @@ pub fn settle_quality_decision(
                     }
                 }));
             } else {
-                if point.phase == QualityDecisionPhase::BeforeMutations && !point.candidate_recorded
+                let all_calls_recorded = point
+                    .candidate
+                    .tool_calls
+                    .iter()
+                    .all(|call| recorded_assistant_calls.contains(call.id.as_str()));
+                if point.phase == QualityDecisionPhase::BeforeMutations
+                    && !point.candidate_recorded
+                    && !all_calls_recorded
                 {
                     records.push(rejected_candidate_record(&point));
                 }
@@ -790,7 +854,13 @@ pub fn settle_quality_decision(
         QualityDecisionAction::Stop => {
             let mut records = Vec::new();
             if point.candidate_recorded || !point.candidate.tool_calls.is_empty() {
-                if !point.candidate_recorded {
+                if !point.candidate_recorded
+                    && !point
+                        .candidate
+                        .tool_calls
+                        .iter()
+                        .all(|call| recorded_assistant_calls.contains(call.id.as_str()))
+                {
                     records.push(rejected_candidate_record(&point));
                 }
                 for call in &point.candidate.tool_calls {
@@ -827,6 +897,249 @@ pub fn settle_quality_decision(
             })
         }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn settle_interrupted_rewrite(
+    root: &Path,
+    session_id: &str,
+    snapshot: &Value,
+    pending: DurableQualityState,
+    runtime: &QualityRuntimeContext,
+    expected_engine: &str,
+    action: QualityDecisionAction,
+    active_experimental_judge: Option<&ExperimentalQualityProfileSnapshot>,
+) -> Result<QualityDecisionSettlement, QualityError> {
+    if pending.producer != expected_engine {
+        return Err(QualityError::new(
+            "quality.engine_mismatch",
+            "Pending quality decision Engine does not match the requested continuation.",
+        ));
+    }
+    if action == QualityDecisionAction::Retry {
+        verify_quality_retry_identity(
+            runtime,
+            expected_engine,
+            &pending,
+            active_experimental_judge,
+        )?;
+        let warning_id = pending.warning_id.clone().unwrap_or_default();
+        let next_state = QualityRewriteState {
+            attempts: pending.attempts,
+            rejected_hashes: pending.rejected_hashes.into_iter().collect(),
+            candidate_parts: pending.candidate_parts,
+            targets: crate::targets::hydrate_quality_targets(&pending.targets),
+            warning_id: pending.warning_id,
+            warning_target_ids: pending.warning_target_ids,
+            candidate: pending.candidate,
+            experimental_judge: pending.experimental_judge,
+        };
+        return Ok(QualityDecisionSettlement::RetryAuthorized {
+            warning_id,
+            feedback: String::new(),
+            next_state: Box::new(next_state),
+        });
+    }
+
+    let last_event = snapshot["qualityEvents"].as_array().and_then(|events| {
+        events
+            .iter()
+            .rev()
+            .filter_map(|v| serde_json::from_value::<QualityEvent>(v.clone()).ok())
+            .find(|event| event.producer == pending.producer)
+    });
+    let warning = interrupted_warning(&pending, last_event.as_ref())?;
+    let warning_json = serde_json::to_value(&warning)
+        .map_err(|error| QualityError::new("quality.serialize_failed", error.to_string()))?;
+
+    let mut records = vec![json!({
+        "role": "system",
+        "content": "The interrupted automatic quality revision was ended by the user. The current version remains unconfirmed.",
+        "metadata": {
+            "kind": "quality-warning",
+            "qualityWarning": warning_json,
+        }
+    })];
+    if let Some(candidate) = &pending.candidate {
+        records.extend(settled_interrupted_candidate_records(
+            snapshot, candidate, action,
+        ));
+    }
+    let resolution_kind = match action {
+        QualityDecisionAction::Accept => QualityResolutionKind::AcceptedByUser,
+        QualityDecisionAction::Stop => QualityResolutionKind::StoppedByUser,
+        QualityDecisionAction::Retry => unreachable!(),
+    };
+    records.push(resolution_record(&warning, resolution_kind)?);
+    records.push(json!({
+        "role": "system",
+        "content": "",
+        "metadata": {
+            "kind": "quality-check-cleared",
+            "warningId": warning.id,
+        }
+    }));
+    SessionStore::open(root, session_id)?.append_many(records)?;
+    Ok(match action {
+        QualityDecisionAction::Accept => QualityDecisionSettlement::Accepted {
+            warning_id: warning.id,
+        },
+        QualityDecisionAction::Stop => QualityDecisionSettlement::Stopped {
+            warning_id: warning.id,
+        },
+        QualityDecisionAction::Retry => unreachable!(),
+    })
+}
+
+fn interrupted_warning(
+    pending: &DurableQualityState,
+    last_event: Option<&QualityEvent>,
+) -> Result<QualityWarning, QualityError> {
+    let mut targets: Vec<QualityEventTarget> = last_event
+        .map(|event| {
+            event
+                .targets
+                .iter()
+                .filter(|t| {
+                    matches!(
+                        t.status,
+                        QualityTargetStatus::RewriteRequired | QualityTargetStatus::Warning
+                    )
+                })
+                .cloned()
+                .map(|mut t| {
+                    t.status = QualityTargetStatus::Warning;
+                    t
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    if targets.is_empty() {
+        let fallback_finding_ids = last_event
+            .map(|e| e.finding_ids.clone())
+            .unwrap_or_default();
+        targets = pending
+            .targets
+            .iter()
+            .map(|t| QualityEventTarget {
+                id: t.id.clone(),
+                kind: QualityTargetKind::ArtifactPostImage,
+                path: Some(t.path.clone()),
+                candidate_hash: t.post_image_hash.clone(),
+                bytes: Some(t.bytes),
+                status: QualityTargetStatus::Warning,
+                finding_ids: fallback_finding_ids.clone(),
+                findings: Vec::new(),
+                warning_reason: None,
+            })
+            .collect();
+    }
+    if targets.is_empty()
+        && let Some(event) = last_event
+    {
+        targets.push(QualityEventTarget {
+            id: format!("assistant:{}", event.candidate_hash),
+            kind: QualityTargetKind::AssistantResponse,
+            path: None,
+            candidate_hash: event.candidate_hash.clone(),
+            bytes: None,
+            status: QualityTargetStatus::Warning,
+            finding_ids: event.finding_ids.clone(),
+            findings: Vec::new(),
+            warning_reason: None,
+        });
+    }
+    let uuid = vesicle_permissions::new_uuid().map_err(|error| {
+        QualityError::new(
+            "quality.uuid_failed",
+            format!("Generate warning id: {error}"),
+        )
+    })?;
+    Ok(QualityWarning {
+        id: format!("quality-warning_{uuid}"),
+        guard: "anti-ai-flavor".into(),
+        reason: QualityWarningReason::UserAbandoned,
+        producer: pending.producer.clone(),
+        attempt: pending.attempts,
+        targets,
+    })
+}
+
+fn settled_interrupted_candidate_records(
+    snapshot: &Value,
+    candidate: &QualityDecisionCandidate,
+    action: QualityDecisionAction,
+) -> Vec<Value> {
+    let mut records = Vec::new();
+    let recorded_assistant_calls = durable_assistant_call_ids(snapshot);
+    let candidate_recorded = if !candidate.tool_calls.is_empty() {
+        candidate
+            .tool_calls
+            .iter()
+            .all(|call| recorded_assistant_calls.contains(call.id.as_str()))
+    } else {
+        snapshot["records"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|r| {
+                r["role"] == "assistant"
+                    && r["metadata"]["providerResponseId"].as_str() == Some(&candidate.response_id)
+            })
+    };
+    if action == QualityDecisionAction::Accept
+        && !candidate_recorded
+        && (!candidate.content.trim().is_empty() || !candidate.tool_calls.is_empty())
+    {
+        records.push(assistant_candidate_record(candidate));
+    }
+    let answered = durable_answered_call_ids(snapshot);
+    for call in &candidate.tool_calls {
+        if answered.contains(call.id.as_str())
+            || (action == QualityDecisionAction::Accept && is_deferred_interaction_call(&call.name))
+        {
+            continue;
+        }
+        let (kind, message) = if action == QualityDecisionAction::Accept {
+            (
+                "quality-decision-deferred-tool",
+                "Tool was not executed while a quality decision was pending. Retry it after the interaction.",
+            )
+        } else {
+            (
+                "quality-decision-stopped-tool",
+                "Quality decision stopped by the user.",
+            )
+        };
+        records.push(json!({
+            "role": "tool",
+            "content": json!({ "ok": false, "result": message }).to_string(),
+            "metadata": {
+                "kind": kind,
+                "name": call.name,
+                "ok": false,
+                "toolCallId": call.id,
+            }
+        }));
+    }
+    records
+}
+
+fn durable_assistant_call_ids(snapshot: &Value) -> BTreeSet<String> {
+    snapshot["records"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|r| r["role"] == "assistant")
+        .flat_map(|r| {
+            r["metadata"]["toolCalls"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|call| call["id"].as_str().map(str::to_owned))
+        })
+        .collect()
 }
 
 pub fn extract_prose_candidate(candidate_type: QualityCandidateType, content: &str) -> String {

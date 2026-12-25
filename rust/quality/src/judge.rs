@@ -1,6 +1,6 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use serde::{Deserialize, Serialize};
@@ -148,12 +148,18 @@ pub fn observe_bound_quality_with_judge(
                     )
                 })
                 .collect(),
-            None => vec![(
-                result.assessments[0].target_id.clone(),
-                QualityTargetKind::AssistantResponse,
-                result.candidate.candidate_type,
-                result.evaluation.normalized_content.clone(),
-            )],
+            None => result
+                .assessments
+                .first()
+                .map(|first| {
+                    vec![(
+                        first.target_id.clone(),
+                        QualityTargetKind::AssistantResponse,
+                        result.candidate.candidate_type,
+                        result.evaluation.normalized_content.clone(),
+                    )]
+                })
+                .unwrap_or_default(),
         }
         .into_iter()
         .filter(|(target_id, _, _, _)| {
@@ -270,11 +276,20 @@ pub fn run_quality_judge(
         };
     }
 
+    let timeout_ms = options
+        .timeout_ms
+        .unwrap_or(DEFAULT_QUALITY_JUDGE_TIMEOUT_MS);
+    let deadline = Duration::from_millis(u64::from(timeout_ms));
+
     let system = vec![judge_system_prompt(options.contract)];
     let model = ModelRef {
         provider: options.provider_id.to_owned(),
         model: options.model.to_owned(),
     };
+    // S3 Slice 9 hook: `vesicle_compact::GenerationDefaults` currently carries `temperature` and
+    // `max_tokens`. Once `reasoning_tier` is added to `GenerationDefaults`, wire
+    // `options.reasoning_tier_supported == Some(true)` -> `reasoningTier: "off"` here.
+    let _reasoning_tier_supported = options.reasoning_tier_supported;
     let generation = GenerationDefaults {
         temperature: (options.temperature_supported != Some(false)).then_some(0.0),
         max_tokens: Some(MAX_QUALITY_JUDGE_OUTPUT_TOKENS as f64),
@@ -300,7 +315,7 @@ pub fn run_quality_judge(
         Ok(resp) => resp,
         Err(error) => {
             return QualityJudgeRunResult {
-                status: classify_transport_error(&error, options.timeout_ms, started),
+                status: classify_transport_error(&error, Some(timeout_ms), started),
                 findings: Vec::new(),
                 duration_ms: elapsed_ms(started),
                 request_count,
@@ -317,6 +332,17 @@ pub fn run_quality_judge(
         return QualityJudgeRunResult {
             status: QualityJudgeStatus::Valid,
             findings: parsed.findings,
+            duration_ms: elapsed_ms(started),
+            request_count,
+            usage,
+        };
+    }
+
+    // Enforce the shared evaluation deadline before issuing the format-repair round.
+    if started.elapsed() >= deadline {
+        return QualityJudgeRunResult {
+            status: QualityJudgeStatus::TimedOut,
+            findings: Vec::new(),
             duration_ms: elapsed_ms(started),
             request_count,
             usage,
@@ -341,7 +367,7 @@ pub fn run_quality_judge(
         Ok(resp) => resp,
         Err(error) => {
             return QualityJudgeRunResult {
-                status: classify_transport_error(&error, options.timeout_ms, started),
+                status: classify_transport_error(&error, Some(timeout_ms), started),
                 findings: Vec::new(),
                 duration_ms: elapsed_ms(started),
                 request_count,

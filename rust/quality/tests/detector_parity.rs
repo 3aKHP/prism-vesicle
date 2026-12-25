@@ -13,8 +13,8 @@ use vesicle_quality::{
     QualityJudgeStatus, QualityMaturity, QualityProtectedRange, SemanticRewritePolicyDecision,
     evaluate_quality_candidate, evaluate_semantic_rewrite_policy,
     load_experimental_quality_settings, load_quality_runtime_from_pack, normalize_candidate,
-    parse_experimental_quality_settings, parse_judge_rules, parse_semantic_rewrite_policy,
-    write_experimental_quality_settings,
+    parse_detector_rules, parse_experimental_quality_settings, parse_judge_rules,
+    parse_rule_pack_manifest, parse_semantic_rewrite_policy, write_experimental_quality_settings,
 };
 
 fn repo_root() -> PathBuf {
@@ -222,7 +222,7 @@ fn quality_yaml_v1_v2_boundaries_and_atomic_roundtrip() {
         Path::new("quality.yaml"),
     )
     .unwrap_err();
-    assert_eq!(err.code, "quality.invalid_settings");
+    assert_eq!(err.code, "config.invalid_quality_tuple");
 
     // v2 allows dormant tuple with mode: off, but rejects partial tuples.
     let dormant = parse_experimental_quality_settings(
@@ -239,7 +239,7 @@ fn quality_yaml_v1_v2_boundaries_and_atomic_roundtrip() {
         Path::new("quality.yaml"),
     )
     .unwrap_err();
-    assert_eq!(partial.code, "quality.incomplete_tuple");
+    assert_eq!(partial.code, "config.invalid_quality_tuple");
 
     // Atomic write & reload.
     let dir = tempdir().unwrap();
@@ -372,4 +372,103 @@ fn semantic_rewrite_policy_parsing_and_pure_eligibility_boundaries() {
         .decision,
         SemanticRewritePolicyDecision::Eligible
     );
+}
+
+#[test]
+fn loader_fails_closed_on_unsafe_metric_regexes_tampered_pack_and_invalid_capabilities() {
+    let metric_rule = |pattern: &str| {
+        json!({
+            "schema": "detector-rules/v1",
+            "module": "anti-ai-flavor",
+            "language": "zh-CN",
+            "rules": [{
+                "id": "zh-f3-test-unsafe",
+                "tier": "F3",
+                "lang": "zh-CN",
+                "title": "Test unsafe",
+                "severity": "tier3",
+                "maturity": "experimental",
+                "targets": ["narrative-prose"],
+                "source": "self",
+                "matcher": {
+                    "kind": "metric",
+                    "unit": "candidate",
+                    "metric": {
+                        "signal": "cliche_per_1000_chars",
+                        "operator": "gte",
+                        "threshold": 1.0,
+                        "minimumMatches": 1,
+                        "excludeDialogue": true,
+                        "patterns": [{
+                            "id": "bad-pat",
+                            "value": pattern,
+                            "flags": "u"
+                        }]
+                    }
+                }
+            }]
+        })
+    };
+
+    // Unsafe lookaround inner body with nested/unbounded quantifier must be rejected.
+    let err =
+        parse_detector_rules(&metric_rule("(?=(a{1,5}){1,5})x"), "anti-ai-flavor").unwrap_err();
+    assert_eq!(err.code, "quality.unsafe_regex");
+
+    // Repeated alternation group must be rejected.
+    let err = parse_detector_rules(&metric_rule("(?:ab|cd){1,3}"), "anti-ai-flavor").unwrap_err();
+    assert_eq!(err.code, "quality.unsafe_regex");
+
+    // Exceeding 3 branching groups must be rejected.
+    let err = parse_detector_rules(
+        &metric_rule("(?:a|b)(?:c|d)(?:e|f)(?:g|h)"),
+        "anti-ai-flavor",
+    )
+    .unwrap_err();
+    assert_eq!(err.code, "quality.unsafe_regex");
+
+    // Lazy quantifier modifier `?` on bounded repetition must NOT be miscounted as an extra quantifier.
+    assert!(
+        parse_detector_rules(&metric_rule("a.{0,4}?b"), "anti-ai-flavor").is_ok(),
+        "bounded lazy quantifier should remain valid"
+    );
+
+    // Rule Pack manifest missing required base capability fails closed.
+    let manifest_path = repo_root().join("assets/quality/anti-ai-flavor/manifest.json");
+    let mut manifest: Value =
+        serde_json::from_str(&fs::read_to_string(&manifest_path).unwrap()).unwrap();
+    manifest["requiredCapabilities"] = json!(["quality-detector/document-metrics@1"]);
+    let cap_err = parse_rule_pack_manifest(&manifest).unwrap_err();
+    assert_eq!(cap_err.code, "quality.missing_capability");
+
+    // Tampered artifact in a copied Harness pack fails verification before loading.
+    let dir = tempdir().unwrap();
+    let copy_root = dir.path().join("pack");
+    fs::create_dir_all(&copy_root).unwrap();
+    fs::copy(
+        repo_root().join("harness-manifest.json"),
+        copy_root.join("harness-manifest.json"),
+    )
+    .unwrap();
+    let src_assets = repo_root().join("assets");
+    copy_dir_recursive(&src_assets, &copy_root.join("assets"));
+    fs::write(
+        copy_root.join("assets/quality/anti-ai-flavor/detector-rules.en-US.json"),
+        "{\"tampered\":true}\n",
+    )
+    .unwrap();
+    assert!(verify_pack(&copy_root, Layout::Bundled).is_err());
+}
+
+fn copy_dir_recursive(src: &Path, dst: &Path) {
+    fs::create_dir_all(dst).unwrap();
+    for entry in fs::read_dir(src).unwrap() {
+        let entry = entry.unwrap();
+        let target = dst.join(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            copy_dir_recursive(&entry.path(), &target);
+        } else {
+            fs::copy(entry.path(), target).unwrap();
+        }
+    }
 }

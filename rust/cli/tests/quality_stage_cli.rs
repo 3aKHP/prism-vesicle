@@ -209,6 +209,61 @@ fn quality_check_and_benchmark_cli_enforce_authorization_and_caps() {
         "budget reserved: request cap"
     );
     assert!(report_path.is_file());
+    let report: Value = serde_json::from_str(&fs::read_to_string(&report_path).unwrap()).unwrap();
+    assert_ne!(
+        report["identity"]["vesicleCommit"].as_str(),
+        Some("0000000000000000000000000000000000000000")
+    );
+
+    // 4. Lexically equivalent output and report paths (via `sub/../`) are rejected as non-distinct.
+    let aliased_output = dir.path().join("sub").join("..").join("report.json");
+    let alias_err = cli_cmd(&user_cfg)
+        .args([
+            "quality",
+            "benchmark",
+            "--allow-live",
+            "--plan",
+            plan_path.to_str().unwrap(),
+            "--corpus",
+            corpus_path.to_str().unwrap(),
+            "--output",
+            aliased_output.to_str().unwrap(),
+            "--report",
+            report_path.to_str().unwrap(),
+            "--fixture-responses",
+            fixtures_path.to_str().unwrap(),
+            "--project",
+            repo.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run aliased path benchmark");
+    assert!(!alias_err.status.success());
+    let alias_json: Value = serde_json::from_slice(&alias_err.stderr).expect("error JSON");
+    assert_eq!(alias_json["error"], "quality.distinct_paths_required");
+
+    // 5. Duplicate flags are rejected.
+    let dup_err = cli_cmd(&user_cfg)
+        .args([
+            "quality",
+            "benchmark",
+            "--allow-live",
+            "--allow-live",
+            "--plan",
+            plan_path.to_str().unwrap(),
+            "--corpus",
+            corpus_path.to_str().unwrap(),
+            "--output",
+            output_path.to_str().unwrap(),
+            "--report",
+            report_path.to_str().unwrap(),
+            "--project",
+            repo.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run duplicate flag benchmark");
+    assert!(!dup_err.status.success());
+    let dup_json: Value = serde_json::from_slice(&dup_err.stderr).expect("error JSON");
+    assert_eq!(dup_json["error"], "quality.duplicate_flag");
 }
 
 #[test]

@@ -146,8 +146,9 @@ pub fn start_stage_session(
         options.bundle_root,
     );
 
+    let profile_path = "assets/engines/stage.profile.yaml";
     let profile_asset = stack
-        .read_bounded("assets/engines/stage.profile.yaml", PROFILE_LIMIT)
+        .read_bounded(profile_path, PROFILE_LIMIT)
         .map_err(|code| StageError::new(code, format!("Cannot read Stage profile: {code}")))?;
     let profile = parse_engine_profile(&profile_asset.content, "stage")
         .map_err(|code| StageError::new(code, format!("Invalid Stage profile: {code}")))?;
@@ -162,12 +163,43 @@ pub fn start_stage_session(
         .unwrap_or(QualityMode::Off);
     validate_stage_invariants(&profile, quality_mode)?;
 
-    let engine_prompt = load_stage_engine_prompt(&stack, &profile)?;
+    let mut asset_entries = vec![json!({
+        "path": profile_path,
+        "sha256": sha256_hex(&profile_asset.content),
+        "source": profile_asset.source.label(),
+    })];
+    let (engine_prompt, prompt_entries) = load_stage_engine_prompt(&stack, &profile)?;
+    asset_entries.extend(prompt_entries);
+    let template_path = "assets/templates/tpl_stage_context.md";
     let template_asset = stack
-        .read_bounded("assets/templates/tpl_stage_context.md", PROMPT_LIMIT)
+        .read_bounded(template_path, PROMPT_LIMIT)
         .map_err(|code| {
             StageError::new(code, format!("Cannot read Stage context template: {code}"))
         })?;
+    asset_entries.push(json!({
+        "path": template_path,
+        "sha256": sha256_hex(&template_asset.content),
+        "source": template_asset.source.label(),
+    }));
+    let assets_digest = sha256_hex(
+        asset_entries
+            .iter()
+            .map(|entry| {
+                format!(
+                    "{}\0{}\0{}",
+                    entry["path"].as_str().unwrap_or_default(),
+                    entry["source"].as_str().unwrap_or_default(),
+                    entry["sha256"].as_str().unwrap_or_default()
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+            .as_bytes(),
+    );
+    let assets_audit = json!({
+        "sha256": assets_digest,
+        "files": asset_entries,
+    });
     let template = std::str::from_utf8(&template_asset.content).map_err(|_| {
         StageError::new(
             "stage.invalid_template",
@@ -233,6 +265,7 @@ pub fn start_stage_session(
             "validators": profile.validators,
             "stopGates": [],
         },
+        "assets": assets_audit,
         "instructions": instruction_selection.audit_record(),
         "harness": selection.identity.session_identity(),
         "stageBootstrap": bootstrap_json,
@@ -343,9 +376,16 @@ pub fn inspect_stage_session(
                 .find(|r| r["role"] == "system" && r["metadata"]["stageBootstrap"].is_object())
         })
         .map(|r| &r["metadata"]["profile"]);
-    let tools = string_array(profile_meta.and_then(|p| p.get("tools")));
-    let stop_gates = string_array(profile_meta.and_then(|p| p.get("stopGates")));
-    let invariants_ok = tools.is_empty() && stop_gates.is_empty();
+    let tools_opt = strict_string_array(profile_meta.and_then(|p| p.get("tools")));
+    let effective_tools_opt =
+        strict_string_array(profile_meta.and_then(|p| p.get("effectiveModelTools")));
+    let stop_gates_opt = strict_string_array(profile_meta.and_then(|p| p.get("stopGates")));
+    let invariants_ok = matches!(
+        (&tools_opt, &effective_tools_opt, &stop_gates_opt),
+        (Some(t), Some(et), Some(g)) if t.is_empty() && et.is_empty() && g.is_empty()
+    );
+    let tools = tools_opt.unwrap_or_default();
+    let stop_gates = stop_gates_opt.unwrap_or_default();
     Ok(StageSessionInspection {
         session_id: session_id.to_owned(),
         engine,
@@ -510,8 +550,9 @@ fn has_yaml_frontmatter(content: &str) -> bool {
 fn load_stage_engine_prompt(
     stack: &AssetStack<'_>,
     profile: &EngineProfile,
-) -> Result<String, StageError> {
+) -> Result<(String, Vec<Value>), StageError> {
     let mut blocks = Vec::new();
+    let mut entries = Vec::new();
     let mut bytes = 0usize;
     for path in &profile.system_prompt {
         let asset = stack
@@ -523,6 +564,11 @@ fn load_stage_engine_prompt(
                 )
             })?;
         bytes += asset.content.len();
+        entries.push(json!({
+            "path": path.replace('\\', "/"),
+            "sha256": sha256_hex(&asset.content),
+            "source": asset.source.label(),
+        }));
         let text = std::str::from_utf8(&asset.content).map_err(|_| {
             StageError::new(
                 "stage.invalid_prompt",
@@ -534,7 +580,7 @@ fn load_stage_engine_prompt(
             blocks.push(trimmed.to_owned());
         }
     }
-    Ok(blocks.join("\n\n"))
+    Ok((blocks.join("\n\n"), entries))
 }
 
 fn read_content_root_text(
@@ -674,16 +720,11 @@ fn normalize_content_root_path(requested: &str) -> Result<String, StageError> {
     Ok(parts.join("/"))
 }
 
-fn string_array(value: Option<&Value>) -> Vec<String> {
-    value
-        .and_then(Value::as_array)
-        .map(|arr| {
-            arr.iter()
-                .filter_map(Value::as_str)
-                .map(str::to_owned)
-                .collect()
-        })
-        .unwrap_or_default()
+fn strict_string_array(value: Option<&Value>) -> Option<Vec<String>> {
+    let arr = value?.as_array()?;
+    arr.iter()
+        .map(|item| item.as_str().map(str::to_owned))
+        .collect()
 }
 
 fn io_stage_error(error: std::io::Error) -> StageError {

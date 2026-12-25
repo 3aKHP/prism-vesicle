@@ -2459,6 +2459,7 @@ dependencies = [
  "rustls",
  "serde",
  "serde_json",
+ "sha2",
  "tempfile",
  "url",
 ]
@@ -2607,6 +2608,7 @@ dependencies = [
  "tempfile",
  "vesicle-agent-loop",
  "vesicle-compact",
+ "vesicle-config",
  "vesicle-harness",
  "vesicle-permissions",
  "vesicle-session",

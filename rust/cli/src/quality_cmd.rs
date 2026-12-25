@@ -4,7 +4,8 @@ use std::{
     ffi::OsString,
     fs,
     io::Write,
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
+    process::Command,
 };
 
 use serde_json::{Value, json};
@@ -39,7 +40,7 @@ pub fn run(args: &[OsString]) -> Result<Value, SessionError> {
 }
 
 fn run_check(args: &[OsString]) -> Result<Value, SessionError> {
-    let mut engine = "runtime".to_owned();
+    let mut engine: Option<String> = None;
     let mut mode_override: Option<QualityMode> = None;
     let mut file_path: Option<PathBuf> = None;
     let mut text: Option<String> = None;
@@ -48,14 +49,24 @@ fn run_check(args: &[OsString]) -> Result<Value, SessionError> {
     let mut iter = args.iter();
     while let Some(arg) = iter.next() {
         match arg.to_str() {
-            Some("--engine") => engine = next_str(&mut iter, "--engine")?,
+            Some("--engine") => {
+                set_once(&mut engine, next_str(&mut iter, "--engine")?, "--engine")?
+            }
             Some("--mode") => {
                 let raw = next_str(&mut iter, "--mode")?;
-                mode_override = Some(parse_mode(&raw)?);
+                set_once(&mut mode_override, parse_mode(&raw)?, "--mode")?;
             }
-            Some("--file") => file_path = Some(PathBuf::from(next_str(&mut iter, "--file")?)),
-            Some("--text") => text = Some(next_str(&mut iter, "--text")?),
-            Some("--project") => project = Some(PathBuf::from(next_str(&mut iter, "--project")?)),
+            Some("--file") => set_once(
+                &mut file_path,
+                PathBuf::from(next_str(&mut iter, "--file")?),
+                "--file",
+            )?,
+            Some("--text") => set_once(&mut text, next_str(&mut iter, "--text")?, "--text")?,
+            Some("--project") => set_once(
+                &mut project,
+                PathBuf::from(next_str(&mut iter, "--project")?),
+                "--project",
+            )?,
             _ => {
                 return Err(err(
                     "quality.invalid_arguments",
@@ -65,6 +76,7 @@ fn run_check(args: &[OsString]) -> Result<Value, SessionError> {
         }
     }
 
+    let engine = engine.unwrap_or_else(|| "runtime".into());
     let content = match (file_path, text) {
         (Some(path), None) => fs::read_to_string(&path).map_err(|e| {
             err(
@@ -121,15 +133,42 @@ fn run_benchmark(args: &[OsString]) -> Result<Value, SessionError> {
     let mut iter = args.iter();
     while let Some(arg) = iter.next() {
         match arg.to_str() {
-            Some("--allow-live") => allow_live = true,
-            Some("--plan") => plan_path = Some(PathBuf::from(next_str(&mut iter, "--plan")?)),
-            Some("--corpus") => corpus_path = Some(PathBuf::from(next_str(&mut iter, "--corpus")?)),
-            Some("--output") => output_path = Some(PathBuf::from(next_str(&mut iter, "--output")?)),
-            Some("--report") => report_path = Some(PathBuf::from(next_str(&mut iter, "--report")?)),
-            Some("--fixture-responses") => {
-                fixture_path = Some(PathBuf::from(next_str(&mut iter, "--fixture-responses")?));
+            Some("--allow-live") => {
+                if allow_live {
+                    return Err(err("quality.duplicate_flag", "Duplicate --allow-live."));
+                }
+                allow_live = true;
             }
-            Some("--project") => project = Some(PathBuf::from(next_str(&mut iter, "--project")?)),
+            Some("--plan") => set_once(
+                &mut plan_path,
+                PathBuf::from(next_str(&mut iter, "--plan")?),
+                "--plan",
+            )?,
+            Some("--corpus") => set_once(
+                &mut corpus_path,
+                PathBuf::from(next_str(&mut iter, "--corpus")?),
+                "--corpus",
+            )?,
+            Some("--output") => set_once(
+                &mut output_path,
+                PathBuf::from(next_str(&mut iter, "--output")?),
+                "--output",
+            )?,
+            Some("--report") => set_once(
+                &mut report_path,
+                PathBuf::from(next_str(&mut iter, "--report")?),
+                "--report",
+            )?,
+            Some("--fixture-responses") => set_once(
+                &mut fixture_path,
+                PathBuf::from(next_str(&mut iter, "--fixture-responses")?),
+                "--fixture-responses",
+            )?,
+            Some("--project") => set_once(
+                &mut project,
+                PathBuf::from(next_str(&mut iter, "--project")?),
+                "--project",
+            )?,
             _ => {
                 return Err(err(
                     "quality.invalid_arguments",
@@ -155,10 +194,13 @@ fn run_benchmark(args: &[OsString]) -> Result<Value, SessionError> {
         report_path.ok_or_else(|| err("quality.missing_flag", "Missing --report."))?;
 
     let cwd = env::current_dir().map_err(|e| err("quality.io_error", e.to_string()))?;
-    let abs_corpus = absolutize(&cwd, &corpus_path);
-    let abs_output = absolutize(&cwd, &output_path);
-    let abs_report = absolutize(&cwd, &report_path);
-    if abs_corpus == abs_output || abs_corpus == abs_report || abs_output == abs_report {
+    let abs_corpus = normalize_path(&cwd, &corpus_path);
+    let abs_output = normalize_path(&cwd, &output_path);
+    let abs_report = normalize_path(&cwd, &report_path);
+    let cmp_corpus = comparable_path_key(&abs_corpus);
+    let cmp_output = comparable_path_key(&abs_output);
+    let cmp_report = comparable_path_key(&abs_report);
+    if cmp_corpus == cmp_output || cmp_corpus == cmp_report || cmp_output == cmp_report {
         return Err(err(
             "quality.distinct_paths_required",
             "Corpus, append-only output, and report paths must be distinct.",
@@ -231,6 +273,7 @@ fn run_benchmark(args: &[OsString]) -> Result<Value, SessionError> {
         })
         .collect();
 
+    let commit = resolve_git_commit(&project_dir, &cwd)?;
     let corpus_sha256 = sha256_hex(corpus_source.as_bytes());
     let run_result = run_quality_benchmark(RunQualityBenchmarkOptions {
         allow_live,
@@ -239,7 +282,7 @@ fn run_benchmark(args: &[OsString]) -> Result<Value, SessionError> {
         cases: &cases,
         models,
         identity: QualityBenchmarkIdentity {
-            vesicle_commit: "0000000000000000000000000000000000000000",
+            vesicle_commit: &commit,
             corpus_sha256: &corpus_sha256,
             runtime: &runtime,
         },
@@ -295,6 +338,32 @@ fn resolve_project(explicit: Option<PathBuf>) -> Result<PathBuf, SessionError> {
     }
 }
 
+fn resolve_git_commit(project: &Path, cwd: &Path) -> Result<String, SessionError> {
+    for dir in [project, cwd] {
+        let Ok(output) = Command::new("git")
+            .args(["rev-parse", "HEAD"])
+            .current_dir(dir)
+            .output()
+        else {
+            continue;
+        };
+        if output.status.success() {
+            let commit = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+            if commit.len() == 40
+                && commit
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            {
+                return Ok(commit);
+            }
+        }
+    }
+    Err(err(
+        "quality.commit_unavailable",
+        "Cannot resolve the current Vesicle commit for benchmark identity.",
+    ))
+}
+
 fn parse_mode(raw: &str) -> Result<QualityMode, SessionError> {
     match raw {
         "off" => Ok(QualityMode::Off),
@@ -307,6 +376,14 @@ fn parse_mode(raw: &str) -> Result<QualityMode, SessionError> {
             format!("Unsupported quality mode: {raw}."),
         )),
     }
+}
+
+fn set_once<T>(slot: &mut Option<T>, value: T, flag: &str) -> Result<(), SessionError> {
+    if slot.is_some() {
+        return Err(err("quality.duplicate_flag", format!("Duplicate {flag}.")));
+    }
+    *slot = Some(value);
+    Ok(())
 }
 
 fn next_str(iter: &mut std::slice::Iter<'_, OsString>, flag: &str) -> Result<String, SessionError> {
@@ -322,11 +399,59 @@ fn next_str(iter: &mut std::slice::Iter<'_, OsString>, flag: &str) -> Result<Str
         })
 }
 
-fn absolutize(cwd: &Path, path: &Path) -> PathBuf {
-    if path.is_absolute() {
+/// Absolutize, lexically collapse `.` and `..`, and canonicalize the deepest
+/// existing ancestor so equivalent paths (e.g. `a/../out.jsonl` and `out.jsonl`)
+/// normalize identically even before the target file exists.
+fn normalize_path(cwd: &Path, path: &Path) -> PathBuf {
+    let absolute = if path.is_absolute() {
         path.to_path_buf()
     } else {
         cwd.join(path)
+    };
+    let collapsed = collapse_lexical(&absolute);
+    if let Ok(canon) = fs::canonicalize(&collapsed) {
+        return canon;
+    }
+    let mut existing = collapsed.clone();
+    let mut tail = Vec::new();
+    while !existing.exists() {
+        let Some(name) = existing.file_name().map(OsString::from) else {
+            return collapsed;
+        };
+        tail.push(name);
+        if !existing.pop() {
+            return collapsed;
+        }
+    }
+    let mut resolved = fs::canonicalize(&existing).unwrap_or(existing);
+    for segment in tail.into_iter().rev() {
+        resolved.push(segment);
+    }
+    resolved
+}
+
+fn collapse_lexical(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !out.pop() {
+                    out.push(component.as_os_str());
+                }
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+fn comparable_path_key(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    if cfg!(windows) {
+        raw.replace('\\', "/").to_ascii_lowercase()
+    } else {
+        raw.into_owned()
     }
 }
 

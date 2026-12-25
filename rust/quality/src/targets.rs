@@ -1,6 +1,7 @@
 use std::{collections::BTreeSet, io::Read, path::Path};
 
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use vesicle_tools::{
     guarded_fs::{Directory, Kind, valid_native_component},
     roots::{MODEL_WRITABLE_ROOTS, is_scratch_project_path},
@@ -9,7 +10,6 @@ use vesicle_tools::{
 use crate::types::{
     DurableQualityArtifactTarget, QualityArtifactOperation, QualityArtifactReadResult,
     QualityArtifactTarget, QualityCandidateType, QualityTargetWarningReason, is_sha256_hex,
-    sha256_hex,
 };
 
 pub const MAX_QUALITY_ARTIFACT_BYTES: usize = 1024 * 1024;
@@ -209,40 +209,109 @@ fn read_writable_project_text(root_dir: &Path, requested: &str) -> Result<PostIm
         _ => return Err("unreadable"),
     }
     let mut file = dir.read_regular(name).map_err(|_| "unreadable")?;
-    let mut bytes = Vec::new();
-    // Read up to MAX + 1 bytes so oversize files are detected without unbounded allocation.
-    let limit = (MAX_QUALITY_ARTIFACT_BYTES + 1) as u64;
-    let total_meta_bytes = file.metadata().ok().map(|m| m.len());
-    (&mut file)
-        .take(limit)
-        .read_to_end(&mut bytes)
-        .map_err(|_| "unreadable")?;
-    if bytes.len() > MAX_QUALITY_ARTIFACT_BYTES {
-        // Compute exact hash only for readable files within limit; oversize files
-        // still preserve their actual size so the caller classifies them as oversize.
-        let reported_bytes = total_meta_bytes
-            .and_then(|m| usize::try_from(m).ok())
-            .unwrap_or(bytes.len())
-            .max(bytes.len());
+    let mut hasher = Sha256::new();
+    let mut buffered = Vec::new();
+    let mut oversize = false;
+    let mut total_bytes: usize = 0;
+    let mut utf8_carry = [0u8; 4];
+    let mut utf8_carry_len = 0usize;
+    let mut chunk = [0u8; 64 * 1024];
+
+    loop {
+        let read = file.read(&mut chunk).map_err(|_| "unreadable")?;
+        if read == 0 {
+            break;
+        }
+        let slice = &chunk[..read];
+        if slice.contains(&0) {
+            return Err("non_utf8");
+        }
+        validate_utf8_chunk(&mut utf8_carry, &mut utf8_carry_len, slice)?;
+        hasher.update(slice);
+        total_bytes = total_bytes.checked_add(read).ok_or("unreadable")?;
+        if !oversize {
+            if total_bytes > MAX_QUALITY_ARTIFACT_BYTES {
+                oversize = true;
+                buffered = Vec::new();
+            } else {
+                buffered.extend_from_slice(slice);
+            }
+        }
+    }
+    if utf8_carry_len != 0 {
+        return Err("non_utf8");
+    }
+
+    let sha256: String = hasher
+        .finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+
+    if oversize {
         return Ok(PostImage {
             path: logical,
             content: String::new(),
-            bytes: reported_bytes,
-            sha256: sha256_hex(&bytes),
+            bytes: total_bytes,
+            sha256,
         });
     }
-    if bytes.contains(&0) {
-        return Err("non_utf8");
-    }
-    let content = String::from_utf8(bytes).map_err(|_| "non_utf8")?;
-    let sha256 = sha256_hex(content.as_bytes());
-    let len = content.len();
+    let content = String::from_utf8(buffered).map_err(|_| "non_utf8")?;
     Ok(PostImage {
         path: logical,
         content,
-        bytes: len,
+        bytes: total_bytes,
         sha256,
     })
+}
+
+fn validate_utf8_chunk(
+    carry: &mut [u8; 4],
+    carry_len: &mut usize,
+    mut slice: &[u8],
+) -> Result<(), &'static str> {
+    if *carry_len > 0 {
+        let take = (4 - *carry_len).min(slice.len());
+        carry[*carry_len..*carry_len + take].copy_from_slice(&slice[..take]);
+        let combined_len = *carry_len + take;
+        match std::str::from_utf8(&carry[..combined_len]) {
+            Ok(_) => {
+                *carry_len = 0;
+                slice = &slice[take..];
+            }
+            Err(error) => {
+                let valid = error.valid_up_to();
+                if valid > 0 {
+                    // Valid bytes consumed across the boundary; advance `slice` by however
+                    // many bytes came from `slice`, leaving the rest for the main loop.
+                    let consumed_from_slice = valid.saturating_sub(*carry_len);
+                    *carry_len = 0;
+                    slice = &slice[consumed_from_slice..];
+                } else if error.error_len().is_some() {
+                    return Err("non_utf8");
+                } else {
+                    // Still incomplete multi-byte character across tiny chunk.
+                    *carry_len = combined_len;
+                    return Ok(());
+                }
+            }
+        }
+    }
+
+    if !slice.is_empty()
+        && let Err(error) = std::str::from_utf8(slice)
+    {
+        if error.error_len().is_some() {
+            return Err("non_utf8");
+        }
+        let rem = &slice[error.valid_up_to()..];
+        if rem.len() > 3 {
+            return Err("non_utf8");
+        }
+        carry[..rem.len()].copy_from_slice(rem);
+        *carry_len = rem.len();
+    }
+    Ok(())
 }
 
 fn normalize_writable_path(requested: &str) -> Result<String, &'static str> {
