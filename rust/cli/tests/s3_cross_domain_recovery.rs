@@ -291,6 +291,14 @@ fn spawn_mcp_image_server() -> (LoopbackServer, Arc<AtomicUsize>) {
     (server, calls)
 }
 
+fn disabled_mcp_config() -> McpConfig {
+    McpConfig {
+        path: "disabled-mcp.yaml".to_owned(),
+        enabled: false,
+        servers: Vec::new(),
+    }
+}
+
 fn mcp_config_for(url: &str) -> McpConfig {
     McpConfig {
         path: "mock-mcp.yaml".to_owned(),
@@ -943,7 +951,7 @@ fn subagent_permission_broker_relay_and_background_inbox_isolation() {
         user_config_dir: user_cfg.path().to_path_buf(),
         bundle_dir: Some(repo_root()),
         engine: "etl".to_owned(),
-        mcp_config_override: None,
+        mcp_config_override: Some(disabled_mcp_config()),
         mcp_session_id_for_persistence: None,
         max_concurrent_subagents: None,
     })
@@ -1160,7 +1168,7 @@ fn subagent_permission_broker_relay_and_background_inbox_isolation() {
         user_config_dir: user_cfg.path().to_path_buf(),
         bundle_dir: Some(repo_root()),
         engine: "etl".to_owned(),
-        mcp_config_override: None,
+        mcp_config_override: Some(disabled_mcp_config()),
         mcp_session_id_for_persistence: None,
         max_concurrent_subagents: None,
     })
@@ -1269,7 +1277,7 @@ fn active_skill_mount_compaction_reattach_and_remote_compact() {
         user_config_dir: user_cfg.path().to_path_buf(),
         bundle_dir: Some(repo_root()),
         engine: "etl".to_owned(),
-        mcp_config_override: None,
+        mcp_config_override: Some(disabled_mcp_config()),
         mcp_session_id_for_persistence: None,
         max_concurrent_subagents: None,
     })
@@ -1393,8 +1401,9 @@ fn active_skill_mount_compaction_reattach_and_remote_compact() {
         .unwrap();
     assert!(matches!(turn2.result, RunPromptResult::Complete { .. }));
 
-    // Turn 3: trigger pre-turn automatic compaction (soft trigger well below the
-    // real ~27k ETL prompt + history, hard ceiling safely above it).
+    // Turn 3: trigger pre-turn automatic compaction deterministically
+    // (`soft_trigger = 0.05 * 128_000 = 6_400`, well below the real ETL prompt +
+    // Turn 2 draft; `hard_ceiling = 124_000`, well above it).
     let turn3 = host
         .run_turn(HostTurnOptions {
             session_id: Some("skill-compact-session".to_owned()),
@@ -1408,7 +1417,7 @@ fn active_skill_mount_compaction_reattach_and_remote_compact() {
                 max_output_tokens: Some(4_000.0),
                 auto_compact: Some(AutoCompactLimits {
                     enabled: Some(true),
-                    threshold: Some(0.15),
+                    threshold: Some(0.05),
                     reserve_output_tokens: Some(4_000.0),
                 }),
             }),
@@ -1473,7 +1482,7 @@ fn quality_recovery_live_benchmark_stage_zero_tools_and_live_title() {
             user_config_dir: user_cfg.path().to_path_buf(),
             bundle_dir: Some(repo_root()),
             engine: "runtime".to_owned(),
-            mcp_config_override: None,
+            mcp_config_override: Some(disabled_mcp_config()),
             mcp_session_id_for_persistence: None,
             max_concurrent_subagents: None,
         })
@@ -1493,7 +1502,7 @@ fn quality_recovery_live_benchmark_stage_zero_tools_and_live_title() {
             user_config_dir: user_cfg.path().to_path_buf(),
             bundle_dir: Some(repo_root()),
             engine: "runtime".to_owned(),
-            mcp_config_override: None,
+            mcp_config_override: Some(disabled_mcp_config()),
             mcp_session_id_for_persistence: None,
             max_concurrent_subagents: None,
         })
@@ -2144,7 +2153,7 @@ fn agent_path_ownership_guard_conflicts_and_releases_on_failed_mutation() {
         user_config_dir: user_cfg.path().to_path_buf(),
         bundle_dir: Some(repo_root()),
         engine: "etl".to_owned(),
-        mcp_config_override: None,
+        mcp_config_override: Some(disabled_mcp_config()),
         mcp_session_id_for_persistence: None,
         max_concurrent_subagents: None,
     })
