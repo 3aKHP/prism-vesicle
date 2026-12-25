@@ -9,6 +9,7 @@ mod paths;
 mod project_preferences;
 mod providers;
 mod proxy;
+mod quality;
 mod source;
 mod validate;
 mod views;
@@ -29,6 +30,14 @@ pub use mutations::{
 pub use paths::user_directory;
 pub use providers::{ProviderConfig, ProviderModel, ProviderProfile, ProviderRegistry};
 pub use proxy::provider_proxy_diagnostic;
+pub use quality::{
+    DEFAULT_EXPERIMENTAL_QUALITY_TIMEOUT_MS, ExperimentalQualityMode, ExperimentalQualitySettings,
+    ExperimentalQualitySettingsInput, MAX_EXPERIMENTAL_QUALITY_TIMEOUT_MS,
+    MIN_EXPERIMENTAL_QUALITY_TIMEOUT_MS, ProviderIdentityInput, load_experimental_quality_settings,
+    parse_experimental_quality_settings, quality_settings_path,
+    render_experimental_quality_settings, resolved_profile_identity,
+    write_experimental_quality_settings,
+};
 pub use validate::{ValidationReport, validate_configuration};
 pub use views::{ConfigView, show_config};
 

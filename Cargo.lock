@@ -2430,8 +2430,10 @@ dependencies = [
  "vesicle-permissions",
  "vesicle-process",
  "vesicle-providers",
+ "vesicle-quality",
  "vesicle-session",
  "vesicle-skills",
+ "vesicle-stage",
  "vesicle-subagents",
  "vesicle-tools",
  "vesicle-validators",
@@ -2457,6 +2459,7 @@ dependencies = [
  "rustls",
  "serde",
  "serde_json",
+ "sha2",
  "tempfile",
  "url",
 ]
@@ -2592,6 +2595,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "vesicle-quality"
+version = "2.0.0-dev.1"
+dependencies = [
+ "chrono",
+ "icu_normalizer",
+ "regex-syntax",
+ "regress",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "vesicle-agent-loop",
+ "vesicle-compact",
+ "vesicle-config",
+ "vesicle-harness",
+ "vesicle-permissions",
+ "vesicle-session",
+ "vesicle-tools",
+]
+
+[[package]]
 name = "vesicle-session"
 version = "2.0.0-dev.1"
 dependencies = [
@@ -2626,6 +2650,22 @@ dependencies = [
  "vesicle-process",
  "vesicle-session",
  "vesicle-tools",
+]
+
+[[package]]
+name = "vesicle-stage"
+version = "2.0.0-dev.1"
+dependencies = [
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "vesicle-harness",
+ "vesicle-instructions",
+ "vesicle-permissions",
+ "vesicle-session",
+ "vesicle-tools",
+ "vesicle-validators",
 ]
 
 [[package]]

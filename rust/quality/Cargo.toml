@@ -1,0 +1,29 @@
+[package]
+name = "vesicle-quality"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+chrono.workspace = true
+icu_normalizer.workspace = true
+regex-syntax.workspace = true
+regress.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+vesicle-agent-loop = { path = "../agent-loop" }
+vesicle-compact = { path = "../compact" }
+vesicle-config = { path = "../config" }
+vesicle-harness = { path = "../harness" }
+vesicle-permissions = { path = "../permissions" }
+vesicle-session = { path = "../session" }
+vesicle-tools = { path = "../tools" }
+
+[dev-dependencies]
+tempfile.workspace = true
