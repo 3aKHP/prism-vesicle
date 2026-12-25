@@ -971,7 +971,7 @@ async fn publication_cancel_skips_commit_compact_malformed_items_rejected_and_v2
                     "version": 1,
                     "profile": "openai-public",
                     "responseId": "resp_search_1",
-                    "output": [
+                    "outputItems": [
                         { "type": "web_search_call", "id": "ws_1", "status": "completed", "action": { "type": "search", "query": "prism" } },
                         { "type": "message", "role": "assistant", "content": [{ "type": "output_text", "text": "Grounded answer text." }] }
                     ]
@@ -999,6 +999,14 @@ async fn publication_cancel_skips_commit_compact_malformed_items_rejected_and_v2
     assert_eq!(compacted.variant, ResponsesCompactVariant::InlineV2);
 
     let captured = server.captured();
+    let v1_req = captured[captured.len() - 2].json_body();
+    let v1_input = v1_req["input"].as_array().unwrap();
+    assert!(
+        v1_input
+            .iter()
+            .any(|item| item["type"].as_str() == Some("web_search_call")),
+        "standalone /responses/compact probe must retain native web_search_call item: {v1_input:?}"
+    );
     let v2_req = captured.last().unwrap().json_body();
     let input = v2_req["input"].as_array().unwrap();
     assert!(

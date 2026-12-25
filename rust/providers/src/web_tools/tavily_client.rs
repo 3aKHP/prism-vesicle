@@ -4,9 +4,13 @@
 //! Per `docs/dev/PROVIDERS.md`, Tavily web tools do NOT use the provider transport
 //! and do NOT inherit `VESICLE_PROVIDER_PROXY`.
 
-use std::{collections::HashMap, env, time::Duration};
+use std::{
+    collections::HashMap,
+    env,
+    time::{Duration, SystemTime},
+};
 
-use chrono::{SecondsFormat, Utc};
+use chrono::{DateTime, SecondsFormat, Utc};
 use reqwest::{
     Client, Method, Response,
     header::{AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderValue},
@@ -213,7 +217,7 @@ pub(crate) fn truncate_chars(value: &str, max: usize) -> String {
 }
 
 pub(crate) fn now_iso_timestamp() -> String {
-    Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true)
+    DateTime::<Utc>::from(SystemTime::now()).to_rfc3339_opts(SecondsFormat::Millis, true)
 }
 
 pub(crate) fn percent_encode_path_segment(input: &str) -> String {
