@@ -1,0 +1,28 @@
+[package]
+name = "vesicle-subagents"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "sync"] }
+vesicle-agent-loop = { path = "../agent-loop" }
+vesicle-attachments = { path = "../attachments" }
+vesicle-checkpoints = { path = "../checkpoints" }
+vesicle-compact = { path = "../compact" }
+vesicle-harness = { path = "../harness" }
+vesicle-instructions = { path = "../instructions" }
+vesicle-permissions = { path = "../permissions" }
+vesicle-session = { path = "../session" }
+vesicle-tools = { path = "../tools" }
+
+[dev-dependencies]
+tempfile.workspace = true
