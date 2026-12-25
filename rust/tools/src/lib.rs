@@ -40,6 +40,20 @@ pub struct ToolExecutionResult {
     pub process_event: Option<Value>,
     #[serde(default, rename = "webEvent", skip_serializing_if = "Option::is_none")]
     pub web_event: Option<Value>,
+    #[serde(default, rename = "mcpEvent", skip_serializing_if = "Option::is_none")]
+    pub mcp_event: Option<Value>,
+    #[serde(
+        default,
+        rename = "skillEvent",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub skill_event: Option<Value>,
+    #[serde(
+        default,
+        rename = "agentEvent",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub agent_event: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub images: Option<Vec<Value>>,
 }
@@ -52,6 +66,9 @@ impl ToolExecutionResult {
             file_event: None,
             process_event: None,
             web_event: None,
+            mcp_event: None,
+            skill_event: None,
+            agent_event: None,
             images: None,
         }
     }
@@ -66,6 +83,9 @@ impl ToolExecutionResult {
             file_event: Some(fields),
             process_event: None,
             web_event: None,
+            mcp_event: None,
+            skill_event: None,
+            agent_event: None,
             images: None,
         }
     }

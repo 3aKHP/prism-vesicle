@@ -2,9 +2,9 @@ use serde_json::{Value, json};
 use vesicle_compact::{
     AutoCompactBlockedError, AutomaticCompactionOptions, AutomaticCompactionOutcome,
     BudgetCheckResult, BudgetInputs, Cancellation, CompactPhase, CompactSession, CompactionBackend,
-    CompactionObservation, GenerationDefaults, ModelLimits, append_compact_blocked,
-    estimate_request_tokens, evaluate_budget_check, has_pending_interaction,
-    run_automatic_compaction, run_mid_turn_compaction,
+    CompactionObservation, GenerationDefaults, ModelLimits, SkillContextLoss,
+    append_compact_blocked, estimate_request_tokens, evaluate_budget_check,
+    has_pending_interaction, run_automatic_compaction, run_mid_turn_compaction,
 };
 use vesicle_session::{SnapshotOptions, load_session_snapshot};
 
@@ -14,12 +14,16 @@ use crate::{
     types::LoopResult,
 };
 
+pub type SkillReattachFn<'a> =
+    &'a mut dyn FnMut(&str, &[Value]) -> (Vec<Value>, Vec<SkillContextLoss>);
+
 pub struct AutoCompactOptions<'a> {
     pub limits: ModelLimits,
     pub generation: Option<GenerationDefaults>,
     pub turn_max_tokens: Option<f64>,
     pub backend: CompactionBackend<'a>,
     pub cancellation: Cancellation<'a>,
+    pub skill_reattach: Option<SkillReattachFn<'a>>,
 }
 
 impl AutoCompactOptions<'_> {
@@ -183,13 +187,24 @@ impl AgentLoop<'_> {
             cancellation: options.cancellation,
         };
         let budget = options.budget(estimate(messages), turn.compaction_observation);
+        let (reattach, lost_skills) = if let Some(provider) = options.skill_reattach.as_deref_mut()
+        {
+            let snapshot =
+                load_session_snapshot(self.options.root, &turn.id, SnapshotOptions::default())?;
+            let records = snapshot["records"]
+                .as_array()
+                .map_or(&[][..], Vec::as_slice);
+            provider(&turn.id, records)
+        } else {
+            (Vec::new(), Vec::new())
+        };
         let check = AutomaticCompactionOptions {
             expected_head: turn.expected_head(),
             budget,
             phase,
             only_hard_ceiling,
-            reattach: &[],
-            lost_skills: &[],
+            reattach: &reattach,
+            lost_skills: &lost_skills,
             estimate_replacement_tokens: &estimate_replacement_tokens,
         };
         let mut on_event = |event| (self.on_event)(AgentLoopEvent::from(event));

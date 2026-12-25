@@ -12,7 +12,7 @@ pub mod provider;
 mod regenerate;
 pub mod types;
 
-pub use compaction::AutoCompactOptions;
+pub use compaction::{AutoCompactOptions, SkillReattachFn};
 pub use continuations::validate_durable_permission_request;
 pub use events::AgentLoopEvent;
 pub use loop_runner::{MAX_CONSECUTIVE_FAILED_TOOLS, MAX_TOOL_ITERATIONS};

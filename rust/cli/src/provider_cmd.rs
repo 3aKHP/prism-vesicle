@@ -3,38 +3,43 @@
 use std::{
     collections::HashMap,
     ffi::{OsStr, OsString},
-    path::Path,
+    fs,
+    path::{Path, PathBuf},
     str::FromStr,
 };
 
+use serde::Deserialize;
 use serde_json::{Value, json};
 use vesicle_agent_loop::{
-    AgentLoop, AgentLoopEvent, LoopOptions,
-    executor::{
-        GuardedFsToolExecutor, ToolExecutionContext, ToolExecutor, filesystem_tool_definitions,
-    },
-    interactions::{ENGINE_IDS, interaction_tool_definitions},
+    interactions::ENGINE_IDS,
     provider::{MessageRole, ModelRef, ToolCall, VesicleMessage},
 };
-use vesicle_compact::GenerationDefaults;
+use vesicle_compact::{GenerationDefaults, ModelLimits};
 use vesicle_config::{Dotenv, ProviderRegistry, user_directory};
 use vesicle_harness::{AssetStack, bundled_root, load_selection};
 use vesicle_permissions::PermissionRuntimeOptions;
 use vesicle_providers::{
     AuthMethod, DiscoveryRequest, ProviderAdapterConfig, ProviderProtocol, ProviderRequest,
-    ReasoningTier, WebSearchSurfaceOptions, WebToolExecutionOptions, create_core_provider_adapter,
-    discover_models, execute_web_tool, filter_tavily_tools, is_tavily_tool_name,
-    load_provider_proxy_policy_from_dotenv, load_tavily_api_key_from_dotenv, merge_generation,
-    protocol_admits_builtin_web_search,
+    ReasoningTier, WebToolExecutionOptions, create_core_provider_adapter, discover_models,
+    execute_web_tool, is_tavily_tool_name, load_provider_proxy_policy_from_dotenv,
+    load_tavily_api_key_from_dotenv, merge_generation, protocol_admits_builtin_web_search,
 };
 use vesicle_session::SessionError;
-use vesicle_tools::ToolExecutionResult;
+
+use crate::host_runtime::{HostRuntime, HostRuntimeOptions, HostTurnOptions};
 
 pub(super) const USAGE: &str = "\
 Usage: vesicle-rust-dev provider discover [PROVIDER]
        vesicle-rust-dev provider complete --prompt TEXT [--provider ID] [--model ID] [--system TEXT] [--stream] [--reasoning-tier TIER] [--web-search] [--max-tokens N] [--temperature F]
-       vesicle-rust-dev provider run PROJECT --engine ENGINE --prompt TEXT [--provider ID] [--model ID] [--session ID] [--stream] [--reasoning-tier TIER] [--web-search] [--permission-mode MANUAL|INERTIA|MOMENTUM|YOLO]
+       vesicle-rust-dev provider run PROJECT --engine ENGINE --prompt TEXT [--provider ID] [--model ID] [--session ID] [--stream] [--reasoning-tier TIER] [--web-search] [--permission-mode MANUAL|INERTIA|MOMENTUM|YOLO] [--shell-exec] [--dangerously-skip-permissions] [--quality-guard] [--auto-title] [--tavily-base-url URL] [--auto-compact-json FILE]
        vesicle-rust-dev provider web-tool TOOL --args-json JSON [--base-url URL]\n";
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AutoCompactFile {
+    limits: ModelLimits,
+    generation: Option<GenerationDefaults>,
+}
 
 pub(super) fn run(args: &[OsString]) -> Result<Value, SessionError> {
     let mut iter = args.iter().map(OsString::as_os_str);
@@ -193,13 +198,28 @@ fn run_loop<'a>(mut args: impl Iterator<Item = &'a OsStr>) -> Result<Value, Sess
     let mut flags = HashMap::new();
     let mut stream = false;
     let mut web_search = false;
+    let mut shell_exec = false;
+    let mut dangerously_skip_permissions = false;
+    let mut enable_quality_guard = false;
+    let mut enable_auto_title = false;
     while let Some(arg) = args.next() {
         let flag = arg.to_str().ok_or_else(usage)?;
         match flag {
             "--stream" => stream = true,
             "--web-search" => web_search = true,
-            "--engine" | "--prompt" | "--provider" | "--model" | "--session"
-            | "--reasoning-tier" | "--permission-mode" => {
+            "--shell-exec" => shell_exec = true,
+            "--dangerously-skip-permissions" => dangerously_skip_permissions = true,
+            "--quality-guard" => enable_quality_guard = true,
+            "--auto-title" => enable_auto_title = true,
+            "--engine"
+            | "--prompt"
+            | "--provider"
+            | "--model"
+            | "--session"
+            | "--reasoning-tier"
+            | "--permission-mode"
+            | "--tavily-base-url"
+            | "--auto-compact-json" => {
                 let value = args.next().and_then(OsStr::to_str).ok_or_else(usage)?;
                 if flags.insert(flag, value).is_some() {
                     return Err(usage());
@@ -222,18 +242,19 @@ fn run_loop<'a>(mut args: impl Iterator<Item = &'a OsStr>) -> Result<Value, Sess
         .transpose()?;
 
     let config_dir = user_directory().map_err(|code| error(code, code))?;
-    let config_path = Path::new(&config_dir);
+    let config_path = PathBuf::from(&config_dir);
     let bundle = bundled_root().map_err(|code| error(code, code))?;
-    let selection = load_selection(root, config_path, &bundle).map_err(|code| error(code, code))?;
-    let assets = AssetStack::new(&selection, root, config_path, &bundle);
-    let (profile, system, _) =
+    let selection =
+        load_selection(root, &config_path, &bundle).map_err(|code| error(code, code))?;
+    let assets = AssetStack::new(&selection, root, &config_path, &bundle);
+    let (profile, _, _) =
         crate::prompt::load_engine_prompt(&assets, engine).map_err(SessionError::from)?;
     let engine_admits_web_search = profile
         .default_tools
         .iter()
         .any(|name| name == "web_search");
 
-    let mut adapter_config = load_adapter_config(
+    let (mut adapter_config, context_window) = load_adapter_config_with_window(
         flags.get("--provider").copied(),
         flags.get("--model").copied(),
     )?;
@@ -259,83 +280,79 @@ fn run_loop<'a>(mut args: impl Iterator<Item = &'a OsStr>) -> Result<Value, Sess
             adapter_config.default_web_search && engine_admits_web_search;
     }
     adapter_config.streaming = stream;
-    adapter_config.project_root = Some(root.to_path_buf());
-    adapter_config.session_id = flags.get("--session").copied().map(str::to_owned);
 
-    let vision_enabled = adapter_config.vision_enabled;
-    let builtin_search_enabled = adapter_config.default_web_search;
     let environment = Dotenv::load().map_err(config_error)?;
     let tavily_api_key = load_tavily_api_key_from_dotenv(&environment);
-    let model_ref = ModelRef {
-        provider: adapter_config.provider_id.clone(),
-        model: adapter_config.model.clone(),
-    };
-    let mut provider = create_core_provider_adapter(adapter_config)
-        .map_err(|err| error("provider.init_failed", err.to_string()))?;
+    let auto_compact = flags
+        .get("--auto-compact-json")
+        .copied()
+        .map(|path| {
+            let text = fs::read_to_string(path)
+                .map_err(|err| error("provider.auto_compact_read_failed", err.to_string()))?;
+            serde_json::from_str::<AutoCompactFile>(&text)
+                .map_err(|err| error("provider.auto_compact_invalid", err.to_string()))
+        })
+        .transpose()?;
 
-    let mut tools = filesystem_tool_definitions();
-    tools.retain(|tool| {
-        profile.default_tools.iter().any(|name| name == tool.name())
-            && (vision_enabled || tool.name() != "view_image")
+    let session_id = flags.get("--session").copied().map(str::to_owned);
+    let mut host = HostRuntime::new(HostRuntimeOptions {
+        project_root: root.to_path_buf(),
+        user_config_dir: config_path,
+        bundle_dir: Some(bundle),
+        engine: engine.to_owned(),
+        mcp_config_override: None,
+        mcp_session_id_for_persistence: session_id.clone(),
+        max_concurrent_subagents: None,
+    })?;
+
+    let permission = PermissionRuntimeOptions {
+        shell_exec_enabled: shell_exec,
+        dangerously_skip_permissions,
+        ..PermissionRuntimeOptions::default()
+    };
+    let turn_result = host.run_turn(HostTurnOptions {
+        session_id,
+        prompt: prompt.to_owned(),
+        adapter_config,
+        permission,
+        permission_mode_override,
+        context_window,
+        auto_compact_limits: auto_compact.as_ref().map(|cfg| cfg.limits),
+        auto_compact_generation: auto_compact.and_then(|cfg| cfg.generation),
+        tavily_api_key,
+        tavily_base_url: flags.get("--tavily-base-url").copied().map(str::to_owned),
+        enable_quality_guard,
+        enable_auto_title,
     });
-    tools.extend(filter_tavily_tools(
-        engine,
-        &profile.default_tools,
-        WebSearchSurfaceOptions {
-            builtin_search_enabled,
-            tavily_configured: tavily_api_key.is_some(),
-        },
-    ));
-    tools.extend(
-        interaction_tool_definitions()
-            .into_iter()
-            .filter(|tool| match tool.name() {
-                "request_confirmation" => !profile.stop_gates.is_empty(),
-                _ => engine != "stage",
-            }),
-    );
+    host.close();
 
-    let mut web_executor = tavily_api_key.map(TavilyToolExecutor::new).transpose()?;
-    let executor = GuardedFsToolExecutor::new(
-        &assets,
-        web_executor
-            .as_mut()
-            .map(|exec| exec as &mut dyn ToolExecutor),
-    );
-    let mut events: Vec<AgentLoopEvent> = Vec::new();
-    let mut on_event = |event: AgentLoopEvent| events.push(event);
-    let mut agent_loop = AgentLoop {
-        options: LoopOptions {
-            root,
-            engine,
-            stop_gates: &profile.stop_gates,
-            validators: &profile.validators,
-            user_config: config_path,
-            model: model_ref,
-            system: vec![system],
-            system_suffix: Vec::new(),
-            skill_catalog_snapshot: None,
-            tools,
-            permission: PermissionRuntimeOptions::default(),
-            permission_mode_override,
-            harness: Some(&selection.identity),
-        },
-        provider: &mut provider,
-        prompt_cache: Default::default(),
-        auto_compact: None,
-        executor,
-        shell_resolver: None,
-        on_event: &mut on_event,
-    };
-
-    let result = agent_loop.run_prompt(flags.get("--session").copied(), prompt)?;
-    Ok(json!({ "result": result, "events": events }))
+    let outcome = turn_result?;
+    let mut response = json!({
+        "sessionId": outcome.session_id,
+        "result": outcome.result,
+        "events": outcome.events,
+        "toolNames": outcome.tool_names,
+    });
+    if let Some(quality) = outcome.quality_outcome {
+        response["qualityOutcome"] = json!(quality);
+    }
+    if let Some(title) = outcome.title_outcome {
+        response["titleOutcome"] = json!(title);
+    }
+    Ok(response)
 }
 
 fn load_adapter_config(
     provider: Option<&str>,
     model: Option<&str>,
 ) -> Result<ProviderAdapterConfig, SessionError> {
+    load_adapter_config_with_window(provider, model).map(|(cfg, _)| cfg)
+}
+
+fn load_adapter_config_with_window(
+    provider: Option<&str>,
+    model: Option<&str>,
+) -> Result<(ProviderAdapterConfig, Option<f64>), SessionError> {
     let registry = ProviderRegistry::load().map_err(config_error)?;
     let selected = registry.select(provider, model).map_err(config_error)?;
     let environment = Dotenv::load().map_err(config_error)?;
@@ -354,7 +371,12 @@ fn load_adapter_config(
         load_provider_proxy_policy_from_dotenv(&environment)
             .map_err(|err| error("provider.invalid_proxy", err.to_string()))?,
     );
-    Ok(config)
+    let context_window = selected
+        .model
+        .limits
+        .as_ref()
+        .and_then(|limits| limits.context_window);
+    Ok((config, context_window))
 }
 
 fn run_web_tool<'a>(mut args: impl Iterator<Item = &'a OsStr>) -> Result<Value, SessionError> {
@@ -394,50 +416,6 @@ fn run_web_tool<'a>(mut args: impl Iterator<Item = &'a OsStr>) -> Result<Value, 
     let runtime = build_runtime()?;
     let result = runtime.block_on(execute_web_tool(&call, &options));
     serde_json::to_value(result).map_err(|err| error("provider.output_failed", err.to_string()))
-}
-
-struct TavilyToolExecutor {
-    api_key: String,
-    runtime: tokio::runtime::Runtime,
-}
-
-impl TavilyToolExecutor {
-    fn new(api_key: String) -> Result<Self, SessionError> {
-        Ok(Self {
-            api_key,
-            runtime: build_runtime()?,
-        })
-    }
-}
-
-impl ToolExecutor for TavilyToolExecutor {
-    fn execute(
-        &mut self,
-        call: &ToolCall,
-        _context: ToolExecutionContext<'_>,
-    ) -> ToolExecutionResult {
-        if !is_tavily_tool_name(&call.name) {
-            return ToolExecutionResult::failure(format!(
-                "No executor is available for {}.",
-                call.name
-            ));
-        }
-        let options = WebToolExecutionOptions {
-            api_key: Some(&self.api_key),
-            ..WebToolExecutionOptions::default()
-        };
-        let outcome = self.runtime.block_on(execute_web_tool(call, &options));
-        ToolExecutionResult {
-            ok: outcome.ok,
-            result: outcome.content,
-            file_event: None,
-            process_event: None,
-            web_event: outcome
-                .web_event
-                .and_then(|event| serde_json::to_value(event).ok()),
-            images: None,
-        }
-    }
 }
 
 fn parse_generation_override(

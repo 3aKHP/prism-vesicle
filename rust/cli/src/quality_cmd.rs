@@ -11,30 +11,37 @@ use std::{
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use vesicle_agent_loop::provider::{ProviderAdapter, VesicleRequest, VesicleResponse};
-use vesicle_config::user_directory;
+use vesicle_config::{Dotenv, ProviderRegistry, user_directory};
 use vesicle_harness::{QualityMode, bundled_root, load_selection};
+use vesicle_providers::{
+    CoreProviderAdapter, ProviderAdapterConfig, create_core_provider_adapter,
+    load_provider_proxy_policy_from_dotenv,
+};
 use vesicle_quality::{
-    QualityBenchmarkIdentity, QualityBenchmarkModel, QualityRewriteState,
+    QualityBenchmarkIdentity, QualityBenchmarkModel, QualityDecisionAction, QualityRewriteState,
     RunQualityBenchmarkOptions, evaluate_bound_quality, load_quality_runtime_from_pack,
-    parse_benchmark_corpus, parse_benchmark_plan, quality_mode_for_engine, run_quality_benchmark,
+    parse_benchmark_corpus, parse_benchmark_plan, quality_mode_for_engine, recover_pending_quality,
+    run_quality_benchmark, settle_quality_decision,
 };
 use vesicle_session::SessionError;
 
-pub const USAGE: &str = "Usage: vesicle-rust-dev quality check [--engine ID] [--mode MODE] [--file PATH | --text TEXT] [--project DIR]\n       vesicle-rust-dev quality benchmark --plan PATH --corpus PATH --output PATH --report PATH [--allow-live] [--fixture-responses PATH] [--project DIR]\n";
+pub const USAGE: &str = "Usage: vesicle-rust-dev quality check [--engine ID] [--mode MODE] [--file PATH | --text TEXT] [--project DIR]\n       vesicle-rust-dev quality benchmark --plan PATH --corpus PATH --output PATH --report PATH [--allow-live] [--fixture-responses PATH] [--project DIR]\n       vesicle-rust-dev quality recover --session ID [--project DIR]\n       vesicle-rust-dev quality settle --session ID --engine ENGINE --action accept|stop|retry [--project DIR]\n";
 
 pub fn run(args: &[OsString]) -> Result<Value, SessionError> {
     let Some((action, rest)) = args.split_first() else {
         return Err(err(
             "quality.invalid_arguments",
-            "Missing quality subcommand (check | benchmark).",
+            "Missing quality subcommand (check | benchmark | recover | settle).",
         ));
     };
     match action.to_str() {
         Some("check") => run_check(rest),
         Some("benchmark") => run_benchmark(rest),
+        Some("recover") => run_recover(rest),
+        Some("settle") => run_settle(rest),
         _ => Err(err(
             "quality.invalid_arguments",
-            "Unknown quality subcommand. Expected check or benchmark.",
+            "Unknown quality subcommand. Expected check, benchmark, recover, or settle.",
         )),
     }
 }
@@ -232,63 +239,86 @@ fn run_benchmark(args: &[OsString]) -> Result<Value, SessionError> {
         ));
     }
 
-    let Some(fixture_path) = fixture_path else {
-        return Err(err(
-            "quality.live_provider_unwired",
-            "Live HTTP provider transport for quality benchmark is wired in S3 integration; pass --fixture-responses for offline scripted runs.",
-        ));
-    };
-
-    let fixture_source = fs::read_to_string(&fixture_path).map_err(|e| {
-        err(
-            "quality.read_failed",
-            format!("Cannot read fixture responses: {e}"),
-        )
-    })?;
-    let scripted: Vec<VesicleResponse> = serde_json::from_str(&fixture_source).map_err(|e| {
-        err(
-            "quality.invalid_fixture",
-            format!("Invalid fixture responses JSON: {e}"),
-        )
-    })?;
-    let mut adapters: Vec<ScriptedAdapter> = plan
-        .models
-        .iter()
-        .map(|_| ScriptedAdapter {
-            responses: scripted.iter().cloned().collect(),
-        })
-        .collect();
-    let models: Vec<QualityBenchmarkModel<'_>> = plan
-        .models
-        .iter()
-        .zip(adapters.iter_mut())
-        .map(|(entry, adapter)| QualityBenchmarkModel {
-            provider_alias: entry.provider_alias.clone(),
-            protocol: "openai-chat-completions".into(),
-            model_id: entry.model_id.clone(),
-            provider: adapter,
-            pricing: entry.pricing.clone(),
-            temperature_supported: Some(true),
-            reasoning_tier_supported: Some(false),
-        })
-        .collect();
-
     let commit = resolve_git_commit(&project_dir, &cwd)?;
     let corpus_sha256 = sha256_hex(corpus_source.as_bytes());
-    let run_result = run_quality_benchmark(RunQualityBenchmarkOptions {
-        allow_live,
-        run_id: &plan.run_id,
-        output_path: &abs_output,
-        cases: &cases,
-        models,
-        identity: QualityBenchmarkIdentity {
-            vesicle_commit: &commit,
-            corpus_sha256: &corpus_sha256,
-            runtime: &runtime,
-        },
-        policy: &plan.policy,
-    })
-    .map_err(|e| err(e.code, e.message))?;
+    let identity = QualityBenchmarkIdentity {
+        vesicle_commit: &commit,
+        corpus_sha256: &corpus_sha256,
+        runtime: &runtime,
+    };
+
+    let run_result = if let Some(fixture_path) = fixture_path {
+        let fixture_source = fs::read_to_string(&fixture_path).map_err(|e| {
+            err(
+                "quality.read_failed",
+                format!("Cannot read fixture responses: {e}"),
+            )
+        })?;
+        let scripted: Vec<VesicleResponse> =
+            serde_json::from_str(&fixture_source).map_err(|e| {
+                err(
+                    "quality.invalid_fixture",
+                    format!("Invalid fixture responses JSON: {e}"),
+                )
+            })?;
+        let mut adapters: Vec<ScriptedAdapter> = plan
+            .models
+            .iter()
+            .map(|_| ScriptedAdapter {
+                responses: scripted.iter().cloned().collect(),
+            })
+            .collect();
+        let models: Vec<QualityBenchmarkModel<'_>> = plan
+            .models
+            .iter()
+            .zip(adapters.iter_mut())
+            .map(|(entry, adapter)| QualityBenchmarkModel {
+                provider_alias: entry.provider_alias.clone(),
+                protocol: "openai-chat-completions".into(),
+                model_id: entry.model_id.clone(),
+                provider: adapter,
+                pricing: entry.pricing.clone(),
+                temperature_supported: Some(true),
+                reasoning_tier_supported: Some(false),
+            })
+            .collect();
+        run_quality_benchmark(RunQualityBenchmarkOptions {
+            allow_live,
+            run_id: &plan.run_id,
+            output_path: &abs_output,
+            cases: &cases,
+            models,
+            identity,
+            policy: &plan.policy,
+        })
+        .map_err(|e| err(e.code, e.message))?
+    } else {
+        let mut live = build_live_benchmark_adapters(&plan.models, &project_dir)?;
+        let models: Vec<QualityBenchmarkModel<'_>> = plan
+            .models
+            .iter()
+            .zip(live.iter_mut())
+            .map(|(entry, adapter)| QualityBenchmarkModel {
+                provider_alias: entry.provider_alias.clone(),
+                protocol: adapter.protocol.clone(),
+                model_id: entry.model_id.clone(),
+                provider: &mut adapter.provider,
+                pricing: entry.pricing.clone(),
+                temperature_supported: adapter.temperature_supported,
+                reasoning_tier_supported: adapter.reasoning_tier_supported,
+            })
+            .collect();
+        run_quality_benchmark(RunQualityBenchmarkOptions {
+            allow_live,
+            run_id: &plan.run_id,
+            output_path: &abs_output,
+            cases: &cases,
+            models,
+            identity,
+            policy: &plan.policy,
+        })
+        .map_err(|e| err(e.code, e.message))?
+    };
 
     write_atomic_json(&abs_report, &run_result.report)?;
     Ok(json!({
@@ -298,6 +328,168 @@ fn run_benchmark(args: &[OsString]) -> Result<Value, SessionError> {
         "report": abs_report.display().to_string(),
         "stoppedEarly": run_result.stopped_early,
     }))
+}
+
+struct LiveBenchmarkAdapter {
+    provider: CoreProviderAdapter,
+    protocol: String,
+    temperature_supported: Option<bool>,
+    reasoning_tier_supported: Option<bool>,
+}
+
+fn build_live_benchmark_adapters(
+    plan_models: &[vesicle_quality::QualityBenchmarkPlanModel],
+    project_dir: &Path,
+) -> Result<Vec<LiveBenchmarkAdapter>, SessionError> {
+    let registry = ProviderRegistry::load().map_err(|e| err(e.code, e.code))?;
+    let environment = Dotenv::load().map_err(|e| err(e.code, e.code))?;
+    let proxy_policy = load_provider_proxy_policy_from_dotenv(&environment)
+        .map_err(|e| err("quality.invalid_proxy", e.to_string()))?;
+
+    let mut adapters = Vec::with_capacity(plan_models.len());
+    for entry in plan_models {
+        let selected = registry
+            .select(Some(&entry.provider_alias), Some(&entry.model_id))
+            .map_err(|e| err(e.code, e.code))?;
+        let api_key = selected
+            .credential(&environment)
+            .ok_or_else(|| {
+                err(
+                    "quality.missing_credentials",
+                    format!("Missing API key for {}.", selected.profile.api_key_env),
+                )
+            })?
+            .into_owned();
+        let mut config = ProviderAdapterConfig::from_registry(&selected, api_key)
+            .map_err(|msg| err("quality.provider_config_invalid", msg))?;
+        config.proxy_policy = Some(proxy_policy.clone());
+        config.project_root = Some(project_dir.to_path_buf());
+        config.streaming = false;
+        let temperature_supported = selected.model.capabilities.get("temperature").copied();
+        let reasoning_tier_supported = selected
+            .model
+            .capabilities
+            .get("reasoningEffort")
+            .or_else(|| selected.model.capabilities.get("reasoningTier"))
+            .copied();
+        let protocol = selected.profile.protocol.clone();
+        let provider = create_core_provider_adapter(config)
+            .map_err(|e| err("quality.provider_init_failed", e.to_string()))?;
+        adapters.push(LiveBenchmarkAdapter {
+            provider,
+            protocol,
+            temperature_supported,
+            reasoning_tier_supported,
+        });
+    }
+    Ok(adapters)
+}
+
+fn run_recover(args: &[OsString]) -> Result<Value, SessionError> {
+    let mut session_id: Option<String> = None;
+    let mut project: Option<PathBuf> = None;
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        match arg.to_str() {
+            Some("--session") => set_once(
+                &mut session_id,
+                next_str(&mut iter, "--session")?,
+                "--session",
+            )?,
+            Some("--project") => set_once(
+                &mut project,
+                PathBuf::from(next_str(&mut iter, "--project")?),
+                "--project",
+            )?,
+            _ => {
+                return Err(err(
+                    "quality.invalid_arguments",
+                    "Unexpected argument for quality recover.",
+                ));
+            }
+        }
+    }
+    let session_id = session_id.ok_or_else(|| err("quality.missing_flag", "Missing --session."))?;
+    let project_dir = resolve_project(project)?;
+    let recovered =
+        recover_pending_quality(&project_dir, &session_id).map_err(|e| err(e.code, e.message))?;
+    Ok(json!({
+        "pendingDecision": recovered.decision,
+        "pendingRewrite": recovered.rewrite,
+    }))
+}
+
+fn run_settle(args: &[OsString]) -> Result<Value, SessionError> {
+    let mut session_id: Option<String> = None;
+    let mut engine: Option<String> = None;
+    let mut action: Option<QualityDecisionAction> = None;
+    let mut project: Option<PathBuf> = None;
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        match arg.to_str() {
+            Some("--session") => set_once(
+                &mut session_id,
+                next_str(&mut iter, "--session")?,
+                "--session",
+            )?,
+            Some("--engine") => {
+                set_once(&mut engine, next_str(&mut iter, "--engine")?, "--engine")?
+            }
+            Some("--action") => {
+                let raw = next_str(&mut iter, "--action")?;
+                let parsed = match raw.as_str() {
+                    "accept" => QualityDecisionAction::Accept,
+                    "stop" => QualityDecisionAction::Stop,
+                    "retry" => QualityDecisionAction::Retry,
+                    _ => {
+                        return Err(err(
+                            "quality.invalid_action",
+                            format!(
+                                "Unsupported quality action: {raw}. Expected accept, stop, or retry."
+                            ),
+                        ));
+                    }
+                };
+                set_once(&mut action, parsed, "--action")?;
+            }
+            Some("--project") => set_once(
+                &mut project,
+                PathBuf::from(next_str(&mut iter, "--project")?),
+                "--project",
+            )?,
+            _ => {
+                return Err(err(
+                    "quality.invalid_arguments",
+                    "Unexpected argument for quality settle.",
+                ));
+            }
+        }
+    }
+    let session_id = session_id.ok_or_else(|| err("quality.missing_flag", "Missing --session."))?;
+    let engine = engine.ok_or_else(|| err("quality.missing_flag", "Missing --engine."))?;
+    let action = action.ok_or_else(|| err("quality.missing_flag", "Missing --action."))?;
+    let project_dir = resolve_project(project)?;
+    let (runtime, _) = load_active_quality(&project_dir)?;
+    let settled =
+        settle_quality_decision(&project_dir, &session_id, &runtime, &engine, action, None)
+            .map_err(|e| err(e.code, e.message))?;
+    match settled {
+        vesicle_quality::QualityDecisionSettlement::Accepted { warning_id } => {
+            Ok(json!({ "outcome": "accepted", "warningId": warning_id }))
+        }
+        vesicle_quality::QualityDecisionSettlement::Stopped { warning_id } => {
+            Ok(json!({ "outcome": "stopped", "warningId": warning_id }))
+        }
+        vesicle_quality::QualityDecisionSettlement::RetryAuthorized {
+            warning_id,
+            feedback,
+            ..
+        } => Ok(json!({
+            "outcome": "retry_authorized",
+            "warningId": warning_id,
+            "feedback": feedback,
+        })),
+    }
 }
 
 struct ScriptedAdapter {

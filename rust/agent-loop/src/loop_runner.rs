@@ -695,6 +695,9 @@ impl AgentLoop<'_> {
                     file_event: None,
                     process_event: None,
                     web_event: None,
+                    mcp_event: None,
+                    skill_event: None,
+                    agent_event: None,
                     images: None,
                 };
                 let event = executed.instruction_event;
@@ -785,10 +788,14 @@ impl AgentLoop<'_> {
             call_id: call.id.clone(),
             ok: result.ok,
             content: result.result,
-            file_event: result.file_event,
-            process_event: result.process_event,
-            web_event: result.web_event,
+            file_event: result.file_event.map(Box::new),
+            process_event: result.process_event.map(Box::new),
+            web_event: result.web_event.map(Box::new),
+            mcp_event: result.mcp_event.map(Box::new),
+            skill_event: result.skill_event.map(Box::new),
+            agent_event: result.agent_event.map(Box::new),
             instruction_event: instruction_event.map(Box::new),
+            images: result.images,
         });
         !result.ok
     }
@@ -931,11 +938,35 @@ fn tool_record(
     if let Some(event) = &result.web_event {
         metadata["webEvent"] = event.clone();
     }
+    if let Some(event) = &result.mcp_event {
+        metadata["mcpEvent"] = event.clone();
+    }
+    if let Some(event) = &result.skill_event {
+        metadata["skillEvent"] = event.clone();
+    }
+    if let Some(event) = &result.agent_event {
+        metadata["kind"] = json!("subagent-result");
+        metadata["agentEvent"] = event.clone();
+        if let Some(usage) = event.get("usage").filter(|usage| !usage.is_null()) {
+            metadata["usage"] = usage.clone();
+        }
+    }
     if let Some(event) = instruction_event {
         metadata["instructionEvent"] = json!(event);
     }
     if let Some(images) = &result.images {
-        metadata["images"] = json!(images);
+        let persisted: Vec<Value> = images
+            .iter()
+            .map(|image| {
+                let mut copy = image.clone();
+                if let Some(obj) = copy.as_object_mut() {
+                    obj.remove("data");
+                    obj.remove("base64");
+                }
+                copy
+            })
+            .collect();
+        metadata["images"] = Value::Array(persisted);
     }
     turn.record(
         "tool",
