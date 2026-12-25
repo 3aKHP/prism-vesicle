@@ -188,6 +188,8 @@ impl AgentLoop<'_> {
             budget,
             phase,
             only_hard_ceiling,
+            reattach: &[],
+            lost_skills: &[],
             estimate_replacement_tokens: &estimate_replacement_tokens,
         };
         let mut on_event = |event| (self.on_event)(AgentLoopEvent::from(event));

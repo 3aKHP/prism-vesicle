@@ -146,9 +146,11 @@ impl ReadPath {
             if requested.contains('\0') {
                 return Err("Path is required.".into());
             }
-            return Ok(Self::Skill(crate::skill_mount::normalize_skill_mount_path(
-                requested,
-            )));
+            let normalized = crate::skill_mount::normalize_skill_mount_path(requested);
+            if normalized.split('/').any(invalid_native_component) {
+                return Err(format!("Unsafe skill path: {requested}.").into());
+            }
+            return Ok(Self::Skill(normalized));
         }
         let slash = requested.replace('\\', "/");
         if in_mount(&slash, "assets") {

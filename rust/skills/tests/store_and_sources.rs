@@ -482,3 +482,111 @@ fn concurrent_installs_lock_contention_and_create_only_draft_publication() {
             .any(|e| e.name == "recover-me")
     );
 }
+
+#[tokio::test]
+async fn github_install_works_inside_async_runtime_and_rejects_symlinked_root_skill() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg = tmp.path().join("cfg");
+    let sha = "b".repeat(40);
+    let top_name = format!("Root_Repo-{sha}");
+
+    // 1. Valid BOM-prefixed root Skill inside a non-skill-named repo archive succeeds inside #[tokio::test].
+    let stage_ok = tmp.path().join("stage-ok");
+    let root_ok = stage_ok.join(&top_name);
+    fs::create_dir_all(&root_ok).unwrap();
+    let mut bom_skill = vec![0xef, 0xbb, 0xbf];
+    bom_skill.extend_from_slice(
+        b"---\nname: bom-root-skill\ndescription: root skill with BOM\n---\nbody\n",
+    );
+    fs::write(root_ok.join("SKILL.md"), bom_skill).unwrap();
+    let tar_ok = build_tar_gz(&stage_ok, &top_name);
+
+    let mut routes = HashMap::new();
+    routes.insert(
+        "https://api.github.com/repos/acme/Root_Repo".into(),
+        GitHubHttpResponse {
+            status: 200,
+            body: br#"{"default_branch":"main"}"#.to_vec(),
+        },
+    );
+    routes.insert(
+        "https://api.github.com/repos/acme/Root_Repo/commits/main".into(),
+        GitHubHttpResponse {
+            status: 200,
+            body: format!(r#"{{"sha":"{sha}"}}"#).into_bytes(),
+        },
+    );
+    routes.insert(
+        format!("https://codeload.github.com/acme/Root_Repo/tar.gz/{sha}"),
+        GitHubHttpResponse {
+            status: 200,
+            body: tar_ok,
+        },
+    );
+    let client = MockGitHub { routes };
+    let installed = install_from_github(
+        "https://github.com/acme/Root_Repo",
+        &cfg,
+        &InstallSourceOptions::default(),
+        &client,
+    )
+    .unwrap();
+    assert_eq!(installed.len(), 1);
+    assert_eq!(installed[0].name, "bom-root-skill");
+
+    // 2. Symlinked root SKILL.md inside an extracted tarball is rejected without following the symlink.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        let stage_sym = tmp.path().join("stage-sym");
+        let root_sym = stage_sym.join(&top_name);
+        fs::create_dir_all(&root_sym).unwrap();
+        let target = tmp.path().join("outside-host-skill.md");
+        fs::write(
+            &target,
+            "---\nname: escaped-skill\ndescription: host file\n---\nsecret\n",
+        )
+        .unwrap();
+        symlink(&target, root_sym.join("SKILL.md")).unwrap();
+        let tar_sym = build_tar_gz(&stage_sym, &top_name);
+
+        let mut sym_routes = HashMap::new();
+        sym_routes.insert(
+            "https://api.github.com/repos/acme/Evil_Repo".into(),
+            GitHubHttpResponse {
+                status: 200,
+                body: br#"{"default_branch":"main"}"#.to_vec(),
+            },
+        );
+        sym_routes.insert(
+            "https://api.github.com/repos/acme/Evil_Repo/commits/main".into(),
+            GitHubHttpResponse {
+                status: 200,
+                body: format!(r#"{{"sha":"{sha}"}}"#).into_bytes(),
+            },
+        );
+        sym_routes.insert(
+            format!("https://codeload.github.com/acme/Evil_Repo/tar.gz/{sha}"),
+            GitHubHttpResponse {
+                status: 200,
+                body: tar_sym,
+            },
+        );
+        let sym_client = MockGitHub { routes: sym_routes };
+        let err = install_from_github(
+            "https://github.com/acme/Evil_Repo",
+            &cfg,
+            &InstallSourceOptions::default(),
+            &sym_client,
+        )
+        .unwrap_err();
+        assert!(err.contains("No SKILL.md found"));
+        assert!(
+            read_active_index(&cfg)
+                .unwrap()
+                .entries
+                .iter()
+                .all(|e| e.name != "escaped-skill")
+        );
+    }
+}

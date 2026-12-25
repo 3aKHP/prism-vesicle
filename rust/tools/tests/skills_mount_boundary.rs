@@ -193,16 +193,40 @@ fn skills_mount_is_read_only_and_fails_closed_when_unmounted() {
             "create_file",
             r#"{"path":"skills/demo/new.md","content":"x"}"#,
         ),
+        (
+            "replace_in_file",
+            r#"{"path":"skills/demo/SKILL.md","oldText":"line1","newText":"x"}"#,
+        ),
+        (
+            "append_file",
+            r#"{"path":"skills/demo/SKILL.md","content":"x"}"#,
+        ),
         ("delete_file", r#"{"path":"skills/demo/SKILL.md"}"#),
         (
             "move_file",
             r#"{"sourcePath":"skills/demo/SKILL.md","targetPath":"workspace/out.md"}"#,
         ),
         (
+            "move_file",
+            r#"{"sourcePath":"workspace/in.md","targetPath":"skills/demo/out.md"}"#,
+        ),
+        (
             "copy_file",
             r#"{"sourcePath":"skills/demo/SKILL.md","targetPath":"workspace/out.md"}"#,
         ),
+        (
+            "copy_file",
+            r#"{"sourcePath":"workspace/in.md","targetPath":"skills/demo/out.md"}"#,
+        ),
         ("create_directory", r#"{"path":"skills/demo/sub"}"#),
+        (
+            "move_directory",
+            r#"{"sourcePath":"skills/demo","targetPath":"workspace/demo"}"#,
+        ),
+        (
+            "move_directory",
+            r#"{"sourcePath":"workspace/demo","targetPath":"skills/demo2"}"#,
+        ),
         ("delete_directory", r#"{"path":"skills/demo"}"#),
     ] {
         let res = execute_with_skills(project.path(), &assets, Some(&mount), tool, args, None);

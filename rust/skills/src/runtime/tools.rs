@@ -7,12 +7,13 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use vesicle_config::user_directory;
 use vesicle_process::{
     runtime::{
         DEFAULT_PROCESS_TIMEOUT_MS, MAX_PROCESS_TIMEOUT_MS, ProcessCancellation, ProcessOptions,
         build_process_environment, execute_process_argv,
     },
-    shell_profile::{ProcessShellId, ShellInterpreterPreference, resolve_shell_profile},
+    shell_profile::ProcessShellId,
 };
 
 use crate::{
@@ -704,6 +705,12 @@ pub async fn execute_run_skill_script(
         forward_child.cancel();
     });
 
+    let additional_env = if options.self_invocation_env.is_empty() {
+        default_self_invocation_env()
+    } else {
+        options.self_invocation_env.clone()
+    };
+
     let exec_result = execute_process_argv(
         project_root,
         &full_argv,
@@ -711,7 +718,7 @@ pub async fn execute_run_skill_script(
         ProcessOptions {
             cancellation: call_cancellation,
             env: Some(filtered_env),
-            additional_env: options.self_invocation_env.clone(),
+            additional_env,
         },
     )
     .await;
@@ -837,13 +844,8 @@ fn resolve_script_interpreter(
 
     if extension == ".ps1" {
         if cfg!(windows) {
-            if let Some(resolved) = resolve_shell_profile(ShellInterpreterPreference::Auto) {
-                let identity = if resolved.id == ProcessShellId::Powershell7 {
-                    "pwsh"
-                } else {
-                    "powershell-5.1"
-                };
-                let mut argv_prefix = vec![resolved.executable_path];
+            if let Some((identity, executable_path)) = resolve_windows_powershell(filtered_env) {
+                let mut argv_prefix = vec![executable_path];
                 argv_prefix.extend(POWERSHELL_FLAGS.iter().map(|flag| (*flag).to_owned()));
                 return Ok(ResolvedInterpreter {
                     identity: identity.to_owned(),
@@ -854,7 +856,7 @@ fn resolve_script_interpreter(
                 "PowerShell 7 and Windows PowerShell 5.1 were not found; install one to run \"{rel_path}\". The script was not executed."
             ));
         }
-        if command_on_path("pwsh", filtered_env) {
+        if find_command_on_path("pwsh", filtered_env).is_some() {
             let mut argv_prefix = vec!["pwsh".to_owned()];
             argv_prefix.extend(POWERSHELL_FLAGS.iter().map(|flag| (*flag).to_owned()));
             return Ok(ResolvedInterpreter {
@@ -877,41 +879,95 @@ fn resolve_script_interpreter(
     ))
 }
 
-fn command_on_path(command: &str, filtered_env: &[(OsString, OsString)]) -> bool {
-    let path_val = filtered_env
+fn default_self_invocation_env() -> Vec<(OsString, OsString)> {
+    let mut vars = Vec::new();
+    if let Ok(exe) = env::current_exe() {
+        vars.push((
+            OsString::from("VESICLE_SELF_EXECUTABLE"),
+            exe.into_os_string(),
+        ));
+    }
+    if let Ok(config_dir) = user_directory() {
+        vars.push((
+            OsString::from("VESICLE_HOST_CONFIG_DIR"),
+            OsString::from(config_dir),
+        ));
+    }
+    vars
+}
+
+fn resolve_windows_powershell(
+    filtered_env: &[(OsString, OsString)],
+) -> Option<(&'static str, String)> {
+    let program_files = lookup_env_value(filtered_env, "ProgramFiles")
+        .or_else(|| env::var_os("ProgramFiles"))
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Program Files"));
+    let system_root = lookup_env_value(filtered_env, "SystemRoot")
+        .or_else(|| lookup_env_value(filtered_env, "WINDIR"))
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+
+    let pwsh_candidates = [
+        find_command_on_path("pwsh", filtered_env),
+        Some(program_files.join(r"PowerShell\7\pwsh.exe")).filter(|p| is_executable_file(p)),
+    ];
+    if let Some(path) = pwsh_candidates.into_iter().flatten().next() {
+        return Some(("pwsh", path.to_string_lossy().into_owned()));
+    }
+
+    let ps51_candidates = [
+        find_command_on_path("powershell", filtered_env),
+        Some(system_root.join(r"System32\WindowsPowerShell\v1.0\powershell.exe"))
+            .filter(|p| is_executable_file(p)),
+    ];
+    if let Some(path) = ps51_candidates.into_iter().flatten().next() {
+        return Some(("powershell-5.1", path.to_string_lossy().into_owned()));
+    }
+
+    None
+}
+
+fn lookup_env_value(env_list: &[(OsString, OsString)], name: &str) -> Option<OsString> {
+    env_list
         .iter()
         .rev()
         .find(|(key, _)| {
             if cfg!(windows) {
-                key.to_str().is_some_and(|k| k.eq_ignore_ascii_case("PATH"))
+                key.to_str().is_some_and(|k| k.eq_ignore_ascii_case(name))
             } else {
-                key == "PATH"
+                key == name
             }
         })
-        .map(|(_, value)| value.as_os_str());
+        .map(|(_, value)| value.clone())
+}
 
-    let Some(path_val) = path_val else {
-        return false;
-    };
+fn command_on_path(command: &str, filtered_env: &[(OsString, OsString)]) -> bool {
+    find_command_on_path(command, filtered_env).is_some()
+}
 
-    for dir in env::split_paths(path_val) {
+fn find_command_on_path(command: &str, filtered_env: &[(OsString, OsString)]) -> Option<PathBuf> {
+    let path_val = lookup_env_value(filtered_env, "PATH")?;
+
+    for dir in env::split_paths(&path_val) {
         if dir.as_os_str().is_empty() {
             continue;
         }
         let candidate = dir.join(command);
         if is_executable_file(&candidate) {
-            return true;
+            return Some(candidate);
         }
         #[cfg(windows)]
         {
-            for ext in ["exe", "cmd", "bat", "com"] {
-                if is_executable_file(&candidate.with_extension(ext)) {
-                    return true;
+            for ext in ["exe", "com"] {
+                let with_ext = candidate.with_extension(ext);
+                if is_executable_file(&with_ext) {
+                    return Some(with_ext);
                 }
             }
         }
     }
-    false
+    None
 }
 
 fn is_executable_file(path: &Path) -> bool {

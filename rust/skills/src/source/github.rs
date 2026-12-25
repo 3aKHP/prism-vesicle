@@ -1,12 +1,12 @@
 use std::{
     env, fs,
     path::{Path, PathBuf},
+    thread,
     time::Duration,
 };
 
 use serde_json::Value;
 use tempfile::TempDir;
-use vesicle_permissions::new_uuid;
 use vesicle_process::runtime::{
     DEFAULT_PROCESS_TIMEOUT_MS, ProcessOptions, build_process_environment, execute_process_argv,
 };
@@ -43,26 +43,25 @@ pub trait GitHubHttpClient {
 
 pub struct ReqwestGitHubClient {
     client: reqwest::Client,
+    runtime: tokio::runtime::Runtime,
 }
 
 impl ReqwestGitHubClient {
     pub fn new() -> Result<Self, String> {
         let _ = rustls::crypto::ring::default_provider().install_default();
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(60))
-            .build()
-            .map_err(|error| format!("Failed to construct GitHub HTTP client: {error}"))?;
-        Ok(Self { client })
-    }
-}
-
-impl GitHubHttpClient for ReqwestGitHubClient {
-    fn get(&self, url: &str, token: Option<&str>) -> Result<GitHubHttpResponse, String> {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .map_err(|error| format!("Failed to start async runtime: {error}"))?;
-        runtime.block_on(async {
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(60))
+            .build()
+            .map_err(|error| format!("Failed to construct GitHub HTTP client: {error}"))?;
+        Ok(Self { client, runtime })
+    }
+
+    fn fetch_blocking(&self, url: &str, token: Option<&str>) -> Result<GitHubHttpResponse, String> {
+        self.runtime.block_on(async {
             let mut request = self
                 .client
                 .get(url)
@@ -83,6 +82,20 @@ impl GitHubHttpClient for ReqwestGitHubClient {
                 .to_vec();
             Ok(GitHubHttpResponse { status, body })
         })
+    }
+}
+
+impl GitHubHttpClient for ReqwestGitHubClient {
+    fn get(&self, url: &str, token: Option<&str>) -> Result<GitHubHttpResponse, String> {
+        if tokio::runtime::Handle::try_current().is_ok() {
+            return thread::scope(|scope| {
+                scope
+                    .spawn(|| self.fetch_blocking(url, token))
+                    .join()
+                    .map_err(|_| "GitHub HTTP worker thread panicked.".to_owned())?
+            });
+        }
+        self.fetch_blocking(url, token)
     }
 }
 
@@ -372,8 +385,9 @@ fn download_github_tarball(
 /// Extract a gzipped tar archive through the system `tar` under a filtered
 /// environment, bounded timeout, and truncated output capture.
 pub fn extract_tarball(tar_gz: &[u8], dest: &Path) -> Result<(), String> {
-    let uuid = new_uuid().map_err(|error| error.to_string())?;
-    let archive = env::temp_dir().join(format!("vesicle-github-{uuid}.tar.gz"));
+    let archive_dir =
+        TempDir::with_prefix("vesicle-github-archive-").map_err(|error| error.to_string())?;
+    let archive = archive_dir.path().join("archive.tar.gz");
     fs::write(&archive, tar_gz).map_err(|error| error.to_string())?;
     let argv = vec![
         "tar".into(),
@@ -383,21 +397,31 @@ pub fn extract_tarball(tar_gz: &[u8], dest: &Path) -> Result<(), String> {
         "-C".into(),
         dest.to_string_lossy().into_owned(),
     ];
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .map_err(|error| error.to_string())?;
-    let result = runtime.block_on(execute_process_argv(
-        dest,
-        &argv,
-        DEFAULT_PROCESS_TIMEOUT_MS,
-        ProcessOptions {
-            env: Some(build_process_environment(env::vars_os())),
-            ..ProcessOptions::default()
-        },
-    ));
-    let _ = fs::remove_file(&archive);
-    let execution = result?;
+    let run_tar = || -> Result<vesicle_process::runtime::ProcessExecutionResult, String> {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|error| error.to_string())?;
+        runtime.block_on(execute_process_argv(
+            dest,
+            &argv,
+            DEFAULT_PROCESS_TIMEOUT_MS,
+            ProcessOptions {
+                env: Some(build_process_environment(env::vars_os())),
+                ..ProcessOptions::default()
+            },
+        ))
+    };
+    let execution = if tokio::runtime::Handle::try_current().is_ok() {
+        thread::scope(|scope| {
+            scope
+                .spawn(run_tar)
+                .join()
+                .map_err(|_| "tar extraction worker thread panicked.".to_owned())?
+        })?
+    } else {
+        run_tar()?
+    };
     if execution.timed_out {
         return Err(
             "tar extraction timed out; the archive may be hostile or the disk slow.".into(),
@@ -456,8 +480,15 @@ fn rename_root_for_skill(extracted: &Path, extracted_root: &Path) -> Result<Path
 }
 
 fn read_root_skill_name(root: &Path) -> Option<String> {
-    let raw = fs::read_to_string(root.join(SKILL_FILE_NAME)).ok()?;
-    match parse_skill_markdown(&raw, None) {
+    let skill_path = root.join(SKILL_FILE_NAME);
+    let meta = fs::symlink_metadata(&skill_path).ok()?;
+    if is_symlink_or_reparse(&meta) || !meta.is_file() {
+        return None;
+    }
+    let raw = fs::read(&skill_path).ok()?;
+    let stripped = raw.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(&raw);
+    let content = std::str::from_utf8(stripped).ok()?;
+    match parse_skill_markdown(content, None) {
         ParseSkillResult::Ok(parsed) if is_valid_skill_name(&parsed.metadata.name) => {
             Some(parsed.metadata.name)
         }

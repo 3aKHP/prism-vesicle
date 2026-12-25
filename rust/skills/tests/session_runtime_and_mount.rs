@@ -3,13 +3,16 @@ use std::{
     fs,
     path::{Path, PathBuf},
     sync::Arc,
+    thread,
     time::Duration,
 };
 
 use serde_json::{Value, json};
 use vesicle_compact::{
-    Cancellation, CompactSession, CompactionBackend, CompactionSummarizer, ModelRef, SummaryError,
-    VesicleRequest, compact_conversation, compact_conversation_with_skills,
+    AutoCompactLimits, AutomaticCompactionOptions, AutomaticCompactionOutcome, BudgetInputs,
+    Cancellation, CompactPhase, CompactSession, CompactionBackend, CompactionObservation,
+    CompactionSummarizer, ModelLimits, ModelRef, SummaryError, VesicleRequest,
+    compact_conversation, compact_conversation_with_skills, run_automatic_compaction,
 };
 use vesicle_harness::{AssetStack, load_selection};
 use vesicle_process::runtime::ProcessCancellation;
@@ -223,8 +226,10 @@ async fn model_tools_and_script_execution_via_argv_with_drift_timeout_cancel() {
     let cfg = tmp.path().join("cfg");
     fs::create_dir_all(&project).unwrap();
 
-    let script_body = b"#!/bin/sh\nprintf 'ARG1=%s|SELF=%s|SECRET=%s' \"$1\" \"$VESICLE_SELF_EXECUTABLE\" \"$OPENAI_API_KEY\"\n";
+    let script_body = b"#!/bin/sh\nprintf 'ARG1=%s|SELF=%s|CFG=%s|SECRET=%s' \"$1\" \"$VESICLE_SELF_EXECUTABLE\" \"$VESICLE_HOST_CONFIG_DIR\" \"$OPENAI_API_KEY\"\n";
     let slow_script = b"#!/bin/sh\nsleep 5\necho done\n";
+    let ps_echo = b"param([string]$Arg1)\nWrite-Output \"ARG1=$Arg1|SELF=$env:VESICLE_SELF_EXECUTABLE|SECRET=$env:OPENAI_API_KEY\"\n";
+    let ps_slow = b"Start-Sleep -Seconds 5\nWrite-Output 'done'\n";
     let skill_dir = write_skill_with_files(
         &cfg.join("skills"),
         "runner",
@@ -234,6 +239,8 @@ async fn model_tools_and_script_execution_via_argv_with_drift_timeout_cancel() {
             ("references/guide.md", b"line1\nline2\nline3\n"),
             ("scripts/echo.sh", script_body),
             ("scripts/slow.sh", slow_script),
+            ("scripts/echo.ps1", ps_echo),
+            ("scripts/slow.ps1", ps_slow),
         ],
     );
     let fs_opts = ResolveFilesystemSkillsOptions {
@@ -329,9 +336,35 @@ async fn model_tools_and_script_execution_via_argv_with_drift_timeout_cancel() {
         assert!(run.ok, "script failed: {}", run.content);
         assert!(
             run.content
-                .contains("ARG1=hello; echo INJECTED|SELF=/host/vesicle-bin|SECRET=")
+                .contains("ARG1=hello; echo INJECTED|SELF=/host/vesicle-bin|CFG=|SECRET=")
         );
         assert!(!run.content.contains("sk-secret-must-not-leak"));
+
+        // Empty self_invocation_env automatically populates VESICLE_SELF_EXECUTABLE and VESICLE_HOST_CONFIG_DIR.
+        let mut default_env_opts = SkillToolRuntimeOptions::new(&catalog, &activations, "s2");
+        default_env_opts.base_env = opts.base_env.clone();
+        let auto_env_run = execute_run_skill_script(
+            &project,
+            "c7b",
+            r#"{"skill":"runner","path":"scripts/echo.sh","args":["auto"]}"#,
+            &default_env_opts,
+        )
+        .await;
+        assert!(
+            auto_env_run.ok,
+            "auto env script failed: {}",
+            auto_env_run.content
+        );
+        assert!(
+            !auto_env_run.content.contains("|SELF=|"),
+            "VESICLE_SELF_EXECUTABLE should be auto-populated: {}",
+            auto_env_run.content
+        );
+        assert!(
+            !auto_env_run.content.contains("|CFG=|"),
+            "VESICLE_HOST_CONFIG_DIR should be auto-populated: {}",
+            auto_env_run.content
+        );
         assert!(
             matches!(run.skill_event, Some(SkillToolEvent::SkillScriptExec { ref interpreter, .. }) if interpreter == "sh")
         );
@@ -388,6 +421,76 @@ async fn model_tools_and_script_execution_via_argv_with_drift_timeout_cancel() {
             &project,
             "c10",
             r#"{"skill":"runner","path":"scripts/echo.sh"}"#,
+            &opts,
+        )
+        .await;
+        assert!(!drifted.ok);
+        assert!(drifted.content.contains("changed after catalog discovery"));
+        assert!(drifted.process_event.is_none());
+    }
+
+    #[cfg(windows)]
+    {
+        let run = execute_run_skill_script(
+            &project,
+            "w1",
+            r#"{"skill":"runner","path":"scripts/echo.ps1","args":["hello; Write-Output INJECTED"]}"#,
+            &opts,
+        )
+        .await;
+        assert!(run.ok, "ps1 script failed: {}", run.content);
+        assert!(
+            run.content
+                .contains("ARG1=hello; Write-Output INJECTED|SELF=/host/vesicle-bin|SECRET=")
+        );
+        assert!(!run.content.contains("sk-secret-must-not-leak"));
+        assert!(matches!(
+            run.skill_event,
+            Some(SkillToolEvent::SkillScriptExec { ref interpreter, .. })
+                if interpreter == "pwsh" || interpreter == "powershell-5.1"
+        ));
+
+        // Timeout enforcement on Windows.
+        let timed_out = execute_run_skill_script(
+            &project,
+            "w2",
+            r#"{"skill":"runner","path":"scripts/slow.ps1","timeoutMs":250}"#,
+            &opts,
+        )
+        .await;
+        assert!(!timed_out.ok);
+        assert_eq!(timed_out.process_event.as_ref().unwrap()["timedOut"], true);
+
+        // Cancellation enforcement on Windows.
+        let cancel = ProcessCancellation::default();
+        let trigger = cancel.clone();
+        opts.cancellation = cancel;
+        let cancel_task = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            trigger.cancel();
+        });
+        let cancelled = execute_run_skill_script(
+            &project,
+            "w3",
+            r#"{"skill":"runner","path":"scripts/slow.ps1","timeoutMs":5000}"#,
+            &opts,
+        )
+        .await;
+        cancel_task.await.unwrap();
+        assert!(!cancelled.ok);
+        assert_eq!(cancelled.process_event.as_ref().unwrap()["aborted"], true);
+
+        // SHA-256 drift gate on Windows.
+        opts.cancellation = ProcessCancellation::default();
+        fs::write(
+            skill_dir.join("scripts/echo.ps1"),
+            b"Write-Output 'tampered'\n",
+        )
+        .unwrap();
+        let drifted = execute_run_skill_script(
+            &project,
+            "w4",
+            r#"{"skill":"runner","path":"scripts/echo.ps1"}"#,
             &opts,
         )
         .await;
@@ -948,4 +1051,215 @@ fn session_migration_refreezes_catalog_and_retires_stale_activations() {
         activations.get("sm", "migrated-skill").is_none(),
         "stale v1 activation must be retired after migration re-freeze"
     );
+}
+
+#[test]
+fn concurrent_host_activations_deduplicate_to_one_durable_record() {
+    let tmp = tempfile::tempdir().unwrap();
+    let project = Arc::new(tmp.path().join("project"));
+    let cfg = Arc::new(tmp.path().join("cfg"));
+    let no_host = Arc::new(tmp.path().join("no-host"));
+    fs::create_dir_all(&*project).unwrap();
+
+    write_skill_with_files(
+        &cfg.join("skills"),
+        "race-skill",
+        "Concurrent activation dedup test",
+        "Concurrent procedure body.",
+        &[],
+    );
+
+    let catalog_reg = Arc::new(SessionCatalogRegistry::new());
+    let activations = Arc::new(ActivationRegistry::new());
+    let barrier = Arc::new(std::sync::Barrier::new(6));
+
+    let mut handles = Vec::new();
+    for _ in 0..6 {
+        let project = Arc::clone(&project);
+        let cfg = Arc::clone(&cfg);
+        let no_host = Arc::clone(&no_host);
+        let catalog_reg = Arc::clone(&catalog_reg);
+        let activations = Arc::clone(&activations);
+        let barrier = Arc::clone(&barrier);
+        handles.push(thread::spawn(move || {
+            let fs_opts = ResolveFilesystemSkillsOptions {
+                host_assets_directory: Some(&no_host),
+                asset_stack: None,
+                harness_roots_override: Some(Vec::new()),
+            };
+            barrier.wait();
+            activate_skill_for_session(
+                &project,
+                &cfg,
+                "race-session",
+                "race-skill",
+                &catalog_reg,
+                &activations,
+                &ActivateSkillForSessionOptions {
+                    engine_id: "etl",
+                    mode: SkillActivationMode::Invoke,
+                    parent_uuid: None,
+                    context_window: None,
+                    filesystem_options: fs_opts,
+                },
+            )
+            .unwrap()
+        }));
+    }
+
+    let results: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+    let fresh_count = results.iter().filter(|r| !r.already_active).count();
+    let dup_count = results.iter().filter(|r| r.already_active).count();
+    assert_eq!(
+        fresh_count, 1,
+        "exactly one thread should append activation"
+    );
+    assert_eq!(dup_count, 5, "five threads should observe duplicate");
+
+    let snap = load_session_snapshot(&project, "race-session", SnapshotOptions::default()).unwrap();
+    let persisted_activations = snap["records"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|r| r["metadata"]["kind"] == "skill-activation")
+        .count();
+    assert_eq!(persisted_activations, 1);
+}
+
+#[test]
+fn automatic_compaction_reattaches_active_skills() {
+    let tmp = tempfile::tempdir().unwrap();
+    let project = tmp.path().join("project");
+    let cfg = tmp.path().join("cfg");
+    fs::create_dir_all(&project).unwrap();
+
+    write_skill_with_files(
+        &cfg.join("skills"),
+        "auto-skill",
+        "Auto compaction skill",
+        "Active instructions preserved across automatic compaction.",
+        &[],
+    );
+    let fs_opts = ResolveFilesystemSkillsOptions {
+        host_assets_directory: Some(&tmp.path().join("no-host")),
+        asset_stack: None,
+        harness_roots_override: Some(Vec::new()),
+    };
+
+    let catalog_reg = SessionCatalogRegistry::new();
+    let activations = ActivationRegistry::new();
+    let frozen =
+        catalog_reg.resolve_session_catalog(&project, &cfg, "etl", "sa", None, None, &fs_opts);
+    let snap = snapshot_skill_catalog(&frozen);
+
+    let store = SessionStore::create(&project, "sa").unwrap();
+    store
+        .append(json!({
+            "role": "system",
+            "content": "bootstrap",
+            "metadata": { "engine": "etl", "skills": snap }
+        }))
+        .unwrap();
+    store
+        .append(json!({"role": "user", "content": "turn 1"}))
+        .unwrap();
+    store
+        .append(json!({"role": "assistant", "content": "reply 1"}))
+        .unwrap();
+    activate_skill_for_session(
+        &project,
+        &cfg,
+        "sa",
+        "auto-skill",
+        &catalog_reg,
+        &activations,
+        &ActivateSkillForSessionOptions {
+            engine_id: "etl",
+            mode: SkillActivationMode::Invoke,
+            parent_uuid: None,
+            context_window: None,
+            filesystem_options: fs_opts.clone(),
+        },
+    )
+    .unwrap();
+    store
+        .append(json!({"role": "user", "content": "turn 2"}))
+        .unwrap();
+    let head_rec = store
+        .append(json!({"role": "assistant", "content": "reply 2"}))
+        .unwrap();
+
+    let full = load_session_snapshot(&project, "sa", SnapshotOptions::default()).unwrap();
+    let persisted = parse_skill_catalog_snapshot(&full["skillCatalogSnapshot"]);
+    let reattach_plan = prepare_skill_compaction_reattach(
+        &project,
+        &cfg,
+        "sa",
+        "etl",
+        full["records"].as_array().unwrap(),
+        persisted.as_ref(),
+        None,
+        &catalog_reg,
+        &fs_opts,
+    );
+    assert_eq!(reattach_plan.reattach.len(), 1);
+
+    let model = ModelRef {
+        provider: "fixture".into(),
+        model: "fixture".into(),
+    };
+    let session = CompactSession {
+        root: &project,
+        session_id: "sa",
+        engine: "etl",
+        model: &model,
+        system: &["sys".into()],
+        generation: None,
+        instructions: None,
+        context_window: Some(1000.0),
+        cancellation: Cancellation::default(),
+    };
+    let mut summarizer = StubSummary;
+    let outcome = run_automatic_compaction(
+        &session,
+        AutomaticCompactionOptions {
+            expected_head: head_rec["uuid"].as_str().unwrap(),
+            budget: BudgetInputs {
+                limits: Some(ModelLimits {
+                    context_window: Some(1000.0),
+                    max_output_tokens: Some(100.0),
+                    auto_compact: None,
+                }),
+                config: Some(AutoCompactLimits {
+                    enabled: Some(true),
+                    threshold: Some(0.8),
+                    reserve_output_tokens: Some(100.0),
+                }),
+                generation: None,
+                turn_max_tokens: None,
+                estimated_next_request_tokens: Some(850.0),
+                observation: CompactionObservation::default(),
+            },
+            phase: CompactPhase::PreTurn,
+            only_hard_ceiling: false,
+            reattach: &reattach_plan.reattach,
+            lost_skills: &reattach_plan.lost,
+            estimate_replacement_tokens: &|_| 300.0,
+        },
+        &mut CompactionBackend {
+            summarizer: &mut summarizer,
+            native_hook: None,
+        },
+        &mut |_| {},
+    )
+    .unwrap();
+    assert!(
+        matches!(outcome, AutomaticCompactionOutcome::Compacted { .. }),
+        "expected automatic compaction with active skill to succeed, got: {outcome:?}"
+    );
+
+    let post = load_session_snapshot(&project, "sa", SnapshotOptions::default()).unwrap();
+    let derived = derive_session_activations(post["records"].as_array().unwrap());
+    assert_eq!(derived.len(), 1);
+    assert_eq!(derived[0].name, "auto-skill");
 }

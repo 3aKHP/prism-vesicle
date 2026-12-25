@@ -5,6 +5,7 @@ use serde_json::json;
 use vesicle_session::{SessionError, SessionStore, SnapshotOptions, load_session_snapshot};
 
 use crate::{
+    mutex::with_default_file_mutex,
     runtime::{
         activation::{ActivationRegistry, derive_session_activations},
         context::{
@@ -104,67 +105,88 @@ pub fn activate_skill_for_session(
         .map(|resource| resource.path.clone())
         .collect();
 
-    let fresh_records = match load_session_snapshot(
-        project_root,
-        session_id,
-        SnapshotOptions {
-            synthesize_dangling_tool_results: false,
-            ..SnapshotOptions::default()
-        },
-    ) {
-        Ok(snapshot) => snapshot["records"].as_array().cloned().unwrap_or_default(),
-        Err(error) if error.code == "session.not_found" => Vec::new(),
-        Err(error) => return Err(error),
-    };
-    activation_registry.hydrate(session_id, &derive_session_activations(&fresh_records));
-    activation_registry.prune(session_id, &eligible_catalog_hashes(&eligible));
+    let lock_path = project_root
+        .join(".vesicle")
+        .join("sessions")
+        .join(format!("{session_id}.activation.lock"));
 
-    if activation_registry.is_duplicate(session_id, &skill.name, &parsed.body_sha256) {
-        return Ok(HostSkillActivation {
-            name: skill.name.clone(),
-            scope: skill.scope,
-            content_hash: parsed.body_sha256.clone(),
-            already_active: true,
-            resources: parsed.resources.clone(),
-            scripts,
-            diagnostics: parsed.diagnostics.clone(),
-            record_uuid: None,
-        });
+    with_default_file_mutex(
+        &lock_path,
+        "Session Skill activation is locked by another process; retry later.",
+        || -> Result<HostSkillActivation, SessionLockError> {
+            let fresh_records = match load_session_snapshot(
+                project_root,
+                session_id,
+                SnapshotOptions {
+                    synthesize_dangling_tool_results: false,
+                    ..SnapshotOptions::default()
+                },
+            ) {
+                Ok(snapshot) => snapshot["records"].as_array().cloned().unwrap_or_default(),
+                Err(error) if error.code == "session.not_found" => Vec::new(),
+                Err(error) => return Err(SessionLockError(error)),
+            };
+            activation_registry.hydrate(session_id, &derive_session_activations(&fresh_records));
+            activation_registry.prune(session_id, &eligible_catalog_hashes(&eligible));
+
+            if activation_registry.is_duplicate(session_id, &skill.name, &parsed.body_sha256) {
+                return Ok(HostSkillActivation {
+                    name: skill.name.clone(),
+                    scope: skill.scope,
+                    content_hash: parsed.body_sha256.clone(),
+                    already_active: true,
+                    resources: parsed.resources.clone(),
+                    scripts,
+                    diagnostics: parsed.diagnostics.clone(),
+                    record_uuid: None,
+                });
+            }
+
+            let store = match SessionStore::open(project_root, session_id) {
+                Ok(store) => store,
+                Err(error) if error.code == "session.not_found" => {
+                    SessionStore::create(project_root, session_id).map_err(SessionLockError)?
+                }
+                Err(error) => return Err(SessionLockError(error)),
+            };
+            let record = json!({
+                "role": "user",
+                "content": format_skill_activation_block(skill, ActivationBlockStatus::Activated),
+                "metadata": {
+                    "kind": SKILL_ACTIVATION_KIND,
+                    "name": skill.name,
+                    "scope": skill.scope,
+                    "contentHash": parsed.body_sha256,
+                    "mode": options.mode.as_str(),
+                    "scripts": scripts,
+                },
+            });
+            let appended = match options.parent_uuid {
+                Some(parent) => store.append_at_parent(parent, record),
+                None => store.append(record),
+            }
+            .map_err(SessionLockError)?;
+            activation_registry.record(session_id, &skill.name, &parsed.body_sha256);
+
+            Ok(HostSkillActivation {
+                name: skill.name.clone(),
+                scope: skill.scope,
+                content_hash: parsed.body_sha256.clone(),
+                already_active: false,
+                resources: parsed.resources.clone(),
+                scripts,
+                diagnostics: parsed.diagnostics.clone(),
+                record_uuid: appended["uuid"].as_str().map(str::to_owned),
+            })
+        },
+    )
+    .map_err(|wrapped| wrapped.0)
+}
+
+struct SessionLockError(SessionError);
+
+impl From<String> for SessionLockError {
+    fn from(message: String) -> Self {
+        Self(SessionError::new("session.lock_timeout", message))
     }
-
-    let store = match SessionStore::open(project_root, session_id) {
-        Ok(store) => store,
-        Err(error) if error.code == "session.not_found" => {
-            SessionStore::create(project_root, session_id)?
-        }
-        Err(error) => return Err(error),
-    };
-    let record = json!({
-        "role": "user",
-        "content": format_skill_activation_block(skill, ActivationBlockStatus::Activated),
-        "metadata": {
-            "kind": SKILL_ACTIVATION_KIND,
-            "name": skill.name,
-            "scope": skill.scope,
-            "contentHash": parsed.body_sha256,
-            "mode": options.mode.as_str(),
-            "scripts": scripts,
-        },
-    });
-    let appended = match options.parent_uuid {
-        Some(parent) => store.append_at_parent(parent, record)?,
-        None => store.append(record)?,
-    };
-    activation_registry.record(session_id, &skill.name, &parsed.body_sha256);
-
-    Ok(HostSkillActivation {
-        name: skill.name.clone(),
-        scope: skill.scope,
-        content_hash: parsed.body_sha256.clone(),
-        already_active: false,
-        resources: parsed.resources.clone(),
-        scripts,
-        diagnostics: parsed.diagnostics.clone(),
-        record_uuid: appended["uuid"].as_str().map(str::to_owned),
-    })
 }

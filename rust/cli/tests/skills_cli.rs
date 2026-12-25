@@ -66,7 +66,7 @@ fn cli_skills_end_to_end_lifecycle() {
     let out = run_skills(&project, &config, &["enable", "my-skill"]);
     assert!(out.status.success());
 
-    // 3. copy-template & copy alias (and reject tmp/)
+    // 3. copy-template (and reject tmp/)
     let out = run_skills(
         &project,
         &config,
@@ -87,22 +87,6 @@ fn cli_skills_end_to_end_lifecycle() {
         "# Template\n"
     );
 
-    let out = run_skills(
-        &project,
-        &config,
-        &[
-            "copy",
-            "my-skill",
-            "references/template.md",
-            "reports/alias.md",
-        ],
-    );
-    assert!(out.status.success());
-    assert_eq!(
-        fs::read_to_string(project.join("reports/alias.md")).unwrap(),
-        "# Template\n"
-    );
-
     let rejected_tmp = run_skills(
         &project,
         &config,
@@ -114,6 +98,25 @@ fn cli_skills_end_to_end_lifecycle() {
         ],
     );
     assert!(!rejected_tmp.status.success());
+
+    // 3b. doctor reports Skills inventory summary (including installed count)
+    let doctor_out = Command::new(env!("CARGO_BIN_EXE_vesicle-rust-dev"))
+        .arg("doctor")
+        .current_dir(&project)
+        .env("VESICLE_CONFIG_DIR", &config)
+        .env("VESICLE_HOST_ASSETS_DIR", project.join("no-host"))
+        .output()
+        .expect("run vesicle-rust-dev doctor");
+    assert!(
+        doctor_out.status.success(),
+        "doctor failed: {}",
+        String::from_utf8_lossy(&doctor_out.stderr)
+    );
+    let doctor_stdout = String::from_utf8_lossy(&doctor_out.stdout);
+    assert!(
+        doctor_stdout.contains("Skills: ") && doctor_stdout.contains("installed"),
+        "doctor missing Skills summary: {doctor_stdout}"
+    );
 
     // 4. install -> update -> rollback -> inspect -> uninstall
     let local_src = tmp.path().join("src/ext-skill");

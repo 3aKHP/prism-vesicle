@@ -34,7 +34,6 @@ const USAGE: &str = "Usage:
   vesicle-rust-dev skills enable <name>
   vesicle-rust-dev skills disable <name>
   vesicle-rust-dev skills copy-template <skill-name> <resource-path> <dest-path>
-  vesicle-rust-dev skills copy <skill-name> <resource-path> <dest-path>
   vesicle-rust-dev skills install <path-or-url> [--ref <ref>] [--path <root>] [--all] [--include-worktree]
   vesicle-rust-dev skills update <name>
   vesicle-rust-dev skills rollback <name>
@@ -74,7 +73,7 @@ pub(super) fn run(args: &[OsString]) -> ExitCode {
         "create" if !rest.is_empty() => run_create(rest),
         "enable" if rest.len() == 1 => run_enable_disable(&rest[0], true),
         "disable" if rest.len() == 1 => run_enable_disable(&rest[0], false),
-        "copy-template" | "copy" if rest.len() >= 3 => run_copy_template(rest),
+        "copy-template" if rest.len() >= 3 => run_copy_template(rest),
         _ => {
             eprintln!("{USAGE}");
             ExitCode::FAILURE

@@ -344,7 +344,8 @@ fn catalog_budget_shortening_omission_and_hash_invariance() {
     assert_eq!(tight.omitted[0].name, "a-host");
     assert_eq!(tight.omitted[0].scope, SkillScope::Host);
 
-    // Verify bundle hash collation matches JS localeCompare (`assets/...` < `references/...` < `SKILL.md`).
+    // Verify bundle hash collation matches JS localeCompare (`assets/...` < `references/...` < `SKILL.md`),
+    // NOT ASCII byte order (`SKILL.md` < `assets/...`).
     let inv_a = vec![
         SkillBundleFile {
             path: "SKILL.md".into(),
@@ -363,7 +364,22 @@ fn catalog_budget_shortening_omission_and_hash_invariance() {
         },
     ];
     let inv_b: Vec<_> = inv_a.iter().rev().cloned().collect();
-    assert_eq!(compute_bundle_hash(&inv_a), compute_bundle_hash(&inv_b));
+    let hash = compute_bundle_hash(&inv_a);
+    assert_eq!(hash, compute_bundle_hash(&inv_b));
+    let expected_locale: String = <sha2::Sha256 as sha2::Digest>::digest(
+        b"assets/x.png\x0022\nreferences/a.md\x0033\nSKILL.md\x0011",
+    )
+    .iter()
+    .map(|b| format!("{b:02x}"))
+    .collect();
+    let wrong_ascii: String = <sha2::Sha256 as sha2::Digest>::digest(
+        b"SKILL.md\x0011\nassets/x.png\x0022\nreferences/a.md\x0033",
+    )
+    .iter()
+    .map(|b| format!("{b:02x}"))
+    .collect();
+    assert_eq!(hash, expected_locale);
+    assert_ne!(hash, wrong_ascii);
 }
 
 use vesicle_skills::parse_skill_markdown;

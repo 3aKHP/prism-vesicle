@@ -3,9 +3,10 @@ use std::{
     fs::{self, Metadata},
     io,
     path::{Path, PathBuf},
+    sync::OnceLock,
 };
 
-use icu_collator::Collator;
+use icu_collator::{Collator, CollatorBorrowed};
 
 use crate::{
     parser::sha256_hex,
@@ -48,8 +49,10 @@ const TEXT_EXTENSIONS: [&str; 25] = [
 
 /// Unicode collation matching JavaScript `String.prototype.localeCompare`.
 pub fn locale_compare(left: &str, right: &str) -> Ordering {
-    let collator =
-        Collator::try_new(Default::default(), Default::default()).expect("compiled collation data");
+    static COLLATOR: OnceLock<CollatorBorrowed<'static>> = OnceLock::new();
+    let collator = COLLATOR.get_or_init(|| {
+        Collator::try_new(Default::default(), Default::default()).expect("compiled collation data")
+    });
     collator.compare(left, right)
 }
 
