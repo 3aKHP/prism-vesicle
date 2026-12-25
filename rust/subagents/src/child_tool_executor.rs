@@ -1,7 +1,9 @@
+use std::{collections::HashSet, sync::Arc};
+
 use serde_json::{Map, Value, json};
 use vesicle_agent_loop::provider::ToolCall;
 use vesicle_checkpoints::file_history::FileCheckpointManager;
-use vesicle_harness::AssetStack;
+use vesicle_harness::{AssetStack, Selection};
 use vesicle_permissions::{
     PermissionAgent, PermissionDecisionSource, PermissionMode, PermissionPolicyDecision,
     PermissionResolution, create_permission_request, evaluate_permission_policy,
@@ -10,7 +12,9 @@ use vesicle_permissions::{
 use vesicle_session::SessionStore;
 use vesicle_tools::{PreMutationHook, ToolExecutionResult};
 
-use crate::types::{AgentCancellation, AgentInvocationContext, AgentSpec, MutationHookFn};
+use crate::types::{
+    AgentCancellation, AgentInvocationContext, AgentSpec, BeforeMutationHook, MutationHookFn,
+};
 
 pub struct ChildToolExecution {
     pub result: ToolExecutionResult,
@@ -20,15 +24,16 @@ pub struct ChildToolExecution {
 
 pub struct ChildToolContext<'a> {
     pub call: &'a ToolCall,
+    pub allowed_tools: &'a HashSet<String>,
     pub run_id: &'a str,
     pub handle: &'a str,
     pub spec: &'a AgentSpec,
     pub cancellation: &'a AgentCancellation,
     pub invocation: &'a AgentInvocationContext,
-    pub assets: &'a AssetStack<'a>,
+    pub selection: &'a Arc<Selection>,
     pub session: &'a SessionStore,
     pub checkpoint_message_id: &'a str,
-    pub claim_mutation: &'a MutationHookFn,
+    pub claim_mutation: BeforeMutationHook,
 }
 
 struct CombinedMutationHook<'a> {
@@ -47,14 +52,29 @@ impl PreMutationHook for CombinedMutationHook<'_> {
     }
 }
 
-/// Execute one child tool call, relaying `Ask` decisions through the parent
-/// `ToolPermissionBroker` before any mutation can occur.
+/// Execute one child tool call:
+/// 1. Enforces the child's resolved `allowed_tools` surface BEFORE permission
+///    evaluation, broker relay, or disk/extra execution.
+/// 2. Relays `Ask` decisions through the parent `ToolPermissionBroker`.
+/// 3. Runs blocking filesystem / extra tool execution off Tokio async workers
+///    via `tokio::task::spawn_blocking`.
 pub async fn execute_child_tool(ctx: ChildToolContext<'_>) -> Result<ChildToolExecution, String> {
     let permission = &ctx.invocation.permission;
+    if !ctx.allowed_tools.contains(&ctx.call.name) {
+        return Ok(ChildToolExecution {
+            result: ToolExecutionResult::failure(format!(
+                "Tool \"{}\" is not enabled for SubAgent profile \"{}\".",
+                ctx.call.name, ctx.spec.profile_id
+            )),
+            permission_mode: permission.mode,
+            decision_source: PermissionDecisionSource::Policy,
+        });
+    }
+
     let decision =
         evaluate_permission_policy(permission.mode, permission_class_for_tool(&ctx.call.name));
     if decision != PermissionPolicyDecision::Ask {
-        let result = execute_approved_tool(&ctx)?;
+        let result = execute_approved_tool(&ctx).await?;
         return Ok(ChildToolExecution {
             result,
             permission_mode: permission.mode,
@@ -160,7 +180,7 @@ pub async fn execute_child_tool(ctx: ChildToolContext<'_>) -> Result<ChildToolEx
             };
             ToolExecutionResult::failure(message)
         }
-        PermissionResolution::AllowOnce { .. } => execute_approved_tool(&ctx)?,
+        PermissionResolution::AllowOnce { .. } => execute_approved_tool(&ctx).await?,
     };
 
     Ok(ChildToolExecution {
@@ -170,40 +190,57 @@ pub async fn execute_child_tool(ctx: ChildToolContext<'_>) -> Result<ChildToolEx
     })
 }
 
-fn execute_approved_tool(ctx: &ChildToolContext<'_>) -> Result<ToolExecutionResult, String> {
-    if let Some(ref extra) = ctx.invocation.extra_tools
-        && extra.has_tool(&ctx.call.name)
-    {
-        return Ok(extra.execute(
-            ctx.call,
-            &ctx.invocation.root_dir,
-            ctx.invocation.vision_enabled,
-            ctx.cancellation,
-        ));
-    }
+async fn execute_approved_tool(ctx: &ChildToolContext<'_>) -> Result<ToolExecutionResult, String> {
+    let invocation = ctx.invocation.clone();
+    let call = ctx.call.clone();
+    let selection = Arc::clone(ctx.selection);
+    let session_id = ctx.session.session_id().to_owned();
+    let checkpoint_message_id = ctx.checkpoint_message_id.to_owned();
+    let claim_mutation = Arc::clone(&ctx.claim_mutation);
+    let cancellation = ctx.cancellation.clone();
 
-    let checkpoint = FileCheckpointManager::open(
-        &ctx.invocation.root_dir,
-        ctx.session.session_id(),
-        ctx.checkpoint_message_id,
-    )
-    .map_err(|error| error.to_string())?;
-    let mut hook = CombinedMutationHook {
-        claim_mutation: ctx.claim_mutation,
-        host_before_mutation: ctx
-            .invocation
-            .before_mutation
-            .as_deref()
-            .map(|h| h as &MutationHookFn),
-        checkpoint,
-    };
-    Ok(vesicle_tools::execute(
-        &ctx.invocation.root_dir,
-        ctx.assets,
-        &ctx.call.name,
-        &ctx.call.arguments,
-        Some(&mut hook),
-    ))
+    tokio::task::spawn_blocking(move || {
+        if cancellation.is_cancelled() {
+            return Err("SubAgent was cancelled.".into());
+        }
+        if let Some(ref extra) = invocation.extra_tools
+            && extra.has_tool(&call.name)
+        {
+            return Ok(extra.execute(
+                &call,
+                &invocation.root_dir,
+                invocation.vision_enabled,
+                &cancellation,
+            ));
+        }
+
+        let assets = AssetStack::new(
+            &selection,
+            &invocation.root_dir,
+            &invocation.user_config_dir,
+            &invocation.bundle_dir,
+        );
+        let checkpoint =
+            FileCheckpointManager::open(&invocation.root_dir, &session_id, &checkpoint_message_id)
+                .map_err(|error| error.to_string())?;
+        let mut hook = CombinedMutationHook {
+            claim_mutation: claim_mutation.as_ref(),
+            host_before_mutation: invocation
+                .before_mutation
+                .as_deref()
+                .map(|h| h as &MutationHookFn),
+            checkpoint,
+        };
+        Ok(vesicle_tools::execute(
+            &invocation.root_dir,
+            &assets,
+            &call.name,
+            &call.arguments,
+            Some(&mut hook),
+        ))
+    })
+    .await
+    .map_err(|error| format!("SubAgent tool task failed: {error}"))?
 }
 
 /// Format bounded user-visible progress from a child tool call's arguments.

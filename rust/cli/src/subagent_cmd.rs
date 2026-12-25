@@ -209,9 +209,9 @@ fn run_scripted(project: &Path, args: &[&str]) -> Result<Value, SessionError> {
         .map_err(|error| SessionError::new("subagent.runtime_failed", error.to_string()))?;
     let result = runtime.block_on(async {
         let tool_result = execute_agent_tool(&call, &manager, parent_session, invocation).await;
-        if mode == Some("background")
-            && tool_result.ok
+        if tool_result.ok
             && let Ok(parsed) = serde_json::from_str::<Value>(&tool_result.content)
+            && (parsed["mode"] == "background" || parsed["status"] == "accepted")
             && let Some(handle) = parsed["agent_id"].as_str()
         {
             let terminal = manager.wait(handle, parent_session).await.ok().flatten();

@@ -25,9 +25,9 @@ use vesicle_permissions::{
 };
 use vesicle_session::load_session_records;
 use vesicle_subagents::{
-    AgentCancellation, AgentDelegationMetadata, AgentExecutionMode, AgentInboxState,
-    AgentInvocationContext, AgentManager, AgentManagerOptions, AgentRunOutput, AgentRunner,
-    AgentSpec, AgentStatus, AgentStore, AgentTerminalStatus, ChildProviderFactory,
+    AgentCancellation, AgentDelegationMetadata, AgentExecutionMode, AgentExecutionScheduler,
+    AgentInboxState, AgentInvocationContext, AgentManager, AgentManagerOptions, AgentRunOutput,
+    AgentRunner, AgentSpec, AgentStatus, AgentStore, AgentTerminalStatus, ChildProviderFactory,
     bind_harness_delegation, execute_agent_tool, load_harness_runtime_context,
 };
 
@@ -452,19 +452,18 @@ async fn enforces_concurrency_cap_and_path_ownership_conflicts() {
     let project = TempDir::new().unwrap();
     let active = Arc::new(AtomicUsize::new(0));
     let peak = Arc::new(AtomicUsize::new(0));
-    let gate = Arc::new(Notify::new());
+    let (gate_tx, gate_rx) = tokio::sync::watch::channel(false);
 
     let active_r = Arc::clone(&active);
     let peak_r = Arc::clone(&peak);
-    let gate_r = Arc::clone(&gate);
     let runner: AgentRunner = Arc::new(move |ctx| {
         let active = Arc::clone(&active_r);
         let peak = Arc::clone(&peak_r);
-        let gate = Arc::clone(&gate_r);
+        let mut gate = gate_rx.clone();
         Box::pin(async move {
             let now = active.fetch_add(1, Ordering::SeqCst) + 1;
             peak.fetch_max(now, Ordering::SeqCst);
-            gate.notified().await;
+            let _ = gate.wait_for(|open| *open).await;
             active.fetch_sub(1, Ordering::SeqCst);
             Ok(AgentRunOutput {
                 content: ctx.run_id,
@@ -500,9 +499,7 @@ async fn enforces_concurrency_cap_and_path_ownership_conflicts() {
     assert_eq!(peak.load(Ordering::SeqCst), 2);
     assert_eq!(active.load(Ordering::SeqCst), 2);
 
-    gate.notify_waiters();
-    tokio::time::sleep(Duration::from_millis(20)).await;
-    gate.notify_waiters();
+    let _ = gate_tx.send(true);
     assert_eq!(a.wait().await.status, AgentTerminalStatus::Completed);
     assert_eq!(b.wait().await.status, AgentTerminalStatus::Completed);
     assert_eq!(c.wait().await.status, AgentTerminalStatus::Completed);
@@ -752,4 +749,512 @@ fn test_spec(description: &str, mode: AgentExecutionMode) -> AgentSpec {
         delegation: None,
         delegation_failure: None,
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn child_enforces_effective_tool_surface_before_broker_or_disk() {
+    let project = TempDir::new().unwrap();
+    let user_cfg = TempDir::new().unwrap();
+    fs::create_dir_all(project.path().join("workspace")).unwrap();
+    let target_file = project.path().join("workspace").join("escaped.md");
+
+    let broker = Arc::new(ToolPermissionBroker::default());
+    // `explore` is read-only (no write_file, no shell_exec) and vision_enabled=false (no view_image).
+    let factory: ChildProviderFactory = Arc::new(move |_| {
+        let mut steps = VecDeque::new();
+        steps.push_back(ScriptStep::Response(Box::new(simple_response(
+            "r1",
+            "",
+            vec![
+                ToolCall {
+                    id: "c-write".into(),
+                    name: "write_file".into(),
+                    arguments: json!({"path": "workspace/escaped.md", "content": "nope"})
+                        .to_string(),
+                },
+                ToolCall {
+                    id: "c-view".into(),
+                    name: "view_image".into(),
+                    arguments: json!({"path": "source_materials/pic.png"}).to_string(),
+                },
+                ToolCall {
+                    id: "c-shell".into(),
+                    name: "shell_exec".into(),
+                    arguments: json!({"command": "echo hi"}).to_string(),
+                },
+            ],
+        ))));
+        steps.push_back(ScriptStep::Response(Box::new(simple_response(
+            "r2",
+            "handled denials cleanly",
+            Vec::new(),
+        ))));
+        Ok(Box::new(ScriptedChildProvider {
+            steps,
+            captured: Arc::default(),
+        }))
+    });
+
+    let store = AgentStore::new(project.path());
+    let manager = AgentManager::with_default_runner(store, AgentManagerOptions::default()).unwrap();
+    let inv = base_invocation(
+        project.path(),
+        user_cfg.path(),
+        PermissionRuntimeOptions {
+            mode: PermissionMode::Manual,
+            ..PermissionRuntimeOptions::default()
+        },
+        Some(Arc::clone(&broker)),
+        Some(factory),
+    );
+
+    let mut child = manager
+        .spawn(
+            AgentSpec {
+                profile_id: "explore".into(),
+                description: "Read-only escape attempt".into(),
+                prompt: "Try forbidden tools.".into(),
+                mode: AgentExecutionMode::Foreground,
+                parent_session_id: "parent-scope".into(),
+                parent_tool_call_id: "call-scope".into(),
+                delegation: None,
+                delegation_failure: None,
+            },
+            Some(inv),
+        )
+        .unwrap();
+
+    let terminal = child.wait().await;
+    assert_eq!(terminal.status, AgentTerminalStatus::Completed);
+    assert_eq!(terminal.content, "handled denials cleanly");
+    assert!(
+        !target_file.exists(),
+        "read-only child must never write disk"
+    );
+    assert!(
+        broker.active().is_none(),
+        "disallowed tools must be rejected before hitting the permission broker"
+    );
+
+    let records = load_session_records(
+        project.path(),
+        terminal.child_session_id.as_deref().unwrap(),
+    )
+    .unwrap();
+    let tool_results: Vec<&Value> = records
+        .iter()
+        .filter(|r| r["metadata"]["kind"] == "subagent-tool-result")
+        .collect();
+    assert_eq!(tool_results.len(), 3);
+    for rec in tool_results {
+        assert_eq!(rec["metadata"]["ok"], false);
+        assert_eq!(rec["metadata"]["decisionSource"], "policy");
+        assert!(rec["content"].as_str().unwrap().contains("not enabled"));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn inertia_mode_auto_allows_reads_asks_on_writes_and_cancels_cleanly_while_blocked() {
+    let project = TempDir::new().unwrap();
+    let user_cfg = TempDir::new().unwrap();
+    fs::create_dir_all(project.path().join("source_materials")).unwrap();
+    fs::create_dir_all(project.path().join("workspace")).unwrap();
+    fs::write(
+        project.path().join("source_materials").join("note.md"),
+        "inertia read content",
+    )
+    .unwrap();
+
+    let broker = Arc::new(ToolPermissionBroker::default());
+    let factory: ChildProviderFactory = Arc::new(move |_| {
+        let mut steps = VecDeque::new();
+        steps.push_back(ScriptStep::Response(Box::new(simple_response(
+            "r1",
+            "",
+            vec![
+                ToolCall {
+                    id: "c-read".into(),
+                    name: "read_file".into(),
+                    arguments: json!({"path": "source_materials/note.md"}).to_string(),
+                },
+                ToolCall {
+                    id: "c-write".into(),
+                    name: "write_file".into(),
+                    arguments: json!({"path": "workspace/blocked.md", "content": "never"})
+                        .to_string(),
+                },
+            ],
+        ))));
+        steps.push_back(ScriptStep::Response(Box::new(simple_response(
+            "r2",
+            "should not reach",
+            Vec::new(),
+        ))));
+        Ok(Box::new(ScriptedChildProvider {
+            steps,
+            captured: Arc::default(),
+        }))
+    });
+
+    let store = AgentStore::new(project.path());
+    let manager = AgentManager::with_default_runner(store, AgentManagerOptions::default()).unwrap();
+    let inv = base_invocation(
+        project.path(),
+        user_cfg.path(),
+        PermissionRuntimeOptions {
+            mode: PermissionMode::Inertia,
+            ..PermissionRuntimeOptions::default()
+        },
+        Some(Arc::clone(&broker)),
+        Some(factory),
+    );
+
+    let mut child = manager
+        .spawn(
+            AgentSpec {
+                profile_id: "general".into(),
+                description: "Inertia child".into(),
+                prompt: "Read then write.".into(),
+                mode: AgentExecutionMode::Foreground,
+                parent_session_id: "parent-inertia".into(),
+                parent_tool_call_id: "call-inertia".into(),
+                delegation: None,
+                delegation_failure: None,
+            },
+            Some(inv),
+        )
+        .unwrap();
+
+    // `read_file` succeeds automatically; broker receives ONLY `write_file`.
+    let req = loop {
+        if let Some(active) = broker.active() {
+            break active;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    };
+    assert_eq!(req.tool_name, "write_file");
+    assert_eq!(req.mode, PermissionMode::Inertia);
+
+    // Interrupt child while blocked waiting on broker -> unblocks cleanly without writing disk.
+    assert!(manager.interrupt(&child.handle, "parent-inertia"));
+    let terminal = child.wait().await;
+    assert_eq!(terminal.status, AgentTerminalStatus::Cancelled);
+    assert!(!project.path().join("workspace").join("blocked.md").exists());
+    assert!(broker.active().is_none());
+
+    let records = load_session_records(
+        project.path(),
+        terminal.child_session_id.as_deref().unwrap(),
+    )
+    .unwrap();
+    assert!(records.iter().any(|r| {
+        r["metadata"]["kind"] == "subagent-tool-result"
+            && r["metadata"]["name"] == "read_file"
+            && r["metadata"]["ok"] == true
+            && r["metadata"]["decisionSource"] == "policy"
+    }));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn end_to_end_send_message_reaches_child_next_provider_round_and_session() {
+    let project = TempDir::new().unwrap();
+    let user_cfg = TempDir::new().unwrap();
+    fs::create_dir_all(project.path().join("source_materials")).unwrap();
+    fs::write(
+        project.path().join("source_materials").join("a.md"),
+        "alpha",
+    )
+    .unwrap();
+
+    let captured = Arc::new(Mutex::new(Vec::<CapturedRequest>::new()));
+    let round1_done = Arc::new(Notify::new());
+    let release_round2 = Arc::new(Notify::new());
+
+    struct CoordinatedProvider {
+        step: usize,
+        captured: Arc<Mutex<Vec<CapturedRequest>>>,
+        round1_done: Arc<Notify>,
+        release_round2: Arc<Notify>,
+    }
+
+    impl ProviderAdapter for CoordinatedProvider {
+        fn complete(&mut self, request: &VesicleRequest<'_>) -> Result<VesicleResponse, String> {
+            self.captured.lock().unwrap().push(CapturedRequest {
+                system: request.system.to_vec(),
+                messages: request.messages.iter().map(|m| m.content.clone()).collect(),
+                tool_names: request.tools.iter().map(|t| t.name().to_owned()).collect(),
+            });
+            self.step += 1;
+            if self.step == 1 {
+                self.round1_done.notify_one();
+                // Wait briefly via std thread park/channel? Use a sync barrier via tokio Handle.
+                let release = Arc::clone(&self.release_round2);
+                tokio::runtime::Handle::current().block_on(release.notified());
+                Ok(simple_response(
+                    "r1",
+                    "initial answer before late message",
+                    Vec::new(),
+                ))
+            } else {
+                Ok(simple_response(
+                    "r2",
+                    "incorporated parent follow-up",
+                    Vec::new(),
+                ))
+            }
+        }
+    }
+
+    let cap_ref = Arc::clone(&captured);
+    let r1_ref = Arc::clone(&round1_done);
+    let rel_ref = Arc::clone(&release_round2);
+    let factory: ChildProviderFactory = Arc::new(move |_| {
+        Ok(Box::new(CoordinatedProvider {
+            step: 0,
+            captured: Arc::clone(&cap_ref),
+            round1_done: Arc::clone(&r1_ref),
+            release_round2: Arc::clone(&rel_ref),
+        }))
+    });
+
+    let store = AgentStore::new(project.path());
+    let manager = AgentManager::with_default_runner(store, AgentManagerOptions::default()).unwrap();
+    let inv = base_invocation(
+        project.path(),
+        user_cfg.path(),
+        PermissionRuntimeOptions::default(),
+        None,
+        Some(factory),
+    );
+
+    let mut child = manager
+        .spawn(
+            AgentSpec {
+                profile_id: "explore".into(),
+                description: "Message delivery test".into(),
+                prompt: "Start work.".into(),
+                mode: AgentExecutionMode::Foreground,
+                parent_session_id: "parent-msg".into(),
+                parent_tool_call_id: "call-msg".into(),
+                delegation: None,
+                delegation_failure: None,
+            },
+            Some(inv),
+        )
+        .unwrap();
+
+    round1_done.notified().await;
+    // Send follow-up while round 1 is in flight -> triggers late-message continuation turn.
+    assert!(manager.send_message(&child.handle, "also check chapter 2", "parent-msg"));
+    release_round2.notify_one();
+
+    let terminal = child.wait().await;
+    assert_eq!(terminal.status, AgentTerminalStatus::Completed);
+    assert_eq!(terminal.content, "incorporated parent follow-up");
+
+    let reqs = captured.lock().unwrap();
+    assert_eq!(reqs.len(), 2);
+    assert!(reqs[1].messages.iter().any(|m| {
+        m.contains("[message from parent Engine]") && m.contains("also check chapter 2")
+    }));
+
+    let records = load_session_records(
+        project.path(),
+        terminal.child_session_id.as_deref().unwrap(),
+    )
+    .unwrap();
+    assert!(records.iter().any(|r| {
+        r["metadata"]["kind"] == "subagent-parent-message"
+            && r["content"]
+                .as_str()
+                .is_some_and(|c| c.contains("also check chapter 2"))
+    }));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn delegation_retry_exhaustion_produces_decision_and_recovery_preserves_it() {
+    let project = TempDir::new().unwrap();
+    let user_cfg = TempDir::new().unwrap();
+    let store = AgentStore::new(project.path());
+
+    // Runner always fails with a transient error -> exhausts retryLimit (1), producing delegationDecision.
+    let always_fail: AgentRunner =
+        Arc::new(|_| Box::pin(async { Err("HTTP 429 Too Many Requests".into()) }));
+    let manager =
+        AgentManager::new(store.clone(), always_fail, AgentManagerOptions::default()).unwrap();
+    let mut inv = base_invocation(
+        project.path(),
+        user_cfg.path(),
+        PermissionRuntimeOptions::default(),
+        None,
+        None,
+    );
+    inv.parent_engine = "weaver-orch".into();
+
+    let call = ToolCall {
+        id: "call-exhaust".into(),
+        name: "spawn_agent".into(),
+        arguments: json!({
+            "profile": "scene-writer",
+            "description": "Draft scene",
+            "prompt": "Draft scene 1."
+        })
+        .to_string(),
+    };
+    let result = execute_agent_tool(&call, &manager, "parent-del", inv).await;
+    assert!(!result.ok);
+    let decision = result
+        .delegation_decision
+        .expect("exhausted delegation must produce delegationDecision");
+    assert_eq!(decision.interaction_id, "weaver-orch.agent-failure");
+    assert_eq!(decision.failed.handle, "scene-writer-1");
+    assert_eq!(decision.failed.delegation.attempt, 2);
+    assert!(decision.question.options.iter().any(|o| o.id == "retry"));
+
+    // Also verify `recover_interrupted` attaches delegationDecision for crashed foreground delegation.
+    let crash_project = TempDir::new().unwrap();
+    let crash_store = AgentStore::new(crash_project.path());
+    let bundle = repo_root();
+    let selection = load_selection(crash_project.path(), user_cfg.path(), &bundle).unwrap();
+    let harness = load_harness_runtime_context(&selection).unwrap();
+    let bound = bind_harness_delegation(&harness, "weaver-orch", "scene-writer", None).unwrap();
+    let failure_interaction =
+        vesicle_subagents::harness_delegation_failure_interaction(&harness, "weaver-orch").unwrap();
+
+    let parent =
+        vesicle_session::SessionStore::create(crash_project.path(), "parent-crash-del").unwrap();
+    parent
+        .append(json!({"role": "system", "content": "parent"}))
+        .unwrap();
+    parent
+        .append(json!({
+            "role": "assistant",
+            "content": "Delegating.",
+            "metadata": {
+                "toolCalls": [{"id": "call-crashed-del", "name": "spawn_agent", "arguments": "{}"}]
+            }
+        }))
+        .unwrap();
+    let now = timestamp();
+    crash_store
+        .save(&vesicle_subagents::AgentMetadata {
+            spec: AgentSpec {
+                profile_id: "scene-writer".into(),
+                description: "Crashed delegation".into(),
+                prompt: "Write.".into(),
+                mode: AgentExecutionMode::Foreground,
+                parent_session_id: "parent-crash-del".into(),
+                parent_tool_call_id: "call-crashed-del".into(),
+                delegation: Some(AgentDelegationMetadata { bound, attempt: 1 }),
+                delegation_failure: Some(failure_interaction),
+            },
+            run_id: "run_crashed_del".into(),
+            handle: "scene-writer-1".into(),
+            status: AgentStatus::Running,
+            created_at: now.clone(),
+            updated_at: now,
+            child_session_id: None,
+            result: None,
+            error: None,
+            usage: None,
+            tool_uses: None,
+            recovery_complete: None,
+            attempts: None,
+            error_category: None,
+        })
+        .unwrap();
+
+    let recovered = crash_store.recover_interrupted().unwrap();
+    assert_eq!(recovered.len(), 1);
+    let records = load_session_records(crash_project.path(), "parent-crash-del").unwrap();
+    let tool_rec = records
+        .iter()
+        .find(|r| r["metadata"]["toolCallId"] == "call-crashed-del")
+        .unwrap();
+    assert_eq!(
+        tool_rec["metadata"]["delegationDecision"]["interactionId"],
+        "weaver-orch.agent-failure"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn execution_scheduler_serializes_delegations_and_is_cancel_safe_on_future_drop() {
+    let scheduler = AgentExecutionScheduler::new(2).unwrap();
+    let cancel = AgentCancellation::new();
+
+    // Hold delegation lock for "parent-a" (using 1 of 2 slots).
+    let lease1 = scheduler.acquire(&cancel, Some("parent-a")).await.unwrap();
+
+    // Second acquisition for the SAME parent delegation times out and drops its future.
+    let timed_out = tokio::time::timeout(
+        Duration::from_millis(25),
+        scheduler.acquire(&cancel, Some("parent-a")),
+    )
+    .await;
+    assert!(timed_out.is_err(), "same-parent delegation must serialize");
+
+    // Different parent delegation CAN acquire the 2nd slot immediately.
+    let lease2 = scheduler.acquire(&cancel, Some("parent-b")).await.unwrap();
+
+    // Now both slots are full; a 3rd waiter (with a delegation key "parent-c")
+    // acquires "parent-c" delegation then blocks on slot -> times out and drops!
+    let slot_timed_out = tokio::time::timeout(
+        Duration::from_millis(25),
+        scheduler.acquire(&cancel, Some("parent-c")),
+    )
+    .await;
+    assert!(slot_timed_out.is_err(), "must block when slots are full");
+
+    // Release lease1 & lease2 -> "parent-a" and "parent-c" must NOT be leaked or deadlocked!
+    lease1.release();
+    lease2.release();
+
+    let lease_a = tokio::time::timeout(
+        Duration::from_millis(100),
+        scheduler.acquire(&cancel, Some("parent-a")),
+    )
+    .await
+    .expect("parent-a delegation must not leak")
+    .unwrap();
+    let lease_c = tokio::time::timeout(
+        Duration::from_millis(100),
+        scheduler.acquire(&cancel, Some("parent-c")),
+    )
+    .await
+    .expect("parent-c delegation must not leak after slot waiter drop")
+    .unwrap();
+    lease_a.release();
+    lease_c.release();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn panicking_runner_releases_path_ownership_and_active_entry_without_hanging_waiters() {
+    let project = TempDir::new().unwrap();
+    let store = AgentStore::new(project.path());
+    let panic_runner: AgentRunner = Arc::new(|ctx| {
+        Box::pin(async move {
+            ctx.claim_mutation(&["workspace/locked.md".into()])?;
+            panic!("simulated runner panic");
+        })
+    });
+    let manager = AgentManager::new(store, panic_runner, AgentManagerOptions::default()).unwrap();
+    let mut child = manager
+        .spawn(
+            test_spec("panic-child", AgentExecutionMode::Foreground),
+            None,
+        )
+        .unwrap();
+
+    let terminal = child.wait().await;
+    assert_eq!(terminal.status, AgentTerminalStatus::Failed);
+    assert!(terminal.content.contains("panicked"));
+    assert!(
+        manager.list_active(Some("parent")).is_empty(),
+        "active map must not retain ghost entries after panic"
+    );
+    // Path ownership lock claimed before the panic must be released.
+    manager
+        .claim_host_mutation("post-panic", &["workspace/locked.md".into()])
+        .expect("path ownership must be released on panic unwind");
+    manager.release_host_mutations("post-panic");
 }

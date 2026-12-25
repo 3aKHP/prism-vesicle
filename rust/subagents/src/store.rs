@@ -1,7 +1,7 @@
 use std::{
     collections::{BTreeMap, HashSet},
-    fs::{self, OpenOptions},
-    io::Write,
+    fs::{self, File, OpenOptions},
+    io::{Read, Write},
     path::{Path, PathBuf},
 };
 
@@ -10,6 +10,7 @@ use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use vesicle_permissions::{new_uuid, timestamp};
 use vesicle_session::{SessionStore, load_session_records};
+use vesicle_tools::guarded_fs::Directory;
 
 use crate::{
     driver::{HarnessAdapterErrorCategory, HarnessDelegationDecision, HarnessDelegationFailedRun},
@@ -71,33 +72,20 @@ impl AgentStore {
     }
 
     pub fn save(&self, metadata: &AgentMetadata) -> Result<(), String> {
+        safe_id(&metadata.run_id, "agent run id")?;
         fs::create_dir_all(&self.directory)
             .map_err(|error| format!("Cannot create subagents directory: {error}"))?;
-        let path = self.metadata_path(&metadata.run_id)?;
-        let temp_id = new_uuid().map_err(|error| error.to_string())?;
-        let temporary = self
-            .directory
-            .join(format!("{}.{temp_id}.tmp", metadata.run_id));
         let mut payload = serde_json::to_string_pretty(metadata)
             .map_err(|error| format!("Cannot serialize SubAgent metadata: {error}"))?;
         payload.push('\n');
-        let mut file = OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .open(&temporary)
-            .map_err(|error| format!("Cannot stage SubAgent metadata: {error}"))?;
-        file.write_all(payload.as_bytes())
-            .and_then(|_| file.sync_all())
-            .map_err(|error| {
-                let _ = fs::remove_file(&temporary);
-                format!("Cannot write SubAgent metadata: {error}")
-            })?;
-        drop(file);
-        fs::rename(&temporary, &path).map_err(|error| {
-            let _ = fs::remove_file(&temporary);
-            format!("Cannot publish SubAgent metadata: {error}")
-        })?;
-        Ok(())
+        let dir = Directory::open(&self.directory)
+            .map_err(|error| format!("Cannot open subagents directory: {error}"))?;
+        dir.write_regular(
+            &format!("{}.json", metadata.run_id),
+            payload.as_bytes(),
+            Some(0o600),
+        )
+        .map_err(|error| format!("Cannot publish SubAgent metadata: {error}"))
     }
 
     pub fn load(&self, run_id: &str) -> Result<Option<AgentMetadata>, String> {
@@ -279,11 +267,17 @@ impl AgentStore {
         parent_session_id: &str,
         state: Option<AgentInboxState>,
     ) -> Result<Vec<AgentInboxEntry>, String> {
-        let source = match fs::read_to_string(self.inbox_path(parent_session_id)) {
-            Ok(source) => source,
+        let mut file = match File::open(self.inbox_path(parent_session_id)) {
+            Ok(file) => file,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
             Err(error) => return Err(format!("Cannot read SubAgent inbox: {error}")),
         };
+        file.lock_shared()
+            .map_err(|error| format!("Cannot lock SubAgent inbox for reading: {error}"))?;
+        let mut source = String::new();
+        let read_result = file.read_to_string(&mut source);
+        let _ = file.unlock();
+        read_result.map_err(|error| format!("Cannot read SubAgent inbox: {error}"))?;
         let mut order: Vec<String> = Vec::new();
         let mut entries: BTreeMap<String, AgentInboxEntry> = BTreeMap::new();
         for line in source.lines().filter(|line| !line.trim().is_empty()) {
@@ -491,14 +485,26 @@ impl AgentStore {
         let mut line = serde_json::to_string(event)
             .map_err(|error| format!("Cannot serialize inbox event: {error}"))?;
         line.push('\n');
+        let path = self.inbox_path(parent_session_id);
+        let existed = path.exists();
         let mut file = OpenOptions::new()
             .create(true)
             .append(true)
-            .open(self.inbox_path(parent_session_id))
+            .open(&path)
             .map_err(|error| format!("Cannot open subagent inbox: {error}"))?;
-        file.write_all(line.as_bytes())
-            .and_then(|_| file.sync_all())
-            .map_err(|error| format!("Cannot append subagent inbox event: {error}"))?;
+        file.lock()
+            .map_err(|error| format!("Cannot lock subagent inbox: {error}"))?;
+        let write_result = file
+            .write_all(line.as_bytes())
+            .and_then(|_| file.sync_all());
+        let _ = file.unlock();
+        write_result.map_err(|error| format!("Cannot append subagent inbox event: {error}"))?;
+        if !existed {
+            #[cfg(unix)]
+            if let Ok(dir) = File::open(&self.inbox_directory) {
+                let _ = dir.sync_all();
+            }
+        }
         Ok(())
     }
 }

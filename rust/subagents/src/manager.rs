@@ -5,7 +5,7 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-use tokio::sync::watch;
+use tokio::{sync::watch, task::JoinHandle};
 use vesicle_permissions::{new_uuid, timestamp};
 
 use crate::{
@@ -39,18 +39,129 @@ struct ActiveAgent {
 pub struct SpawnedAgent {
     pub run_id: String,
     pub handle: String,
+    parent_session_id: String,
+    profile_id: String,
+    description: String,
+    mode: AgentExecutionMode,
     completion: watch::Receiver<Option<AgentTerminalResult>>,
 }
 
 impl SpawnedAgent {
+    /// Wait for the spawned SubAgent to reach a terminal state. Never panics
+    /// even if the supervisor task unexpectedly terminated before publishing.
     pub async fn wait(&mut self) -> AgentTerminalResult {
-        self.completion
-            .wait_for(Option::is_some)
-            .await
-            .expect("agent task publishes terminal result")
-            .as_ref()
-            .expect("terminal result")
-            .clone()
+        match self.completion.wait_for(Option::is_some).await {
+            Ok(guard) => guard.as_ref().expect("wait_for guaranteed Some").clone(),
+            Err(_) => AgentTerminalResult {
+                run_id: self.run_id.clone(),
+                handle: self.handle.clone(),
+                parent_session_id: self.parent_session_id.clone(),
+                profile_id: self.profile_id.clone(),
+                description: self.description.clone(),
+                mode: self.mode,
+                status: AgentTerminalStatus::Failed,
+                content: "SubAgent task terminated unexpectedly before publishing a result.".into(),
+                child_session_id: None,
+                usage: None,
+                tool_uses: None,
+                delegation: None,
+                attempts: None,
+                error_category: Some(HarnessAdapterErrorCategory::Failed),
+            },
+        }
+    }
+}
+
+/// RAII unwind guard guaranteeing path ownership release, `active` table
+/// cleanup, parent-signal forwarder abort, and fallback failure publication
+/// even if a custom runner panics.
+struct ActiveCleanupGuard {
+    manager: Arc<AgentManager>,
+    run_id: String,
+    handle: String,
+    spec: AgentSpec,
+    parent_forwarder: Option<JoinHandle<()>>,
+    tx: Option<watch::Sender<Option<AgentTerminalResult>>>,
+}
+
+impl ActiveCleanupGuard {
+    fn complete(mut self, result: AgentTerminalResult) {
+        if let Some(forwarder) = self.parent_forwarder.take() {
+            forwarder.abort();
+        }
+        self.manager.path_ownership.release(&self.run_id);
+        if let Some(tx) = self.tx.take() {
+            let _ = tx.send(Some(result));
+        }
+        self.manager
+            .active
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.run_id);
+    }
+}
+
+impl Drop for ActiveCleanupGuard {
+    fn drop(&mut self) {
+        if let Some(forwarder) = self.parent_forwarder.take() {
+            forwarder.abort();
+        }
+        self.manager.path_ownership.release(&self.run_id);
+        let removed = self
+            .manager
+            .active
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.run_id);
+        if let Some(tx) = self.tx.take() {
+            let content = "SubAgent runner panicked unexpectedly.".to_owned();
+            let mut metadata = removed
+                .map(|a| a.metadata)
+                .unwrap_or_else(|| AgentMetadata {
+                    spec: self.spec.clone(),
+                    run_id: self.run_id.clone(),
+                    handle: self.handle.clone(),
+                    status: AgentStatus::Failed,
+                    created_at: timestamp(),
+                    updated_at: timestamp(),
+                    child_session_id: None,
+                    result: None,
+                    error: None,
+                    usage: None,
+                    tool_uses: None,
+                    recovery_complete: None,
+                    attempts: None,
+                    error_category: None,
+                });
+            metadata.status = AgentStatus::Failed;
+            metadata.error = Some(content.clone());
+            metadata.error_category = Some(HarnessAdapterErrorCategory::Failed);
+            metadata.updated_at = timestamp();
+            let result = AgentTerminalResult {
+                run_id: self.run_id.clone(),
+                handle: self.handle.clone(),
+                parent_session_id: self.spec.parent_session_id.clone(),
+                profile_id: self.spec.profile_id.clone(),
+                description: self.spec.description.clone(),
+                mode: self.spec.mode,
+                status: AgentTerminalStatus::Failed,
+                content,
+                child_session_id: metadata.child_session_id.clone(),
+                usage: metadata.usage.clone(),
+                tool_uses: metadata.tool_uses,
+                delegation: metadata.spec.delegation.clone(),
+                attempts: metadata.attempts.clone(),
+                error_category: Some(HarnessAdapterErrorCategory::Failed),
+            };
+            let _ = self.manager.store.save(&metadata);
+            if metadata.spec.mode == AgentExecutionMode::Background {
+                let _ = self.manager.store.enqueue(&metadata, &result);
+            }
+            self.manager.emit(AgentRuntimeEvent::AgentCompleted {
+                result: Box::new(result.clone()),
+            });
+            let _ = tx.send(Some(result));
+        }
     }
 }
 
@@ -172,7 +283,7 @@ impl AgentManager {
 
         let (tx, rx) = watch::channel(None);
         {
-            let mut active = self.active.lock().expect("active agents lock");
+            let mut active = self.active.lock().unwrap_or_else(|e| e.into_inner());
             active.insert(
                 run_id.clone(),
                 ActiveAgent {
@@ -185,29 +296,32 @@ impl AgentManager {
         }
 
         let manager = Arc::clone(self);
-        let task_run_id = run_id.clone();
+        let guard = ActiveCleanupGuard {
+            manager: Arc::clone(self),
+            run_id: run_id.clone(),
+            handle: handle.clone(),
+            spec: spec.clone(),
+            parent_forwarder,
+            tx: Some(tx),
+        };
         tokio::spawn(async move {
             let result = manager.execute(metadata, cancellation, invocation).await;
-            if let Some(forwarder) = parent_forwarder {
-                forwarder.abort();
-            }
-            let _ = tx.send(Some(result));
-            manager
-                .active
-                .lock()
-                .expect("active agents lock")
-                .remove(&task_run_id);
+            guard.complete(result);
         });
 
         Ok(SpawnedAgent {
             run_id,
             handle,
+            parent_session_id: spec.parent_session_id,
+            profile_id: spec.profile_id,
+            description: spec.description,
+            mode: spec.mode,
             completion: rx,
         })
     }
 
     pub fn interrupt(&self, reference: &str, parent_session_id: &str) -> bool {
-        let active = self.active.lock().expect("active agents lock");
+        let active = self.active.lock().unwrap_or_else(|e| e.into_inner());
         let Some(entry) = find_active(&active, reference, parent_session_id, true) else {
             return false;
         };
@@ -220,7 +334,7 @@ impl AgentManager {
         if trimmed.is_empty() {
             return false;
         }
-        let mut active = self.active.lock().expect("active agents lock");
+        let mut active = self.active.lock().unwrap_or_else(|e| e.into_inner());
         let Some(entry) = find_active_mut(&mut active, reference, parent_session_id, true) else {
             return false;
         };
@@ -229,7 +343,7 @@ impl AgentManager {
     }
 
     pub fn list_active(&self, parent_session_id: Option<&str>) -> Vec<AgentMetadata> {
-        let active = self.active.lock().expect("active agents lock");
+        let active = self.active.lock().unwrap_or_else(|e| e.into_inner());
         active
             .values()
             .map(|entry| entry.metadata.clone())
@@ -245,7 +359,7 @@ impl AgentManager {
         parent_session_id: &str,
     ) -> Result<Option<AgentTerminalResult>, String> {
         let rx = {
-            let active = self.active.lock().expect("active agents lock");
+            let active = self.active.lock().unwrap_or_else(|e| e.into_inner());
             find_active(&active, reference, parent_session_id, false)
                 .map(|entry| entry.completion.clone())
         };
@@ -305,8 +419,7 @@ impl AgentManager {
             Ok(lease) => lease,
             Err(error) => {
                 let result = self.fail_before_or_during(&mut metadata, &cancellation, &error);
-                self.finish(&metadata, &result);
-                return result;
+                return self.finish(&mut metadata, result);
             }
         };
 
@@ -327,7 +440,10 @@ impl AgentManager {
     ) -> AgentTerminalResult {
         metadata.status = AgentStatus::Running;
         metadata.updated_at = timestamp();
-        let _ = self.store.save(metadata);
+        if let Err(error) = self.store.save(metadata) {
+            let result = self.fail_before_or_during(metadata, cancellation, &error);
+            return self.finish(metadata, result);
+        }
         self.update_active(metadata);
         self.emit(AgentRuntimeEvent::AgentStarted {
             agent: Box::new(metadata.clone()),
@@ -357,7 +473,7 @@ impl AgentManager {
                 let manager = Arc::clone(self);
                 let run_id = run_id.clone();
                 Arc::new(move || {
-                    let mut active = manager.active.lock().expect("active agents lock");
+                    let mut active = manager.active.lock().unwrap_or_else(|e| e.into_inner());
                     active
                         .get_mut(&run_id)
                         .map(|entry| std::mem::take(&mut entry.messages))
@@ -373,7 +489,7 @@ impl AgentManager {
                     let is_active = manager
                         .active
                         .lock()
-                        .expect("active agents lock")
+                        .unwrap_or_else(|e| e.into_inner())
                         .contains_key(&run_id);
                     if !is_active {
                         return Err(format!("SubAgent is no longer active: {handle}."));
@@ -385,11 +501,12 @@ impl AgentManager {
             let register_child_session = {
                 let manager = Arc::clone(self);
                 let run_id = run_id.clone();
+                let handle = handle.clone();
                 Arc::new(move |child_session_id: String| {
                     let updated = {
-                        let mut active = manager.active.lock().expect("active agents lock");
+                        let mut active = manager.active.lock().unwrap_or_else(|e| e.into_inner());
                         let Some(entry) = active.get_mut(&run_id) else {
-                            return Err(format!("SubAgent is no longer active: {run_id}."));
+                            return Err(format!("SubAgent is no longer active: {handle}."));
                         };
                         entry.metadata.child_session_id = Some(child_session_id);
                         entry.metadata.updated_at = timestamp();
@@ -412,11 +529,10 @@ impl AgentManager {
             );
 
             let outcome = (self.runner)(context).await;
-            // Sync any child_session_id registered during the run.
             if let Some(latest_child_session) = self
                 .active
                 .lock()
-                .expect("active agents lock")
+                .unwrap_or_else(|e| e.into_inner())
                 .get(&run_id)
                 .and_then(|entry| entry.metadata.child_session_id.clone())
             {
@@ -465,8 +581,7 @@ impl AgentManager {
                         attempts: metadata.attempts.clone(),
                         error_category: None,
                     };
-                    self.finish(metadata, &result);
-                    return result;
+                    return self.finish(metadata, result);
                 }
                 Err(error) => {
                     let cancelled = cancellation.is_cancelled() || is_cancel_message(&error);
@@ -504,7 +619,11 @@ impl AgentManager {
                                 del.attempt = next_attempt;
                             }
                             metadata.updated_at = timestamp();
-                            let _ = self.store.save(metadata);
+                            if let Err(save_err) = self.store.save(metadata) {
+                                let result =
+                                    self.fail_before_or_during(metadata, cancellation, &save_err);
+                                return self.finish(metadata, result);
+                            }
                             self.update_active(metadata);
                             self.emit(AgentRuntimeEvent::AgentProgress {
                                 run_id: metadata.run_id.clone(),
@@ -542,8 +661,7 @@ impl AgentManager {
                         attempts: metadata.attempts.clone(),
                         error_category: metadata.error_category,
                     };
-                    self.finish(metadata, &result);
-                    return result;
+                    return self.finish(metadata, result);
                 }
             }
         }
@@ -602,24 +720,50 @@ impl AgentManager {
         }
     }
 
-    fn finish(&self, metadata: &AgentMetadata, result: &AgentTerminalResult) {
-        let _ = self.store.save(metadata);
-        self.update_active(metadata);
+    /// Persist terminal metadata and (for non-cancelled background runs) enqueue
+    /// into the durable parent inbox. Surfaces any durability failure explicitly
+    /// instead of silently reporting success.
+    fn finish(
+        &self,
+        metadata: &mut AgentMetadata,
+        mut result: AgentTerminalResult,
+    ) -> AgentTerminalResult {
+        let mut durability_errors = Vec::new();
+        if let Err(err) = self.store.save(metadata) {
+            durability_errors.push(err);
+        }
         if metadata.spec.mode == AgentExecutionMode::Background
             && result.status != AgentTerminalStatus::Cancelled
+            && let Err(err) = self.store.enqueue(metadata, &result)
         {
-            let _ = self.store.enqueue(metadata, result);
+            durability_errors.push(err);
         }
+        if !durability_errors.is_empty() {
+            let combined = format!(
+                "SubAgent durability error: {}",
+                durability_errors.join("; ")
+            );
+            metadata.status = AgentStatus::Failed;
+            metadata.error = Some(combined.clone());
+            metadata.error_category = Some(HarnessAdapterErrorCategory::Failed);
+            metadata.updated_at = timestamp();
+            result.status = AgentTerminalStatus::Failed;
+            result.content = combined;
+            result.error_category = Some(HarnessAdapterErrorCategory::Failed);
+            let _ = self.store.save(metadata);
+        }
+        self.update_active(metadata);
         self.emit(AgentRuntimeEvent::AgentCompleted {
             result: Box::new(result.clone()),
         });
+        result
     }
 
     fn update_active(&self, metadata: &AgentMetadata) {
         if let Some(entry) = self
             .active
             .lock()
-            .expect("active agents lock")
+            .unwrap_or_else(|e| e.into_inner())
             .get_mut(&metadata.run_id)
         {
             entry.metadata = metadata.clone();

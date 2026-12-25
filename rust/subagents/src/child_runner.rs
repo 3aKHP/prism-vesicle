@@ -1,5 +1,6 @@
-use vesicle_agent_loop::provider::VesicleRequest;
-use vesicle_harness::AssetStack;
+use std::collections::HashSet;
+
+use vesicle_agent_loop::provider::{ToolDefinition, VesicleRequest};
 
 use crate::{
     child_bootstrap::{bootstrap_child_agent, prepare_provider_messages},
@@ -13,22 +14,35 @@ use crate::{
 };
 
 /// Execute a bootstrapped child SubAgent for up to `profile.max_turns` provider
-/// rounds, relaying tool permissions through the parent broker and draining
-/// parent messages at turn boundaries.
+/// rounds, offloading blocking bootstrap/provider/tool I/O off Tokio async
+/// workers, enforcing `runtime.tools` on every call, relaying tool permissions
+/// through the parent broker, and draining parent messages at turn boundaries.
 pub async fn run_child_agent(context: AgentRunContext) -> Result<AgentRunOutput, String> {
     let invocation = context
         .invocation
-        .as_ref()
+        .clone()
         .ok_or_else(|| "SubAgent invocation context is missing.".to_owned())?;
 
-    let mut runtime = bootstrap_child_agent(
-        &context.run_id,
-        &context.handle,
-        &context.spec,
-        invocation,
-        &|child_session_id| context.register_child_session(child_session_id),
-    )?;
+    let runtime = {
+        let run_id = context.run_id.clone();
+        let handle = context.handle.clone();
+        let spec = context.spec.clone();
+        let inv = invocation.clone();
+        let register = context.register_child_session_arc();
+        tokio::task::spawn_blocking(move || {
+            bootstrap_child_agent(&run_id, &handle, &spec, &inv, &|id| register(id))
+        })
+        .await
+        .map_err(|error| format!("SubAgent bootstrap task failed: {error}"))??
+    };
+
+    let allowed_tools: HashSet<String> = runtime
+        .tools
+        .iter()
+        .map(|tool: &ToolDefinition| tool.name().to_owned())
+        .collect();
     let mut state = ChildRunState::new(runtime.messages, runtime.checkpoint_message_id);
+    let mut provider = Some(runtime.provider);
 
     for iteration in 0..runtime.profile.max_turns {
         if context.cancellation.is_cancelled() {
@@ -49,18 +63,42 @@ pub async fn run_child_agent(context: AgentRunContext) -> Result<AgentRunOutput,
             &state.messages,
             invocation.vision_enabled,
         )?;
-        let request = VesicleRequest {
-            id: runtime.session.session_id(),
-            model: &invocation.model,
-            system: &runtime.system_prompts,
-            messages: &provider_messages,
-            tools: &runtime.tools,
-            generation: invocation.generation,
-        };
 
-        let response = run_child_provider_round(runtime.provider.as_mut(), &request, &|text| {
-            context.on_progress(text);
-        })?;
+        let mut active_provider = provider
+            .take()
+            .ok_or_else(|| "SubAgent provider handle was lost.".to_owned())?;
+        let session_id = runtime.session.session_id().to_owned();
+        let model = invocation.model.clone();
+        let system_prompts = runtime.system_prompts.clone();
+        let tools = runtime.tools.clone();
+        let generation = invocation.generation;
+        let cancellation = context.cancellation.clone();
+        let on_progress = context.on_progress_sink();
+
+        let (returned_provider, round_result) = tokio::task::spawn_blocking(move || {
+            let request = VesicleRequest {
+                id: &session_id,
+                model: &model,
+                system: &system_prompts,
+                messages: &provider_messages,
+                tools: &tools,
+                generation,
+            };
+            let result = run_child_provider_round(
+                active_provider.as_mut(),
+                &request,
+                &cancellation,
+                &|text| {
+                    on_progress(text.to_owned());
+                },
+            );
+            (active_provider, result)
+        })
+        .await
+        .map_err(|error| format!("SubAgent provider round task failed: {error}"))?;
+        provider = Some(returned_provider);
+
+        let response = round_result?;
         if context.cancellation.is_cancelled() {
             return Err("SubAgent was cancelled.".into());
         }
@@ -87,12 +125,6 @@ pub async fn run_child_agent(context: AgentRunContext) -> Result<AgentRunOutput,
             return Ok(complete_child_run(&state, &response, &runtime.session));
         }
 
-        let assets = AssetStack::new(
-            &runtime.selection,
-            &invocation.root_dir,
-            &invocation.user_config_dir,
-            &invocation.bundle_dir,
-        );
         for call in &calls {
             if context.cancellation.is_cancelled() {
                 return Err("SubAgent was cancelled.".into());
@@ -100,15 +132,16 @@ pub async fn run_child_agent(context: AgentRunContext) -> Result<AgentRunOutput,
             context.on_progress(agent_tool_progress(call));
             let execution = execute_child_tool(ChildToolContext {
                 call,
+                allowed_tools: &allowed_tools,
                 run_id: &context.run_id,
                 handle: &context.handle,
                 spec: &context.spec,
                 cancellation: &context.cancellation,
-                invocation,
-                assets: &assets,
+                invocation: &invocation,
+                selection: &runtime.selection,
                 session: &runtime.session,
                 checkpoint_message_id: &state.checkpoint_message_id,
-                claim_mutation: context.claim_mutation_hook(),
+                claim_mutation: context.claim_mutation_arc(),
             })
             .await?;
             record_child_tool_result(

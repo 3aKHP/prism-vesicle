@@ -56,8 +56,8 @@ pub use store::{
     AgentStore, INTERRUPTED_ERROR, legacy_agent_handle, terminal_result_from_metadata,
 };
 pub use tool_scope::{
-    UNSUPPORTED_CHILD_TOOL_NAMES, assert_child_tool_declaration, is_unsupported_child_tool,
-    resolve_child_tools,
+    UNSUPPORTED_CHILD_TOOL_NAMES, assert_child_tool_declaration, host_web_tool_definitions,
+    is_unsupported_child_tool, resolve_child_tools,
 };
 pub use tools::{
     AGENT_TOOL_NAMES, agent_terminal_tool_result, agent_tool_definitions, execute_agent_tool,

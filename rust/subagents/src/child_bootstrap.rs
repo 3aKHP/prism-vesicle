@@ -1,4 +1,4 @@
-use std::path::Path;
+use std::{path::Path, sync::Arc};
 
 use serde_json::{Map, Value, json};
 use vesicle_agent_loop::provider::{MessageRole, ProviderAdapter, ToolDefinition, VesicleMessage};
@@ -16,7 +16,7 @@ use crate::{
 };
 
 pub struct ChildAgentBootstrap {
-    pub selection: Selection,
+    pub selection: Arc<Selection>,
     pub provider: Box<dyn ProviderAdapter + Send>,
     pub profile: AgentProfile,
     pub system_prompts: Vec<String>,
@@ -24,7 +24,6 @@ pub struct ChildAgentBootstrap {
     pub session: SessionStore,
     pub checkpoint_message_id: String,
     pub messages: Vec<VesicleMessage>,
-    pub built_in_search_enabled: bool,
 }
 
 pub fn bootstrap_child_agent(
@@ -159,7 +158,7 @@ pub fn bootstrap_child_agent(
     );
 
     Ok(ChildAgentBootstrap {
-        selection,
+        selection: Arc::new(selection),
         provider,
         profile,
         system_prompts,
@@ -167,7 +166,6 @@ pub fn bootstrap_child_agent(
         session,
         checkpoint_message_id,
         messages,
-        built_in_search_enabled: invocation.built_in_search_enabled,
     })
 }
 

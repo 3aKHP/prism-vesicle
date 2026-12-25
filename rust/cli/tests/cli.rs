@@ -343,4 +343,32 @@ fn agents_subcommand_lists_profiles_and_runs_offline_script() {
     .unwrap();
     assert_eq!(inner["agent_id"], "plan-1");
     assert_eq!(inner["content"], "scripted cli answer");
+
+    // Profile whose defaultMode is background (`explore`) awaits completion even without `--mode`.
+    let bg_run = Command::new(env!("CARGO_BIN_EXE_vesicle-rust-dev"))
+        .current_dir(repo_root)
+        .args([
+            "agents",
+            "run",
+            project.path().to_str().unwrap(),
+            "--profile",
+            "explore",
+            "--prompt",
+            "Inspect default background mode.",
+            "--script",
+            script_path.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run agents run with default background profile");
+    assert!(
+        bg_run.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&bg_run.stderr)
+    );
+    let parsed_bg: serde_json::Value = serde_json::from_slice(&bg_run.stdout).unwrap();
+    assert_eq!(parsed_bg["result"]["terminal"]["status"], "completed");
+    assert_eq!(
+        parsed_bg["result"]["terminal"]["content"],
+        "scripted cli answer"
+    );
 }

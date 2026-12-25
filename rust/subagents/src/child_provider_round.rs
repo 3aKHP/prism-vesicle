@@ -3,16 +3,26 @@ use vesicle_agent_loop::provider::{
     VesicleResponse,
 };
 
+use crate::types::AgentCancellation;
+
 /// Run one provider round for a child SubAgent, using `ProviderAttemptCommitBarrier`
-/// for streamed responses and surfacing progress updates.
+/// for streamed responses, checking `cancellation` before starting and on every
+/// stream event, and surfacing progress updates.
 pub fn run_child_provider_round(
     provider: &mut dyn ProviderAdapter,
     request: &VesicleRequest<'_>,
+    cancellation: &AgentCancellation,
     on_progress: &dyn Fn(&str),
 ) -> Result<VesicleResponse, String> {
+    if cancellation.is_cancelled() {
+        return Err("SubAgent was cancelled.".into());
+    }
     let mut barrier = ProviderAttemptCommitBarrier::default();
     if let Some(stream) = provider.stream(request) {
         for event in stream {
+            if cancellation.is_cancelled() {
+                return Err("SubAgent was cancelled.".into());
+            }
             match event? {
                 ProviderStreamEvent::ContentDelta { delta } => {
                     if !delta.trim().is_empty() {
@@ -36,6 +46,9 @@ pub fn run_child_provider_round(
                     barrier.discard(attempt)?;
                 }
                 ProviderStreamEvent::Complete { attempt, response } => {
+                    if cancellation.is_cancelled() {
+                        return Err("SubAgent was cancelled.".into());
+                    }
                     return barrier.commit(*response, attempt);
                 }
             }
@@ -43,5 +56,8 @@ pub fn run_child_provider_round(
         return Err("SubAgent provider stream ended without a final response.".into());
     }
     let response = provider.complete(request)?;
+    if cancellation.is_cancelled() {
+        return Err("SubAgent was cancelled.".into());
+    }
     barrier.commit(response, None)
 }

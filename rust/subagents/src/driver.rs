@@ -341,17 +341,14 @@ pub fn parse_harness_driver_contract(value: &Value) -> Result<HarnessDriverContr
                     "Harness Driver Engine {id} contains duplicate interaction id \"{interaction_id}\"."
                 ));
             }
-            let raw_options = interaction
-                .get("options")
-                .map(|value| {
-                    read_list(
-                        Some(value),
-                        &format!("Harness Driver Engine {id} interaction options"),
-                    )
-                })
-                .transpose()?
-                .map(Vec::as_slice)
-                .unwrap_or(&[]);
+            let raw_options = match interaction.get("options") {
+                None | Some(Value::Null) => &[][..],
+                Some(value) => read_list(
+                    Some(value),
+                    &format!("Harness Driver Engine {id} interaction options"),
+                )?
+                .as_slice(),
+            };
             let mut option_ids = HashSet::new();
             let mut options = Vec::with_capacity(raw_options.len());
             for (opt_idx, option) in raw_options.iter().enumerate() {
@@ -444,10 +441,11 @@ pub fn parse_harness_host_adapter(value: &Value) -> Result<HarnessHostAdapter, S
     }
 
     let empty = Value::Object(Map::new());
-    let inter_raw = read_object(
-        raw.get("interactionBindings").unwrap_or(&empty),
-        "Harness Host Adapter interactionBindings",
-    )?;
+    let inter_val = match raw.get("interactionBindings") {
+        None | Some(Value::Null) => &empty,
+        Some(v) => v,
+    };
+    let inter_raw = read_object(inter_val, "Harness Host Adapter interactionBindings")?;
     let mut interaction_bindings = BTreeMap::new();
     for (id, value) in inter_raw {
         let binding = read_object(
@@ -719,25 +717,36 @@ pub fn normalize_harness_adapter_error(message: &str) -> HarnessAdapterError {
     let category = if lower.contains("permission denied")
         || lower.contains("permission rejected")
         || has_word(&lower, "denied")
+        || has_word(&lower, "unauthorized")
+        || has_word(&lower, "forbidden")
+        || has_word(&lower, "401")
+        || has_word(&lower, "403")
     {
         HarnessAdapterErrorCategory::Denied
     } else if lower.contains("not found")
         || lower.contains("missing")
         || lower.contains("cannot access")
         || lower.contains("enoent")
+        || has_word(&lower, "404")
     {
         HarnessAdapterErrorCategory::NotFound
     } else if lower.contains("conflict")
         || lower.contains("already owned")
         || lower.contains("overlapping path")
+        || has_word(&lower, "409")
     {
         HarnessAdapterErrorCategory::Conflict
     } else if lower.contains("timeout")
         || lower.contains("timed out")
         || lower.contains("rate limit")
+        || lower.contains("too many requests")
         || lower.contains("network")
         || lower.contains("temporar")
         || lower.contains("unavailable")
+        || has_word(&lower, "429")
+        || has_word(&lower, "502")
+        || has_word(&lower, "503")
+        || has_word(&lower, "504")
     {
         HarnessAdapterErrorCategory::Transient
     } else if lower.contains("unsupported") || lower.contains("not implemented") {

@@ -1,6 +1,10 @@
 use std::collections::{HashMap, HashSet};
 
-use vesicle_agent_loop::{executor::filesystem_tool_definitions, provider::ToolDefinition};
+use serde_json::json;
+use vesicle_agent_loop::{
+    executor::filesystem_tool_definitions,
+    provider::{FunctionDefinition, ToolDefinition},
+};
 
 /// Interactive, recursive SubAgent, instruction, and process tools that a child
 /// SubAgent may NEVER declare or inherit. Preserves the no-recursion boundary.
@@ -22,6 +26,72 @@ pub const UNSUPPORTED_CHILD_TOOL_NAMES: [&str; 13] = [
 
 pub fn is_unsupported_child_tool(name: &str) -> bool {
     UNSUPPORTED_CHILD_TOOL_NAMES.contains(&name)
+}
+
+/// Host web tool definitions matching the guarded Vesicle host web surface so
+/// bundled profiles such as `research` resolve cleanly; Slice 9 overrides
+/// definitions and execution through `ChildExtraToolExecutor`.
+pub fn host_web_tool_definitions() -> Vec<ToolDefinition> {
+    let def =
+        |name: &str, description: &str, parameters: serde_json::Value| ToolDefinition::Function {
+            function: FunctionDefinition {
+                name: name.into(),
+                description: description.into(),
+                parameters,
+            },
+        };
+    vec![
+        def(
+            "web_search",
+            "Search the web for external information and citations.",
+            json!({
+                "type": "object",
+                "properties": { "query": { "type": "string" } },
+                "required": ["query"],
+                "additionalProperties": true
+            }),
+        ),
+        def(
+            "web_fetch",
+            "Fetch and extract readable content from one web URL.",
+            json!({
+                "type": "object",
+                "properties": { "url": { "type": "string" } },
+                "required": ["url"],
+                "additionalProperties": true
+            }),
+        ),
+        def(
+            "web_map",
+            "Discover URLs on a website.",
+            json!({
+                "type": "object",
+                "properties": { "url": { "type": "string" } },
+                "required": ["url"],
+                "additionalProperties": true
+            }),
+        ),
+        def(
+            "web_crawl",
+            "Crawl pages starting from a root URL.",
+            json!({
+                "type": "object",
+                "properties": { "url": { "type": "string" } },
+                "required": ["url"],
+                "additionalProperties": true
+            }),
+        ),
+        def(
+            "web_research",
+            "Run bounded multi-step web research with source citations.",
+            json!({
+                "type": "object",
+                "properties": { "query": { "type": "string" } },
+                "required": ["query"],
+                "additionalProperties": true
+            }),
+        ),
+    ]
 }
 
 /// Validate explicit child profile tool declarations against available tools.
@@ -59,6 +129,7 @@ pub fn resolve_child_tools(
     let mut available: HashMap<String, ToolDefinition> = HashMap::new();
     for tool in filesystem_tool_definitions()
         .into_iter()
+        .chain(host_web_tool_definitions())
         .chain(extra_definitions.iter().cloned())
         .chain(parent_definitions.iter().cloned())
     {

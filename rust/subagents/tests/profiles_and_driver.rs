@@ -13,7 +13,8 @@ use vesicle_subagents::{
     AgentContextMode, AgentExecutionMode, HarnessAdapterErrorCategory,
     UNSUPPORTED_CHILD_TOOL_NAMES, agent_tool_definitions, bind_harness_delegation,
     compose_child_system_prompts, context_messages, list_agent_profiles, load_agent_profile,
-    load_agent_system_prompt, load_harness_runtime_context, resolve_child_tools,
+    load_agent_system_prompt, load_harness_runtime_context, normalize_harness_adapter_error,
+    resolve_child_tools,
 };
 
 fn repo_root() -> PathBuf {
@@ -298,4 +299,50 @@ fn context_modes_preserve_fork_prefix_and_bound_summary_safely() {
     let fresh = context_messages(AgentContextMode::Fresh, &parent_msgs, "Audit chapter 1");
     assert_eq!(fresh.len(), 1);
     assert_eq!(fresh[0].content, "Audit chapter 1");
+}
+
+#[test]
+fn bundled_research_profile_resolves_host_web_tools_and_error_normalization_covers_http_statuses() {
+    let project = TempDir::new().unwrap();
+    let user_cfg = TempDir::new().unwrap();
+    let bundle = repo_root();
+    let selection = load_selection(project.path(), user_cfg.path(), &bundle).unwrap();
+    let assets = AssetStack::new(&selection, project.path(), user_cfg.path(), &bundle);
+
+    let research = load_agent_profile("research", &assets).unwrap();
+    let tools = resolve_child_tools(&research.tools, &[], &[], false, false).unwrap();
+    let names: Vec<&str> = tools.iter().map(ToolDefinition::name).collect();
+    assert!(names.contains(&"web_search"));
+    assert!(names.contains(&"web_fetch"));
+    assert!(!names.contains(&"view_image"));
+
+    // Built-in search toggle suppresses web_search while keeping other web tools.
+    let suppressed = resolve_child_tools(&research.tools, &[], &[], false, true).unwrap();
+    assert!(!suppressed.iter().any(|t| t.name() == "web_search"));
+    assert!(suppressed.iter().any(|t| t.name() == "web_fetch"));
+
+    // HTTP status & prose error normalization.
+    for msg in [
+        "HTTP 401 unauthorized",
+        "403 Forbidden",
+        "request unauthorized",
+    ] {
+        assert_eq!(
+            normalize_harness_adapter_error(msg).category,
+            HarnessAdapterErrorCategory::Denied,
+            "expected Denied for {msg}"
+        );
+    }
+    for msg in [
+        "HTTP 429 Too Many Requests",
+        "gateway error 502",
+        "service 503 unavailable",
+        "upstream 504",
+    ] {
+        assert_eq!(
+            normalize_harness_adapter_error(msg).category,
+            HarnessAdapterErrorCategory::Transient,
+            "expected Transient for {msg}"
+        );
+    }
 }

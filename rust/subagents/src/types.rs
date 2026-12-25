@@ -461,6 +461,10 @@ impl AgentRunContext {
         (self.on_progress)(text.into());
     }
 
+    pub fn on_progress_sink(&self) -> Arc<dyn Fn(String) + Send + Sync> {
+        Arc::clone(&self.on_progress)
+    }
+
     pub fn take_messages(&self) -> Vec<String> {
         (self.take_messages)()
     }
@@ -473,10 +477,20 @@ impl AgentRunContext {
         self.claim_mutation.as_ref()
     }
 
+    pub fn claim_mutation_arc(&self) -> BeforeMutationHook {
+        Arc::clone(&self.claim_mutation)
+    }
+
     pub fn register_child_session(
         &self,
         child_session_id: impl Into<String>,
     ) -> Result<(), String> {
         (self.register_child_session)(child_session_id.into())
+    }
+
+    pub fn register_child_session_arc(
+        &self,
+    ) -> Arc<dyn Fn(String) -> Result<(), String> + Send + Sync> {
+        Arc::clone(&self.register_child_session)
     }
 }

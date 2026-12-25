@@ -18,7 +18,8 @@ use vesicle_subagents::{
     AgentContinuationScheduler, AgentDeliveryError, AgentExecutionMode, AgentInboxState,
     AgentManager, AgentManagerOptions, AgentMetadata, AgentRunOutput, AgentRunner, AgentSpec,
     AgentStatus, AgentStore, AgentTerminalResult, AgentTerminalStatus, INTERRUPTED_ERROR,
-    legacy_agent_handle, persist_agent_results_packet, render_agent_result_packet,
+    PathOwnershipTable, legacy_agent_handle, persist_agent_results_packet,
+    render_agent_result_packet,
 };
 
 fn repo_root() -> PathBuf {
@@ -605,5 +606,246 @@ async fn scheduler_drains_overlapping_completions_and_ignores_legacy_cancelled_e
     assert_eq!(
         *batches.lock().unwrap(),
         vec![vec!["agent-a".to_owned()], vec!["agent-b".to_owned()]]
+    );
+}
+
+#[test]
+fn path_ownership_normalizes_separators_trailing_slashes_and_case_variants() {
+    let table = PathOwnershipTable::with_case_sensitivity(true);
+    table
+        .claim("run_1", "writer-1", &["./novels//volume-01/".into()])
+        .unwrap();
+
+    for colliding in [
+        "novels/volume-01",
+        "novels\\volume-01\\chapter-01.md",
+        "Novels/Volume-01/Chapter-02.md",
+        "./NOVELS/",
+    ] {
+        let err = table
+            .claim("run_2", "writer-2", &[colliding.into()])
+            .unwrap_err();
+        assert!(
+            err.contains("write conflict"),
+            "expected conflict for {colliding}: {err}"
+        );
+        assert!(err.contains("writer-1"));
+        assert!(!err.contains("run_1"));
+    }
+
+    table.release("run_1");
+    table
+        .claim(
+            "run_2",
+            "writer-2",
+            &["novels\\volume-01\\chapter-01.md".into()],
+        )
+        .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_large_inbox_appends_remain_valid_jsonl_without_interleaving() {
+    let project = TempDir::new().unwrap();
+    let store = AgentStore::new(project.path());
+    let large_payload = "X".repeat(16 * 1024);
+
+    let mut handles = Vec::new();
+    for idx in 0..8 {
+        let store = store.clone();
+        let body = format!("payload-{idx}:{large_payload}");
+        handles.push(tokio::task::spawn_blocking(move || {
+            let now = timestamp();
+            let run_id = format!("run_conc_{idx}");
+            let handle = format!("explore-{}", idx + 1);
+            let meta = AgentMetadata {
+                spec: sample_spec(&format!("large-{idx}"), AgentExecutionMode::Background),
+                run_id: run_id.clone(),
+                handle: handle.clone(),
+                status: AgentStatus::Completed,
+                created_at: now.clone(),
+                updated_at: now,
+                child_session_id: None,
+                result: Some(body.clone()),
+                error: None,
+                usage: None,
+                tool_uses: None,
+                recovery_complete: None,
+                attempts: None,
+                error_category: None,
+            };
+            let result = AgentTerminalResult {
+                run_id,
+                handle,
+                parent_session_id: "parent".into(),
+                profile_id: "general".into(),
+                description: format!("large-{idx}"),
+                mode: AgentExecutionMode::Background,
+                status: AgentTerminalStatus::Completed,
+                content: body,
+                child_session_id: None,
+                usage: None,
+                tool_uses: None,
+                delegation: None,
+                attempts: None,
+                error_category: None,
+            };
+            store.enqueue(&meta, &result).unwrap();
+        }));
+    }
+    for h in handles {
+        h.await.unwrap();
+    }
+
+    let entries = store
+        .list_inbox("parent", Some(AgentInboxState::Pending))
+        .unwrap();
+    assert_eq!(entries.len(), 8);
+    for entry in entries {
+        assert!(entry.content.len() > 16 * 1024);
+    }
+}
+
+#[test]
+fn crash_regrown_batch_persists_only_uncovered_entries_without_duplicating_prior_ones() {
+    let project = TempDir::new().unwrap();
+    let store = AgentStore::new(project.path());
+    let now = timestamp();
+
+    let enqueue_one = |id: &str, content: &str| {
+        let meta = AgentMetadata {
+            spec: sample_spec(id, AgentExecutionMode::Background),
+            run_id: id.into(),
+            handle: id.into(),
+            status: AgentStatus::Completed,
+            created_at: now.clone(),
+            updated_at: now.clone(),
+            child_session_id: None,
+            result: Some(content.into()),
+            error: None,
+            usage: None,
+            tool_uses: None,
+            recovery_complete: None,
+            attempts: None,
+            error_category: None,
+        };
+        let res = AgentTerminalResult {
+            run_id: id.into(),
+            handle: id.into(),
+            parent_session_id: "parent".into(),
+            profile_id: "general".into(),
+            description: id.into(),
+            mode: AgentExecutionMode::Background,
+            status: AgentTerminalStatus::Completed,
+            content: content.into(),
+            child_session_id: None,
+            usage: None,
+            tool_uses: None,
+            delegation: None,
+            attempts: None,
+            error_category: None,
+        };
+        store.enqueue(&meta, &res).unwrap()
+    };
+
+    let entry_a = enqueue_one("agent-a", "result A");
+    let (uuid_a, packet_a) =
+        persist_agent_results_packet(project.path(), "parent", std::slice::from_ref(&entry_a))
+            .unwrap();
+    assert!(packet_a.contains("result A"));
+
+    // Crash occurred before ack; before restart finishes, agent-b also arrives -> batch regrows to [entry_b, entry_a].
+    let entry_b = enqueue_one("agent-b", "result B");
+    let (uuid_b, packet_b) = persist_agent_results_packet(
+        project.path(),
+        "parent",
+        &[entry_b.clone(), entry_a.clone()],
+    )
+    .unwrap();
+    assert_ne!(uuid_a, uuid_b);
+    assert!(packet_b.contains("result B"));
+    assert!(
+        !packet_b.contains("result A"),
+        "already-persisted entry_a must not be duplicated in regrown batch packet"
+    );
+
+    // Repeating with the full batch now reuses latest covering UUID and appends nothing.
+    let (uuid_repeat, _) =
+        persist_agent_results_packet(project.path(), "parent", &[entry_b, entry_a]).unwrap();
+    assert_eq!(uuid_repeat, uuid_b);
+
+    let records = load_session_records(project.path(), "parent").unwrap();
+    let subagent_records: Vec<_> = records
+        .iter()
+        .filter(|r| r["metadata"]["kind"] == "subagent-results")
+        .collect();
+    assert_eq!(subagent_records.len(), 2);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn continuation_scheduler_recovers_cleanly_after_deliver_panic() {
+    let project = TempDir::new().unwrap();
+    let store = AgentStore::new(project.path());
+    let now = timestamp();
+    let meta = AgentMetadata {
+        spec: sample_spec("panic-delivery", AgentExecutionMode::Background),
+        run_id: "run_panic_del".into(),
+        handle: "explore-1".into(),
+        status: AgentStatus::Completed,
+        created_at: now.clone(),
+        updated_at: now,
+        child_session_id: None,
+        result: Some("delivered after panic".into()),
+        error: None,
+        usage: None,
+        tool_uses: None,
+        recovery_complete: None,
+        attempts: None,
+        error_category: None,
+    };
+    let res = AgentTerminalResult {
+        run_id: meta.run_id.clone(),
+        handle: meta.handle.clone(),
+        parent_session_id: "parent".into(),
+        profile_id: "general".into(),
+        description: "panic-delivery".into(),
+        mode: AgentExecutionMode::Background,
+        status: AgentTerminalStatus::Completed,
+        content: "delivered after panic".into(),
+        child_session_id: None,
+        usage: None,
+        tool_uses: None,
+        delegation: None,
+        attempts: None,
+        error_category: None,
+    };
+    store.enqueue(&meta, &res).unwrap();
+
+    let should_panic = Arc::new(AtomicBool::new(true));
+    let sp_c = Arc::clone(&should_panic);
+    let scheduler = AgentContinuationScheduler::new(
+        store.clone(),
+        Some(Duration::ZERO),
+        |_| true,
+        move |_, _, _| {
+            let sp = Arc::clone(&sp_c);
+            Box::pin(async move {
+                if sp.swap(false, Ordering::SeqCst) {
+                    panic!("simulated delivery panic");
+                }
+                Ok(())
+            })
+        },
+    );
+
+    let first = scheduler.notify("parent").await;
+    assert!(matches!(first, Err(AgentDeliveryError::Failed(_))));
+    // Parent session must NOT be deadlocked; retry succeeds cleanly and acknowledges.
+    scheduler.notify("parent").await.unwrap();
+    assert_eq!(
+        store
+            .list_inbox("parent", Some(AgentInboxState::Acknowledged))
+            .unwrap()
+            .len(),
+        1
     );
 }
