@@ -7,10 +7,12 @@ mod path_policy;
 mod query;
 mod read;
 pub mod roots;
+pub mod skill_mount;
 
 pub use definitions::schemas;
 pub use listing::observe_project_state_root;
 pub use mutate::PreMutationHook;
+pub use skill_mount::SkillMount;
 
 /// Filesystem primitives shared with host checkpoint operations. Names passed
 /// to a directory handle must be validated single path components.
@@ -73,7 +75,19 @@ pub fn execute(
     args: &str,
     hook: Option<&mut dyn PreMutationHook>,
 ) -> ToolExecutionResult {
-    execute_checked(project, assets, tool, args, hook)
+    execute_with_skills(project, assets, None, tool, args, hook)
+}
+
+/// Execute one tool with an optional read-only `skills/` mount for activated Skills.
+pub fn execute_with_skills(
+    project: &Path,
+    assets: &AssetStack<'_>,
+    skill_mount: Option<&dyn SkillMount>,
+    tool: &str,
+    args: &str,
+    hook: Option<&mut dyn PreMutationHook>,
+) -> ToolExecutionResult {
+    execute_checked(project, assets, skill_mount, tool, args, hook)
         .unwrap_or_else(|error| ToolExecutionResult::failure(error.0))
 }
 
@@ -113,6 +127,7 @@ type Result<T> = std::result::Result<T, Error>;
 fn execute_checked(
     project: &Path,
     assets: &AssetStack<'_>,
+    skill_mount: Option<&dyn SkillMount>,
     tool: &str,
     args: &str,
     hook: Option<&mut dyn PreMutationHook>,
@@ -129,11 +144,11 @@ fn execute_checked(
     let root = path_policy::Directory::open(&project)?;
     let args = if args.is_empty() { "{}" } else { args };
     match tool {
-        Tool::StatPath => read::stat(&root, assets, parse(args)?),
-        Tool::ListDirectory => listing::list(&root, assets, parse(args)?),
-        Tool::GrepFiles => query::grep(&root, assets, parse(args)?),
-        Tool::ReadFile => read::text(&root, assets, parse(args)?),
-        Tool::ViewImage => read::image(&project, &root, assets, parse(args)?),
+        Tool::StatPath => read::stat(&root, assets, skill_mount, parse(args)?),
+        Tool::ListDirectory => listing::list(&root, assets, skill_mount, parse(args)?),
+        Tool::GrepFiles => query::grep(&root, assets, skill_mount, parse(args)?),
+        Tool::ReadFile => read::text(&root, assets, skill_mount, parse(args)?),
+        Tool::ViewImage => read::image(&project, &root, assets, skill_mount, parse(args)?),
         _ => mutate::execute(&root, assets, tool, args, hook),
     }
 }

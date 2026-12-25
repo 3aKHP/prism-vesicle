@@ -7,8 +7,8 @@ use vesicle_session::{SessionError, SessionStore};
 use crate::{
     AutomaticBudget, BudgetCheckResult, BudgetInputs, CompactPhase, CompactReason, CompactSession,
     CompactTrigger, CompactionBackend, CompactionObservation, PortableCompactionOptions,
-    PortableCompactionOutcome, TriggerBudget, evaluate_budget_check, project_occupancy,
-    run_portable_compaction,
+    PortableCompactionOutcome, SkillContextLoss, TriggerBudget, evaluate_budget_check,
+    project_occupancy, run_portable_compaction,
 };
 
 #[derive(Debug, Serialize)]
@@ -106,6 +106,8 @@ pub struct AutomaticCompactionOptions<'a> {
     pub budget: BudgetInputs,
     pub phase: CompactPhase,
     pub only_hard_ceiling: bool,
+    pub reattach: &'a [Value],
+    pub lost_skills: &'a [SkillContextLoss],
     pub estimate_replacement_tokens: &'a dyn Fn(&[Value]) -> f64,
 }
 
@@ -149,7 +151,8 @@ pub fn run_automatic_compaction(
             trigger: CompactTrigger::Auto,
             phase: options.phase,
             reason,
-            reattach: &[],
+            reattach: options.reattach,
+            lost_skills: options.lost_skills,
             automatic_budget: Some(AutomaticBudget {
                 check: budget,
                 before_estimate_tokens: options.budget.estimated_next_request_tokens,

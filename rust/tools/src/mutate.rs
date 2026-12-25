@@ -12,7 +12,9 @@ use crate::{
     PathArgs, Result, ToolExecutionResult,
     definitions::Tool,
     parse,
-    path_policy::{Directory, EntryInfo, FileAccess, Kind, ProjectPath, ReadPath, link_error},
+    path_policy::{
+        Directory, EntryInfo, FileAccess, Kind, ProjectPath, ReadPath, SKILL_WRITE, link_error,
+    },
     read::asset_error,
     roots::is_scratch_project_path,
 };
@@ -282,6 +284,7 @@ impl Mutation<'_, '_> {
                     Box::new(io::Cursor::new(asset.content)),
                 )
             }
+            ReadPath::Skill(_) => return Err(SKILL_WRITE.into()),
         };
         self.capture(None, &target, true)?;
         let mut stage = Stage::new(target.ensure_parent()?)?;

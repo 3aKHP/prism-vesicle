@@ -56,7 +56,18 @@ pub fn select_replacement(records: &[Value]) -> Result<Option<ReplacementSelecti
     } else {
         older
             .iter()
-            .take_while(|turn| turn.rounds.iter().all(|round| round.complete))
+            .take_while(|turn| {
+                turn.rounds.iter().all(|round| {
+                    round.complete
+                        || round.records.iter().all(|record| {
+                            record["role"] == "user"
+                                && matches!(
+                                    record["metadata"]["kind"].as_str(),
+                                    Some("skill-activation" | "skill-activation-reattach")
+                                )
+                        })
+                })
+            })
             .map(|turn| turn.records.len())
             .sum()
     };
@@ -115,7 +126,9 @@ fn compactable_history(records: &[Value]) -> Result<(Vec<Value>, Option<String>)
         .expect("validated replacement");
     let retained = messages
         .iter()
-        .filter(|message| message["kind"] != "compact-summary")
+        .filter(|message| {
+            message["kind"] != "compact-summary" && message["kind"] != "skill-activation-reattach"
+        })
         .enumerate()
         .map(|(i, message)| {
             let original = message["recordUuid"]

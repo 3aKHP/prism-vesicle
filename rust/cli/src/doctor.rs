@@ -6,6 +6,10 @@ use vesicle_config::{
 };
 use vesicle_harness::{AssetStack, bundled_root, load_selection};
 use vesicle_session::InspectError;
+use vesicle_skills::{
+    ResolveFilesystemSkillsOptions, SkillDiagnosticKind, read_active_index,
+    resolve_filesystem_skills,
+};
 
 pub(super) fn run() -> Result<String, InspectError> {
     let configuration = user_directory().map_err(error)?;
@@ -66,7 +70,29 @@ pub(super) fn run() -> Result<String, InspectError> {
             let _ = writeln!(report, "Harness: unavailable ({code})");
         }
     }
+    skills(&project, Path::new(&configuration), &mut report);
     Ok(report)
+}
+
+fn skills(project: &Path, config: &Path, report: &mut String) {
+    let inspection =
+        resolve_filesystem_skills(project, config, &ResolveFilesystemSkillsOptions::default());
+    let shadowed = inspection
+        .result
+        .diagnostics
+        .iter()
+        .filter(|diagnostic| diagnostic.kind == SkillDiagnosticKind::Shadowed)
+        .count();
+    let installed = match read_active_index(config) {
+        Ok(index) => format!("{} installed", index.entries.len()),
+        Err(_) => "installed count unavailable".into(),
+    };
+    let _ = writeln!(
+        report,
+        "Skills: {} valid, {} invalid, {shadowed} shadowed, {installed} (host, harness, user, project, installed)",
+        inspection.result.skills.len(),
+        inspection.result.invalid.len(),
+    );
 }
 
 fn provider(report: &mut String) {

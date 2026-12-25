@@ -40,12 +40,20 @@ pub struct CompactionBackend<'a> {
     pub native_hook: Option<&'a mut dyn NativeCompactionHook>,
 }
 
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SkillContextLoss {
+    pub name: String,
+    pub content_hash: String,
+}
+
 pub struct PortableCompactionOptions<'a> {
     pub expected_head: Option<&'a str>,
     pub trigger: CompactTrigger,
     pub phase: CompactPhase,
     pub reason: CompactReason,
     pub reattach: &'a [Value],
+    pub lost_skills: &'a [SkillContextLoss],
     pub automatic_budget: Option<AutomaticBudget<'a>>,
 }
 
@@ -78,6 +86,8 @@ pub struct CompletedCompaction {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub projected_after_tokens: Option<f64>,
     pub native_projection_installed: bool,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub skill_context_loss: Vec<SkillContextLoss>,
 }
 
 #[derive(Debug, Serialize)]
@@ -89,6 +99,8 @@ pub struct ConversationCompact {
     pub messages_summarized: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub prompt: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub skill_context_loss: Vec<SkillContextLoss>,
 }
 
 pub fn has_pending_interaction(snapshot: &Value) -> bool {
@@ -137,6 +149,7 @@ pub fn run_portable_compaction(
             native_projection_installed: installed.record["metadata"]["checkpoint"]
                 .get("nativeProjection")
                 .is_some(),
+            skill_context_loss: installed.skill_context_loss,
         },
     )))
 }
@@ -147,6 +160,7 @@ struct Installation {
     evicted: usize,
     retained: usize,
     projected_after_tokens: Option<f64>,
+    skill_context_loss: Vec<SkillContextLoss>,
 }
 
 fn prepare_and_install(
@@ -166,7 +180,7 @@ fn prepare_and_install(
     }
     require_no_pending(&full)?;
     let records = snapshot_array(&full, "records");
-    if options.reattach.is_empty() && has_active_skills(records) {
+    if options.reattach.is_empty() && options.lost_skills.is_empty() && has_active_skills(records) {
         return Err(SummaryError::Failed(ACTIVE_SKILLS_REQUIRE_REATTACH.into()));
     }
     let Some(selection) = select_replacement(records)? else {
@@ -241,6 +255,25 @@ fn prepare_and_install(
     {
         let _ = hook.commit_compact();
     }
+    if !options.lost_skills.is_empty() {
+        let names = options
+            .lost_skills
+            .iter()
+            .map(|lost| lost.name.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        store.append(json!({
+            "role": "system",
+            "content": format!(
+                "Compaction could not retain the active context of {} Skill(s): {names}. Reactivate with activate_skill if the procedure is still needed.",
+                options.lost_skills.len()
+            ),
+            "metadata": {
+                "kind": "skill-context-lost",
+                "skills": options.lost_skills,
+            },
+        }))?;
+    }
     Ok(Some(Installation {
         record,
         summary,
@@ -255,6 +288,7 @@ fn prepare_and_install(
             .filter(|record| record["role"] != "system")
             .count(),
         projected_after_tokens,
+        skill_context_loss: options.lost_skills.to_vec(),
     }))
 }
 
@@ -302,6 +336,15 @@ pub fn compact_conversation(
     session: &CompactSession<'_>,
     backend: &mut CompactionBackend<'_>,
 ) -> Result<ConversationCompact, SessionError> {
+    compact_conversation_with_skills(session, &[], &[], backend)
+}
+
+pub fn compact_conversation_with_skills(
+    session: &CompactSession<'_>,
+    reattach: &[Value],
+    lost_skills: &[SkillContextLoss],
+    backend: &mut CompactionBackend<'_>,
+) -> Result<ConversationCompact, SessionError> {
     match run_portable_compaction(
         session,
         PortableCompactionOptions {
@@ -309,7 +352,8 @@ pub fn compact_conversation(
             trigger: CompactTrigger::Manual,
             phase: CompactPhase::Manual,
             reason: CompactReason::Requested,
-            reattach: &[],
+            reattach,
+            lost_skills,
             automatic_budget: None,
         },
         backend,
@@ -320,6 +364,7 @@ pub fn compact_conversation(
             parent_uuid: done.checkpoint_uuid,
             messages_summarized: done.messages_summarized,
             prompt: None,
+            skill_context_loss: done.skill_context_loss,
         }),
         PortableCompactionOutcome::NothingToCompact => Err(SessionError::new(
             "compact.nothing_to_compact",
@@ -402,6 +447,7 @@ pub fn compact_conversation_from_point(
         parent_uuid: parent_uuid.into(),
         messages_summarized,
         prompt: Some(content.into()),
+        skill_context_loss: Vec::new(),
     })
 }
 

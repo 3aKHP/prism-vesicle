@@ -1,3 +1,4 @@
+use chrono::SecondsFormat;
 use icu_collator::Collator;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -6,8 +7,9 @@ use vesicle_harness::AssetStack;
 use crate::{
     Result, ToolExecutionResult,
     path_policy::{Directory, EntryInfo, Kind, ReadPath},
-    read::{asset_error, asset_stat, modified_at},
+    read::{asset_error, asset_stat, modified_at, require_skill_mount},
     roots::MODEL_READABLE_ROOTS,
+    skill_mount::{SkillMount, SkillMountKind},
 };
 
 #[derive(Deserialize)]
@@ -21,6 +23,7 @@ pub(crate) struct ListArgs {
 pub(crate) fn list(
     root: &Directory,
     assets: &AssetStack<'_>,
+    skill_mount: Option<&dyn SkillMount>,
     args: ListArgs,
 ) -> Result<ToolExecutionResult> {
     let detail = args.detail.as_deref().unwrap_or("full");
@@ -29,12 +32,17 @@ pub(crate) fn list(
     }
     let names = detail == "names";
     if matches!(args.path.as_str(), "." | "./" | ".\\") {
-        let entries = MODEL_READABLE_ROOTS
+        let mut roots: Vec<&str> = MODEL_READABLE_ROOTS.to_vec();
+        if skill_mount.is_some() {
+            roots.push("skills");
+        }
+        let count = roots.len();
+        let entries = roots
             .into_iter()
             .map(|root| {
                 if names {
                     json!(root)
-                } else if root == "assets" {
+                } else if root == "assets" || root == "skills" {
                     json!({"path": root, "type": "directory", "readOnly": true})
                 } else {
                     json!({"path": root, "type": "directory"})
@@ -47,12 +55,73 @@ pub(crate) fn list(
             "ok",
             entries,
             &Observation {
-                directory_count: MODEL_READABLE_ROOTS.len(),
+                directory_count: count,
                 ..Observation::default()
             },
         ));
     }
     let target = ReadPath::resolve(root, &args.path)?;
+    if let ReadPath::Skill(path) = &target {
+        let mount = require_skill_mount(skill_mount)?;
+        let Some(info) = mount.stat(path)? else {
+            return Ok(list_result(
+                path,
+                detail,
+                "not_found",
+                vec![],
+                &Observation::default(),
+            ));
+        };
+        if info.kind != SkillMountKind::Directory {
+            return Ok(list_result(
+                path,
+                detail,
+                "not_directory",
+                vec![],
+                &Observation::default(),
+            ));
+        }
+        let Some(listing) = mount.list_directory(path, args.recursive, names)? else {
+            return Ok(list_result(
+                path,
+                detail,
+                "not_found",
+                vec![],
+                &Observation::default(),
+            ));
+        };
+        let entries = listing
+            .entries
+            .into_iter()
+            .map(|entry| {
+                if names {
+                    return json!(entry.path);
+                }
+                let mut value = json!({
+                    "path": entry.path,
+                    "type": entry.kind.label(),
+                    "modifiedAt": entry.modified_at.to_rfc3339_opts(SecondsFormat::Millis, true),
+                });
+                if let Some(size) = entry.size {
+                    value["size"] = json!(size);
+                }
+                value
+            })
+            .collect();
+        return Ok(list_result(
+            path,
+            detail,
+            "ok",
+            entries,
+            &Observation {
+                entries: Vec::new(),
+                file_count: listing.file_count,
+                directory_count: listing.directory_count,
+                other_count: 0,
+                truncated: listing.truncated,
+            },
+        ));
+    }
     let asset_info;
     let (path, info) = match &target {
         ReadPath::Project(target) => (&target.logical, target.info.as_ref()),
@@ -60,6 +129,7 @@ pub(crate) fn list(
             asset_info = asset_stat(assets, path)?;
             (path, asset_info.as_ref())
         }
+        ReadPath::Skill(_) => unreachable!("handled above"),
     };
     let status = match info.map(|info| info.kind) {
         None => "not_found",
@@ -224,6 +294,7 @@ impl<'a> WalkDirectory<'a> {
         Ok(match target {
             ReadPath::Project(target) => Self::Project(target.directory()?),
             ReadPath::Asset(_) => Self::Assets(assets),
+            ReadPath::Skill(_) => unreachable!("skills mount handled before WalkDirectory"),
         })
     }
 
