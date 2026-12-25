@@ -10,9 +10,11 @@ use std::{
 use serde_json::{Value, json};
 use vesicle_agent_loop::{
     AgentLoop, AgentLoopEvent, LoopOptions,
-    executor::{GuardedFsToolExecutor, filesystem_tool_definitions},
+    executor::{
+        GuardedFsToolExecutor, ToolExecutionContext, ToolExecutor, filesystem_tool_definitions,
+    },
     interactions::{ENGINE_IDS, interaction_tool_definitions},
-    provider::{MessageRole, ModelRef, VesicleMessage},
+    provider::{MessageRole, ModelRef, ToolCall, VesicleMessage},
 };
 use vesicle_compact::GenerationDefaults;
 use vesicle_config::{Dotenv, ProviderRegistry, user_directory};
@@ -20,15 +22,19 @@ use vesicle_harness::{AssetStack, bundled_root, load_selection};
 use vesicle_permissions::PermissionRuntimeOptions;
 use vesicle_providers::{
     AuthMethod, DiscoveryRequest, ProviderAdapterConfig, ProviderProtocol, ProviderRequest,
-    ReasoningTier, create_core_provider_adapter, discover_models, merge_generation,
+    ReasoningTier, WebSearchSurfaceOptions, WebToolExecutionOptions, create_core_provider_adapter,
+    discover_models, execute_web_tool, filter_tavily_tools, is_tavily_tool_name,
+    load_provider_proxy_policy_from_dotenv, load_tavily_api_key_from_dotenv, merge_generation,
     protocol_admits_builtin_web_search,
 };
 use vesicle_session::SessionError;
+use vesicle_tools::ToolExecutionResult;
 
 pub(super) const USAGE: &str = "\
 Usage: vesicle-rust-dev provider discover [PROVIDER]
        vesicle-rust-dev provider complete --prompt TEXT [--provider ID] [--model ID] [--system TEXT] [--stream] [--reasoning-tier TIER] [--web-search] [--max-tokens N] [--temperature F]
-       vesicle-rust-dev provider run PROJECT --engine ENGINE --prompt TEXT [--provider ID] [--model ID] [--session ID] [--stream] [--reasoning-tier TIER] [--web-search] [--permission-mode MANUAL|INERTIA|MOMENTUM|YOLO]\n";
+       vesicle-rust-dev provider run PROJECT --engine ENGINE --prompt TEXT [--provider ID] [--model ID] [--session ID] [--stream] [--reasoning-tier TIER] [--web-search] [--permission-mode MANUAL|INERTIA|MOMENTUM|YOLO]
+       vesicle-rust-dev provider web-tool TOOL --args-json JSON [--base-url URL]\n";
 
 pub(super) fn run(args: &[OsString]) -> Result<Value, SessionError> {
     let mut iter = args.iter().map(OsString::as_os_str);
@@ -37,6 +43,7 @@ pub(super) fn run(args: &[OsString]) -> Result<Value, SessionError> {
         "discover" => run_discover(iter),
         "complete" => run_complete(iter),
         "run" => run_loop(iter),
+        "web-tool" => run_web_tool(iter),
         _ => Err(usage()),
     }
 }
@@ -70,9 +77,10 @@ fn run_discover<'a>(mut args: impl Iterator<Item = &'a OsStr>) -> Result<Value, 
     let mut request = DiscoveryRequest::new(protocol, selected.base_url, api_key);
     request.auth_method = auth_method;
     request.user_agent = selected.profile.user_agent.clone();
-    request.proxy_url = environment
-        .explicit_provider_proxy()
-        .map(std::borrow::Cow::into_owned);
+    request.proxy_policy = Some(
+        load_provider_proxy_policy_from_dotenv(&environment)
+            .map_err(|err| error("provider.invalid_proxy", err.to_string()))?,
+    );
 
     let runtime = build_runtime()?;
     let result = runtime
@@ -255,6 +263,9 @@ fn run_loop<'a>(mut args: impl Iterator<Item = &'a OsStr>) -> Result<Value, Sess
     adapter_config.session_id = flags.get("--session").copied().map(str::to_owned);
 
     let vision_enabled = adapter_config.vision_enabled;
+    let builtin_search_enabled = adapter_config.default_web_search;
+    let environment = Dotenv::load().map_err(config_error)?;
+    let tavily_api_key = load_tavily_api_key_from_dotenv(&environment);
     let model_ref = ModelRef {
         provider: adapter_config.provider_id.clone(),
         model: adapter_config.model.clone(),
@@ -267,6 +278,14 @@ fn run_loop<'a>(mut args: impl Iterator<Item = &'a OsStr>) -> Result<Value, Sess
         profile.default_tools.iter().any(|name| name == tool.name())
             && (vision_enabled || tool.name() != "view_image")
     });
+    tools.extend(filter_tavily_tools(
+        engine,
+        &profile.default_tools,
+        WebSearchSurfaceOptions {
+            builtin_search_enabled,
+            tavily_configured: tavily_api_key.is_some(),
+        },
+    ));
     tools.extend(
         interaction_tool_definitions()
             .into_iter()
@@ -276,7 +295,13 @@ fn run_loop<'a>(mut args: impl Iterator<Item = &'a OsStr>) -> Result<Value, Sess
             }),
     );
 
-    let executor = GuardedFsToolExecutor::new(&assets, None);
+    let mut web_executor = tavily_api_key.map(TavilyToolExecutor::new).transpose()?;
+    let executor = GuardedFsToolExecutor::new(
+        &assets,
+        web_executor
+            .as_mut()
+            .map(|exec| exec as &mut dyn ToolExecutor),
+    );
     let mut events: Vec<AgentLoopEvent> = Vec::new();
     let mut on_event = |event: AgentLoopEvent| events.push(event);
     let mut agent_loop = AgentLoop {
@@ -325,10 +350,94 @@ fn load_adapter_config(
         .into_owned();
     let mut config = ProviderAdapterConfig::from_registry(&selected, api_key)
         .map_err(|msg| error("provider.config_invalid", msg))?;
-    config.proxy_url = environment
-        .explicit_provider_proxy()
-        .map(std::borrow::Cow::into_owned);
+    config.proxy_policy = Some(
+        load_provider_proxy_policy_from_dotenv(&environment)
+            .map_err(|err| error("provider.invalid_proxy", err.to_string()))?,
+    );
     Ok(config)
+}
+
+fn run_web_tool<'a>(mut args: impl Iterator<Item = &'a OsStr>) -> Result<Value, SessionError> {
+    let tool_name = args
+        .next()
+        .and_then(OsStr::to_str)
+        .filter(|name| is_tavily_tool_name(name))
+        .ok_or_else(usage)?;
+    let mut flags = HashMap::new();
+    while let Some(arg) = args.next() {
+        let flag = arg.to_str().ok_or_else(usage)?;
+        match flag {
+            "--args-json" | "--base-url" => {
+                let value = args.next().and_then(OsStr::to_str).ok_or_else(usage)?;
+                if flags.insert(flag, value).is_some() {
+                    return Err(usage());
+                }
+            }
+            _ => return Err(usage()),
+        }
+    }
+    let args_json = flags.get("--args-json").copied().ok_or_else(usage)?;
+    let environment = Dotenv::load().map_err(config_error)?;
+    let api_key = load_tavily_api_key_from_dotenv(&environment);
+    let call = ToolCall {
+        id: "cli-web-tool".to_owned(),
+        name: tool_name.to_owned(),
+        arguments: args_json.to_owned(),
+    };
+    let mut options = WebToolExecutionOptions {
+        api_key: api_key.as_deref(),
+        ..WebToolExecutionOptions::default()
+    };
+    if let Some(base_url) = flags.get("--base-url").copied() {
+        options.base_url = base_url;
+    }
+    let runtime = build_runtime()?;
+    let result = runtime.block_on(execute_web_tool(&call, &options));
+    serde_json::to_value(result).map_err(|err| error("provider.output_failed", err.to_string()))
+}
+
+struct TavilyToolExecutor {
+    api_key: String,
+    runtime: tokio::runtime::Runtime,
+}
+
+impl TavilyToolExecutor {
+    fn new(api_key: String) -> Result<Self, SessionError> {
+        Ok(Self {
+            api_key,
+            runtime: build_runtime()?,
+        })
+    }
+}
+
+impl ToolExecutor for TavilyToolExecutor {
+    fn execute(
+        &mut self,
+        call: &ToolCall,
+        _context: ToolExecutionContext<'_>,
+    ) -> ToolExecutionResult {
+        if !is_tavily_tool_name(&call.name) {
+            return ToolExecutionResult::failure(format!(
+                "No executor is available for {}.",
+                call.name
+            ));
+        }
+        let options = WebToolExecutionOptions {
+            api_key: Some(&self.api_key),
+            ..WebToolExecutionOptions::default()
+        };
+        let outcome = self.runtime.block_on(execute_web_tool(call, &options));
+        ToolExecutionResult {
+            ok: outcome.ok,
+            result: outcome.content,
+            file_event: None,
+            process_event: None,
+            web_event: outcome
+                .web_event
+                .and_then(|event| serde_json::to_value(event).ok()),
+            images: None,
+        }
+    }
 }
 
 fn parse_generation_override(

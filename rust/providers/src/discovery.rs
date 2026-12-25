@@ -17,7 +17,13 @@ use crate::{
         anthropic_messages_headers, gemini_generate_content_headers, insert_sensitive,
         open_ai_chat_headers,
     },
-    transport::{build_http_client, next_chunk_cancellable},
+    proxy::{
+        DirectReason, ProviderProxyPolicy, ProviderProxyRoute, ProxyAuth, ProxySource,
+        resolve_proxy_route, validate_proxy_url,
+    },
+    transport::{
+        build_http_client_for_route, is_proxy_auth_required_error, next_chunk_cancellable,
+    },
     types::{AuthMethod, CancelToken, ProviderProtocol},
 };
 
@@ -33,6 +39,8 @@ pub struct DiscoveryRequest {
     pub auth_method: Option<AuthMethod>,
     pub user_agent: Option<String>,
     pub proxy_url: Option<String>,
+    pub proxy_policy: Option<ProviderProxyPolicy>,
+    pub tls_ca_pems: Vec<String>,
     pub timeout: Duration,
     pub max_bytes: usize,
     pub cancel: Option<CancelToken>,
@@ -46,7 +54,17 @@ impl fmt::Debug for DiscoveryRequest {
             .field("api_key", &"<redacted>")
             .field("auth_method", &self.auth_method)
             .field("user_agent", &self.user_agent)
-            .field("proxy_configured", &self.proxy_url.is_some())
+            .field(
+                "proxy_configured",
+                &(self.proxy_url.is_some()
+                    || matches!(
+                        self.proxy_policy,
+                        Some(
+                            ProviderProxyPolicy::Explicit { .. }
+                                | ProviderProxyPolicy::Environment { .. }
+                        )
+                    )),
+            )
             .field("timeout", &self.timeout)
             .field("max_bytes", &self.max_bytes)
             .finish()
@@ -66,6 +84,8 @@ impl DiscoveryRequest {
             auth_method: None,
             user_agent: None,
             proxy_url: None,
+            proxy_policy: None,
+            tls_ca_pems: Vec::new(),
             timeout: DEFAULT_TIMEOUT,
             max_bytes: DEFAULT_MAX_BYTES,
             cancel: None,
@@ -103,13 +123,33 @@ pub async fn discover_models(request: &DiscoveryRequest) -> Result<DiscoveryResu
     }
 
     let (base_url, endpoint) = normalize_discovery_endpoints(request.protocol, &request.base_url)?;
-    let client = build_http_client(
+    let route = if let Some(policy) = request.proxy_policy.as_ref() {
+        resolve_proxy_route(&endpoint, policy)
+    } else if let Some(raw) = request.proxy_url.as_deref() {
+        let secret_url = validate_proxy_url(raw)?;
+        let auth = if secret_url.auth_configured() {
+            ProxyAuth::Basic
+        } else {
+            ProxyAuth::None
+        };
+        ProviderProxyRoute::Proxy {
+            secret_url,
+            source: ProxySource::ProcessVesicle,
+            auth,
+        }
+    } else {
+        ProviderProxyRoute::Direct {
+            reason: DirectReason::None,
+        }
+    };
+    let client = build_http_client_for_route(
         request.timeout,
         request.timeout,
-        request.proxy_url.as_deref(),
+        &route,
+        &request.tls_ca_pems,
     )?;
     let headers = discovery_headers(request)?;
-    let proxy_active = request.proxy_url.is_some();
+    let proxy_active = route.is_proxy();
     let secrets = [request.api_key.as_str()];
     let deadline = Instant::now() + request.timeout;
 
@@ -159,6 +199,15 @@ pub async fn discover_models(request: &DiscoveryRequest) -> Result<DiscoveryResu
             None => send_fut.await,
         }
         .map_err(|err| {
+            if proxy_active && is_proxy_auth_required_error(&err) {
+                return ProviderError::new(
+                    ProviderErrorKind::HttpError,
+                    "Provider proxy authentication failed.",
+                )
+                .with_status(407)
+                .with_code("proxy_authentication_required")
+                .with_retryable(false);
+            }
             let message = if proxy_active {
                 "Could not reach the provider through the configured proxy.".to_owned()
             } else if err.is_timeout() {
@@ -169,10 +218,24 @@ pub async fn discover_models(request: &DiscoveryRequest) -> Result<DiscoveryResu
                     redact_secrets(&err.to_string(), &secrets)
                 )
             };
-            ProviderError::new(ProviderErrorKind::NetworkError, message).with_retryable(true)
+            let mut out =
+                ProviderError::new(ProviderErrorKind::NetworkError, message).with_retryable(true);
+            if proxy_active {
+                out = out.with_code("proxy_connect_failed");
+            }
+            out
         })?;
 
         let status = response.status();
+        if proxy_active && status.as_u16() == 407 {
+            return Err(ProviderError::new(
+                ProviderErrorKind::HttpError,
+                "Provider proxy authentication failed.",
+            )
+            .with_status(407)
+            .with_code("proxy_authentication_required")
+            .with_retryable(false));
+        }
         if !status.is_success() {
             let code = status.as_u16();
             let message = match code {

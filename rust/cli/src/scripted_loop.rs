@@ -151,6 +151,7 @@ impl ToolExecutor for ScriptedShell {
                 result: format!("Scripted shell completed: {}", plan.command),
                 file_event: None,
                 process_event: None,
+                web_event: None,
                 images: None,
             },
             None => {

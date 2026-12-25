@@ -694,6 +694,7 @@ impl AgentLoop<'_> {
                     result: executed.content,
                     file_event: None,
                     process_event: None,
+                    web_event: None,
                     images: None,
                 };
                 let event = executed.instruction_event;
@@ -786,7 +787,8 @@ impl AgentLoop<'_> {
             content: result.result,
             file_event: result.file_event,
             process_event: result.process_event,
-            instruction_event,
+            web_event: result.web_event,
+            instruction_event: instruction_event.map(Box::new),
         });
         !result.ok
     }
@@ -925,6 +927,9 @@ fn tool_record(
     }
     if let Some(event) = &result.process_event {
         metadata["processEvent"] = event.clone();
+    }
+    if let Some(event) = &result.web_event {
+        metadata["webEvent"] = event.clone();
     }
     if let Some(event) = instruction_event {
         metadata["instructionEvent"] = json!(event);

@@ -17,7 +17,9 @@ use crate::{
     attachments::prepare_provider_messages,
     error::{ProviderError, ProviderErrorKind, redact_secrets},
     headers::{anthropic_messages_headers, insert_sensitive},
-    transport::{TransportOptions, build_http_client, read_bytes_cancellable, send_with_retry},
+    transport::{
+        TransportOptions, build_http_client_for_route, read_bytes_cancellable, send_with_retry,
+    },
     types::{AuthMethod, ProviderAdapterConfig, ProviderRequest},
 };
 
@@ -25,16 +27,24 @@ use crate::{
 pub struct AnthropicMessagesAdapter {
     config: ProviderAdapterConfig,
     client: Client,
+    proxy_active: bool,
 }
 
 impl AnthropicMessagesAdapter {
     pub fn new(config: ProviderAdapterConfig) -> Result<Self, ProviderError> {
-        let client = build_http_client(
+        let route = config.effective_proxy_route(&config.base_url)?;
+        let proxy_active = route.is_proxy();
+        let client = build_http_client_for_route(
             config.connect_timeout,
             config.request_timeout,
-            config.proxy_url.as_deref(),
+            &route,
+            &config.tls_ca_pems,
         )?;
-        Ok(Self { config, client })
+        Ok(Self {
+            config,
+            client,
+            proxy_active,
+        })
     }
 
     pub fn config(&self) -> &ProviderAdapterConfig {
@@ -57,7 +67,7 @@ impl AnthropicMessagesAdapter {
         let status_text = status.canonical_reason().unwrap_or("").to_owned();
         let cancel = request.cancel.or(Some(&self.config.cancel));
         let secrets = [self.config.api_key.as_str()];
-        let proxy_active = self.config.proxy_url.is_some();
+        let proxy_active = self.proxy_active;
         let bytes = read_bytes_cancellable(
             response,
             cancel,
@@ -97,7 +107,7 @@ impl AnthropicMessagesAdapter {
 
         let cancel = request.cancel.or(Some(&self.config.cancel));
         let secrets = [self.config.api_key.as_str()];
-        let proxy_active = self.config.proxy_url.is_some();
+        let proxy_active = self.proxy_active;
 
         if !response.status().is_success() {
             let status = response.status();
@@ -155,7 +165,7 @@ impl AnthropicMessagesAdapter {
             cancel: request.cancel.or(Some(&self.config.cancel)),
             on_retry: request.on_retry.or(self.config.on_retry.as_ref()),
             secrets: &secrets,
-            proxy_active: self.config.proxy_url.is_some(),
+            proxy_active: self.proxy_active,
             attempt_header: Some(("x-stainless-retry-count", retry_count_header)),
         };
         send_with_retry(

@@ -4,13 +4,14 @@
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use reqwest::{
-    Client, Method, Proxy, Response,
+    Certificate, Client, Method, Proxy, Response,
     header::{HeaderMap, HeaderName, HeaderValue},
     redirect::Policy,
 };
 
 use crate::{
     error::{ProviderError, ProviderErrorKind, redact_secrets},
+    proxy::{DirectReason, ProviderProxyRoute, ProxyAuth, ProxySource, validate_proxy_url},
     types::{CancelToken, ProviderRetryInfo, RetryObserver, RetryPolicy},
 };
 
@@ -31,6 +32,33 @@ pub fn build_http_client(
     request_timeout: Duration,
     proxy_url: Option<&str>,
 ) -> Result<Client, ProviderError> {
+    let route = match proxy_url {
+        Some(raw) => {
+            let secret_url = validate_proxy_url(raw)?;
+            let auth = if secret_url.auth_configured() {
+                ProxyAuth::Basic
+            } else {
+                ProxyAuth::None
+            };
+            ProviderProxyRoute::Proxy {
+                secret_url,
+                source: ProxySource::ProcessVesicle,
+                auth,
+            }
+        }
+        None => ProviderProxyRoute::Direct {
+            reason: DirectReason::None,
+        },
+    };
+    build_http_client_for_route(connect_timeout, request_timeout, &route, &[])
+}
+
+pub fn build_http_client_for_route(
+    connect_timeout: Duration,
+    request_timeout: Duration,
+    route: &ProviderProxyRoute,
+    tls_ca_pems: &[String],
+) -> Result<Client, ProviderError> {
     let _ = rustls::crypto::ring::default_provider().install_default();
     let mut builder = Client::builder()
         .connect_timeout(connect_timeout)
@@ -38,18 +66,29 @@ pub fn build_http_client(
         .redirect(Policy::none())
         .retry(reqwest::retry::never())
         .no_proxy();
-    if let Some(raw_proxy) = proxy_url {
-        let proxy = Proxy::all(raw_proxy).map_err(|_| {
+    for pem in tls_ca_pems {
+        let cert = Certificate::from_pem(pem.as_bytes()).map_err(|_| {
             ProviderError::new(
                 ProviderErrorKind::InvalidRequest,
-                "Configured provider proxy URL is invalid.",
+                "Invalid custom TLS root certificate PEM.",
             )
-            .with_code("proxy_invalid")
+        })?;
+        builder = builder.add_root_certificate(cert);
+    }
+    let proxy_active = route.is_proxy();
+    if let Some(secret_url) = route.secret_url() {
+        let proxy = Proxy::all(secret_url.as_transport_url()).map_err(|_| {
+            ProviderError::new(
+                ProviderErrorKind::NetworkError,
+                "Provider proxy URL is invalid. Set VESICLE_PROVIDER_PROXY to a complete http:// or https:// URL.",
+            )
+            .with_code("invalid_proxy_config")
+            .with_retryable(false)
         })?;
         builder = builder.proxy(proxy);
     }
     builder.build().map_err(|err| {
-        let message = if proxy_url.is_some() {
+        let message = if proxy_active {
             "Failed to build proxied provider HTTP client.".to_owned()
         } else {
             format!(
@@ -138,6 +177,16 @@ pub async fn send_with_retry(
             Err(err) => {
                 if options.cancel.is_some_and(CancelToken::is_cancelled) {
                     return Err(ProviderError::cancelled(Some(options.provider_id)));
+                }
+                if options.proxy_active && is_proxy_auth_required_error(&err) {
+                    return Err(ProviderError::new(
+                        ProviderErrorKind::HttpError,
+                        "Provider proxy authentication failed.",
+                    )
+                    .with_provider(options.provider_id)
+                    .with_status(407)
+                    .with_code("proxy_authentication_required")
+                    .with_retryable(false));
                 }
                 if retries >= options.retry_policy.max_retries {
                     let attempts = retries + 1;
@@ -259,6 +308,25 @@ pub async fn next_chunk_cancellable(
                 .with_retryable(true))
         }
     }
+}
+
+pub(crate) fn is_proxy_auth_required_error(err: &reqwest::Error) -> bool {
+    if err.status().is_some_and(|s| s.as_u16() == 407) {
+        return true;
+    }
+    let mut current: Option<&(dyn std::error::Error + 'static)> = Some(err);
+    while let Some(source) = current {
+        let text = source.to_string().to_ascii_lowercase();
+        if text.contains("proxy authorization required")
+            || text.contains("proxy authentication required")
+            || (text.contains("proxy") && text.contains("407"))
+            || (text.contains("tunnel") && text.contains("407"))
+        {
+            return true;
+        }
+        current = source.source();
+    }
+    false
 }
 
 pub fn is_retryable_status(status: u16) -> bool {
