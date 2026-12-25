@@ -2420,6 +2420,7 @@ dependencies = [
  "vesicle-config",
  "vesicle-harness",
  "vesicle-instructions",
+ "vesicle-mcp",
  "vesicle-permissions",
  "vesicle-process",
  "vesicle-providers",
@@ -2478,6 +2479,28 @@ dependencies = [
  "tempfile",
  "vesicle-harness",
  "vesicle-tools",
+]
+
+[[package]]
+name = "vesicle-mcp"
+version = "2.0.0-dev.1"
+dependencies = [
+ "base64",
+ "futures-util",
+ "indexmap",
+ "reqwest",
+ "rmcp",
+ "rustls",
+ "serde",
+ "serde_json",
+ "sha2",
+ "sse-stream",
+ "tempfile",
+ "tokio",
+ "url",
+ "vesicle-attachments",
+ "vesicle-config",
+ "vesicle-permissions",
 ]
 
 [[package]]
