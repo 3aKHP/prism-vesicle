@@ -10,6 +10,7 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+base64.workspace = true
 chrono.workspace = true
 futures-util.workspace = true
 getrandom.workspace = true
@@ -18,7 +19,7 @@ rustls.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
-tokio = { workspace = true, features = ["rt-multi-thread", "sync"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "sync", "net", "io-util"] }
 tokio-tungstenite = { workspace = true, features = ["rustls-tls-native-roots"] }
 url.workspace = true
 vesicle-agent-loop = { path = "../agent-loop" }
@@ -27,6 +28,4 @@ vesicle-compact = { path = "../compact" }
 vesicle-config = { path = "../config" }
 
 [dev-dependencies]
-base64.workspace = true
 tempfile.workspace = true
-tokio = { workspace = true, features = ["net", "io-util", "rt-multi-thread"] }

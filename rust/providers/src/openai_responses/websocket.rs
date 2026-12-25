@@ -13,9 +13,15 @@ use std::{
 
 use futures_util::{SinkExt, StreamExt};
 use serde_json::Value;
-use tokio::{net::TcpStream, sync::oneshot, task::JoinHandle};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::TcpStream,
+    sync::oneshot,
+    task::JoinHandle,
+};
 use tokio_tungstenite::{
-    MaybeTlsStream, WebSocketStream, connect_async_with_config,
+    Connector, MaybeTlsStream, WebSocketStream, client_async_tls_with_config,
+    connect_async_tls_with_config,
     tungstenite::{
         Message,
         client::IntoClientRequest,
@@ -27,6 +33,7 @@ use url::Url;
 
 use crate::{
     error::{ProviderError, ProviderErrorKind, redact_secrets},
+    proxy::{ProxyScheme, build_custom_tls_config, parse_proxy_endpoint, validate_proxy_url},
     types::CancelToken,
 };
 
@@ -34,6 +41,7 @@ use crate::{
 pub const DEFAULT_WS_ROTATE_AFTER: Duration = Duration::from_secs(55 * 60);
 pub const DEFAULT_WS_REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
 const MAX_WS_MESSAGE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_PROXY_CONNECT_HEADER_BYTES: usize = 16 * 1024;
 
 #[derive(Clone)]
 pub struct SessionSocketOptions {
@@ -44,9 +52,11 @@ pub struct SessionSocketOptions {
     pub headers: Vec<(String, String)>,
     pub request_timeout: Duration,
     pub rotate_after: Duration,
-    /// Runtime-only proxy hook; Slice 3 wires HTTP CONNECT WebSocket tunneling here.
+    /// Runtime-only resolved proxy URL for HTTP CONNECT WebSocket tunneling.
     pub proxy_url: Option<String>,
     pub proxy_fingerprint: Option<String>,
+    /// Test-only custom PEM root certificates; empty in production.
+    pub tls_ca_pems: Vec<String>,
 }
 
 impl fmt::Debug for SessionSocketOptions {
@@ -74,6 +84,7 @@ impl fmt::Debug for SessionSocketOptions {
             .field("rotate_after", &self.rotate_after)
             .field("proxy_configured", &self.proxy_url.is_some())
             .field("proxy_fingerprint", &self.proxy_fingerprint)
+            .field("tls_ca_count", &self.tls_ca_pems.len())
             .finish()
     }
 }
@@ -234,6 +245,7 @@ impl ResponsesWebSocketSession {
             && self.options.request_timeout == options.request_timeout
             && self.options.rotate_after == options.rotate_after
             && self.options.proxy_fingerprint == options.proxy_fingerprint
+            && self.options.tls_ca_pems == options.tls_ca_pems
     }
 
     pub fn is_unavailable(&self) -> bool {
@@ -483,7 +495,7 @@ impl ResponsesWebSocketSession {
         }
     }
 
-    /// Connect the WebSocket stream (clean Slice 3 seam for HTTP CONNECT WS proxy).
+    /// Connect the WebSocket stream directly or through an HTTP CONNECT proxy tunnel.
     async fn connect_websocket_stream(
         &self,
         cancel: Option<&CancelToken>,
@@ -495,16 +507,6 @@ impl ResponsesWebSocketSession {
         }
         if close_token.is_cancelled() {
             return Err(self.closed_before_opening_error());
-        }
-        if self.options.proxy_url.is_some() {
-            // Never silently bypass a configured proxy; Slice 3 plugs HTTP CONNECT here.
-            return Err(ProviderError::new(
-                ProviderErrorKind::NetworkError,
-                "Provider proxy connection failed.",
-            )
-            .with_provider(&self.options.provider_id)
-            .with_code("proxy_connect_failed")
-            .with_retryable(true));
         }
 
         let _ = rustls::crypto::ring::default_provider().install_default();
@@ -545,11 +547,38 @@ impl ResponsesWebSocketSession {
         let ws_config = WebSocketConfig::default()
             .max_frame_size(Some(MAX_WS_MESSAGE_BYTES))
             .max_message_size(Some(MAX_WS_MESSAGE_BYTES));
+        let custom_tls = build_custom_tls_config(&self.options.tls_ca_pems)?;
+        let proxy_active = self.options.proxy_url.is_some();
 
-        let connect_fut = tokio::time::timeout(
-            self.options.request_timeout,
-            connect_async_with_config(req, Some(ws_config), true),
-        );
+        let connect_fut = tokio::time::timeout(self.options.request_timeout, async {
+            if let Some(raw_proxy) = self.options.proxy_url.as_deref() {
+                connect_via_http_connect_proxy(
+                    raw_proxy,
+                    &ws_url,
+                    req,
+                    ws_config,
+                    custom_tls,
+                    &self.options.provider_id,
+                )
+                .await
+            } else {
+                let connector = custom_tls.map(Connector::Rustls);
+                connect_async_tls_with_config(req, Some(ws_config), true, connector)
+                    .await
+                    .map(|(stream, _)| stream)
+                    .map_err(|err| {
+                        let detail = redact_secrets(&err.to_string(), secrets);
+                        ProviderError::new(
+                            ProviderErrorKind::StreamError,
+                            format!(
+                                "Responses WebSocket connection failed before opening: {detail}"
+                            ),
+                        )
+                        .with_provider(&self.options.provider_id)
+                        .with_retryable(true)
+                    })
+            }
+        });
 
         let outcome = match cancel {
             Some(user_cancel) => {
@@ -576,22 +605,20 @@ impl ResponsesWebSocketSession {
         };
 
         match outcome {
-            Ok(Ok((stream, _response))) => Ok(stream),
-            Ok(Err(err)) => {
-                let detail = redact_secrets(&err.to_string(), secrets);
-                Err(ProviderError::new(
-                    ProviderErrorKind::StreamError,
-                    format!("Responses WebSocket connection failed before opening: {detail}"),
-                )
-                .with_provider(&self.options.provider_id)
-                .with_retryable(true))
+            Ok(Ok(stream)) => Ok(stream),
+            Ok(Err(err)) => Err(err),
+            Err(_) => {
+                if proxy_active {
+                    Err(proxy_connect_failed(&self.options.provider_id))
+                } else {
+                    Err(ProviderError::new(
+                        ProviderErrorKind::StreamError,
+                        "Responses WebSocket timed out before opening.",
+                    )
+                    .with_provider(&self.options.provider_id)
+                    .with_retryable(true))
+                }
             }
-            Err(_) => Err(ProviderError::new(
-                ProviderErrorKind::StreamError,
-                "Responses WebSocket timed out before opening.",
-            )
-            .with_provider(&self.options.provider_id)
-            .with_retryable(true)),
         }
     }
 
@@ -610,6 +637,134 @@ impl ResponsesWebSocketSession {
         .with_provider(&self.options.provider_id)
         .with_retryable(true)
     }
+}
+
+async fn connect_via_http_connect_proxy(
+    raw_proxy: &str,
+    ws_url: &str,
+    req: tokio_tungstenite::tungstenite::handshake::client::Request,
+    ws_config: WebSocketConfig,
+    custom_tls: Option<Arc<rustls::ClientConfig>>,
+    provider_id: &str,
+) -> Result<WebSocketStream<MaybeTlsStream<TcpStream>>, ProviderError> {
+    let secret_proxy =
+        validate_proxy_url(raw_proxy).map_err(|err| err.with_provider(provider_id))?;
+    let endpoint =
+        parse_proxy_endpoint(&secret_proxy).map_err(|err| err.with_provider(provider_id))?;
+    if endpoint.scheme == ProxyScheme::Https {
+        // Never silently bypass an https:// proxy on the WebSocket path.
+        return Err(proxy_connect_failed(provider_id));
+    }
+
+    let target = Url::parse(ws_url).map_err(|_| {
+        ProviderError::new(
+            ProviderErrorKind::InvalidRequest,
+            "OpenAI Responses WebSocket URL must be a valid URL.",
+        )
+        .with_provider(provider_id)
+    })?;
+    let target_is_tls = target.scheme() == "wss";
+    let target_host = target.host_str().filter(|h| !h.is_empty()).ok_or_else(|| {
+        ProviderError::new(
+            ProviderErrorKind::InvalidRequest,
+            "OpenAI Responses WebSocket URL must include a host.",
+        )
+        .with_provider(provider_id)
+    })?;
+    let target_port =
+        target
+            .port_or_known_default()
+            .unwrap_or(if target_is_tls { 443 } else { 80 });
+    let authority = format!("{target_host}:{target_port}");
+
+    let mut tcp = TcpStream::connect((endpoint.host.as_str(), endpoint.port))
+        .await
+        .map_err(|_| proxy_connect_failed(provider_id))?;
+    let _ = tcp.set_nodelay(true);
+
+    let mut connect_req = format!("CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n");
+    if let Some(auth_header) = endpoint.basic_auth_header.as_deref() {
+        connect_req.push_str("Proxy-Authorization: ");
+        connect_req.push_str(auth_header);
+        connect_req.push_str("\r\n");
+    }
+    connect_req.push_str("\r\n");
+
+    tcp.write_all(connect_req.as_bytes())
+        .await
+        .map_err(|_| proxy_connect_failed(provider_id))?;
+    tcp.flush()
+        .await
+        .map_err(|_| proxy_connect_failed(provider_id))?;
+
+    let mut header_buf = Vec::with_capacity(128);
+    let mut byte = [0u8; 1];
+    loop {
+        let n = tcp
+            .read(&mut byte)
+            .await
+            .map_err(|_| proxy_connect_failed(provider_id))?;
+        if n == 0 {
+            return Err(proxy_connect_failed(provider_id));
+        }
+        header_buf.push(byte[0]);
+        if header_buf.ends_with(b"\r\n\r\n") {
+            break;
+        }
+        if header_buf.len() >= MAX_PROXY_CONNECT_HEADER_BYTES {
+            return Err(proxy_connect_failed(provider_id));
+        }
+    }
+
+    let status_code =
+        parse_connect_status_code(&header_buf).ok_or_else(|| proxy_connect_failed(provider_id))?;
+    if status_code == 407 {
+        return Err(ProviderError::new(
+            ProviderErrorKind::HttpError,
+            "Provider proxy authentication failed.",
+        )
+        .with_provider(provider_id)
+        .with_status(407)
+        .with_code("proxy_authentication_required")
+        .with_retryable(false));
+    }
+    if status_code != 200 {
+        return Err(proxy_connect_failed(provider_id));
+    }
+
+    let connector = if target_is_tls {
+        custom_tls.map(Connector::Rustls)
+    } else {
+        Some(Connector::Plain)
+    };
+    client_async_tls_with_config(req, tcp, Some(ws_config), connector)
+        .await
+        .map(|(stream, _)| stream)
+        .map_err(|_| proxy_connect_failed(provider_id))
+}
+
+fn parse_connect_status_code(header_bytes: &[u8]) -> Option<u16> {
+    let line_end = header_bytes
+        .windows(2)
+        .position(|w| w == b"\r\n")
+        .unwrap_or(header_bytes.len());
+    let status_line = std::str::from_utf8(&header_bytes[..line_end]).ok()?;
+    let mut parts = status_line.split_ascii_whitespace();
+    let version = parts.next()?;
+    if !version.starts_with("HTTP/1.") {
+        return None;
+    }
+    parts.next()?.parse::<u16>().ok()
+}
+
+fn proxy_connect_failed(provider_id: &str) -> ProviderError {
+    ProviderError::new(
+        ProviderErrorKind::NetworkError,
+        "Provider proxy connection failed.",
+    )
+    .with_provider(provider_id)
+    .with_code("proxy_connect_failed")
+    .with_retryable(true)
 }
 
 async fn receive_terminal(

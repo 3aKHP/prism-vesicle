@@ -15,8 +15,12 @@ use vesicle_compact::{
     evaluate_budget_check, inspect_context_status, project_occupancy,
     resolve_auto_compact_activation,
 };
-use vesicle_config::user_directory;
+use vesicle_config::{Dotenv, ProviderRegistry, user_directory};
 use vesicle_harness::{AssetStack, bundled_root, load_selection};
+use vesicle_providers::{
+    OpenAiResponsesAdapter, ProviderAdapterConfig, ProviderProtocol, ResponsesNativeCompactionHook,
+    load_provider_proxy_policy_from_dotenv,
+};
 use vesicle_session::{
     SessionError, SnapshotHead, SnapshotOptions, load_session_records, load_session_snapshot,
     segment_session,
@@ -35,7 +39,7 @@ use crate::session::string;
 
 pub(super) const USAGE: &str = "Usage: vesicle-rust-dev session segment PROJECT SESSION_ID [--head UUID]
        vesicle-rust-dev session context-status PROJECT SESSION_ID --limits-json JSON
-       vesicle-rust-dev session compact PROJECT SESSION_ID [--cancel-before-publication] --engine ENGINE --summary-text TEXT [--provider-id ID --model MODEL] [--native-state-json JSON] [--instructions TEXT]
+       vesicle-rust-dev session compact PROJECT SESSION_ID [--cancel-before-publication] [--remote-compact] --engine ENGINE --summary-text TEXT [--provider ID | --provider-id ID] [--model MODEL] [--native-state-json JSON] [--instructions TEXT]
        vesicle-rust-dev session compact-from-point PROJECT SESSION_ID PIVOT_UUID --engine ENGINE --summary-text TEXT [--instructions TEXT]
        vesicle-rust-dev session title set PROJECT SESSION_ID --title TEXT
        vesicle-rust-dev session title reset|state PROJECT SESSION_ID
@@ -151,23 +155,42 @@ pub(super) fn run(
             } else {
                 (None, args)
             };
-            let (cancel_before_publication, args) = match args {
-                [flag, rest @ ..] if flag == "--cancel-before-publication" && pivot.is_none() => {
-                    (true, rest)
+            let mut cancel_before_publication = false;
+            let mut remote_compact = false;
+            let mut kv_args = Vec::with_capacity(args.len());
+            for arg in args {
+                if pivot.is_none() && arg == "--cancel-before-publication" {
+                    if cancel_before_publication {
+                        return Err(usage());
+                    }
+                    cancel_before_publication = true;
+                } else if pivot.is_none() && arg == "--remote-compact" {
+                    if remote_compact {
+                        return Err(usage());
+                    }
+                    remote_compact = true;
+                } else {
+                    kv_args.push(arg.clone());
                 }
-                _ => (false, args),
-            };
+            }
             let accepted = flags(
-                args,
+                &kv_args,
                 &[
                     "--engine",
                     "--summary-text",
+                    "--provider",
                     "--provider-id",
                     "--model",
                     "--native-state-json",
                     "--instructions",
                 ],
             )?;
+            if accepted.contains_key("--provider") && accepted.contains_key("--provider-id") {
+                return Err(usage());
+            }
+            if remote_compact && accepted.contains_key("--native-state-json") {
+                return Err(usage());
+            }
             let engine = required(&accepted, "--engine")?;
             let mut summary = ScriptedSummary {
                 summary_text: Some(required(&accepted, "--summary-text")?.into()),
@@ -175,11 +198,22 @@ pub(super) fn run(
                 cancelled: false,
             };
             let snapshot = load_session_snapshot(root, id, SnapshotOptions::default())?;
-            let model = model_from(
-                &snapshot,
-                accepted.get("--provider-id").copied(),
-                accepted.get("--model").copied(),
-            );
+            let provider_flag = accepted
+                .get("--provider")
+                .or_else(|| accepted.get("--provider-id"))
+                .copied();
+            let model_flag = accepted.get("--model").copied();
+            let mut model = model_from(&snapshot, provider_flag, model_flag);
+            let mut context_window = None;
+            let mut live_native: Option<ResponsesNativeCompactionHook> = if remote_compact {
+                let (hook, resolved_model, window) =
+                    build_remote_compaction_hook(root, id, &snapshot, provider_flag, model_flag)?;
+                model = resolved_model;
+                context_window = window;
+                Some(hook)
+            } else {
+                None
+            };
             let system = engine_prompt(root, engine)?;
             let session = CompactSession {
                 root,
@@ -189,7 +223,7 @@ pub(super) fn run(
                 system: &[system],
                 generation: None,
                 instructions: accepted.get("--instructions").copied(),
-                context_window: None,
+                context_window,
                 cancellation: if cancel_before_publication {
                     Cancellation::AtPublication(cancel_at_publication)
                 } else {
@@ -206,15 +240,19 @@ pub(super) fn run(
                     &mut summary
                 )?));
             }
-            let mut native = accepted
+            let mut scripted_native = accepted
                 .get("--native-state-json")
                 .map(|text| parse(text).map(ScriptedNative))
                 .transpose()?;
+            let native_hook: Option<&mut dyn NativeCompactionHook> =
+                match (live_native.as_mut(), scripted_native.as_mut()) {
+                    (Some(hook), None) => Some(hook as &mut dyn NativeCompactionHook),
+                    (None, Some(hook)) => Some(hook as &mut dyn NativeCompactionHook),
+                    _ => None,
+                };
             let mut backend = CompactionBackend {
                 summarizer: &mut summary,
-                native_hook: native
-                    .as_mut()
-                    .map(|hook| hook as &mut dyn NativeCompactionHook),
+                native_hook,
             };
             let user_dir = user_directory().map_err(|code| SessionError::new(code, code))?;
             let persisted = snapshot
@@ -303,6 +341,76 @@ pub(super) fn budget(text: &str) -> Result<Value, SessionError> {
         "occupancy": project_occupancy(&budget),
         "estimate": estimate_request_tokens(array(&input["messages"]), input["systemPrompt"].as_str(), array(&input["tools"])),
     }))
+}
+
+fn build_remote_compaction_hook(
+    root: &Path,
+    session_id: &str,
+    snapshot: &Value,
+    provider: Option<&str>,
+    model: Option<&str>,
+) -> Result<(ResponsesNativeCompactionHook, ModelRef, Option<f64>), SessionError> {
+    let registry = ProviderRegistry::load().map_err(|err| {
+        let mut session_err = SessionError::new(err.code, err.code);
+        session_err.line = err.line;
+        session_err
+    })?;
+    let selected_provider = provider.or_else(|| snapshot["providerSelection"]["provider"].as_str());
+    let selected_model = model.or_else(|| snapshot["providerSelection"]["model"].as_str());
+    let selected = registry
+        .select(selected_provider, selected_model)
+        .map_err(|err| {
+            let mut session_err = SessionError::new(err.code, err.code);
+            session_err.line = err.line;
+            session_err
+        })?;
+    let environment = Dotenv::load().map_err(|err| {
+        let mut session_err = SessionError::new(err.code, err.code);
+        session_err.line = err.line;
+        session_err
+    })?;
+    let api_key = selected
+        .credential(&environment)
+        .ok_or_else(|| {
+            SessionError::new(
+                "compact.missing_credentials",
+                format!("Missing API key for {}.", selected.profile.api_key_env),
+            )
+        })?
+        .into_owned();
+    let mut config = ProviderAdapterConfig::from_registry(&selected, api_key)
+        .map_err(|msg| SessionError::new("compact.provider_config_invalid", msg))?;
+    if config.protocol != ProviderProtocol::OpenAiResponses {
+        return Err(SessionError::new(
+            "compact.remote_unsupported",
+            format!(
+                "Protocol '{}' does not support remote Responses compaction.",
+                config.protocol
+            ),
+        ));
+    }
+    config.proxy_policy = Some(
+        load_provider_proxy_policy_from_dotenv(&environment)
+            .map_err(|err| SessionError::new("compact.invalid_proxy", err.to_string()))?,
+    );
+    config.project_root = Some(root.to_path_buf());
+    config.session_id = Some(session_id.to_owned());
+    let model_ref = ModelRef {
+        provider: config.provider_id.clone(),
+        model: config.model.clone(),
+    };
+    let context_window = selected
+        .model
+        .limits
+        .as_ref()
+        .and_then(|limits| limits.context_window);
+    let adapter = OpenAiResponsesAdapter::new(config)
+        .map_err(|err| SessionError::new("compact.provider_init_failed", err.to_string()))?;
+    Ok((
+        ResponsesNativeCompactionHook::new(adapter),
+        model_ref,
+        context_window,
+    ))
 }
 
 fn model_from(snapshot: &Value, provider: Option<&str>, model: Option<&str>) -> ModelRef {

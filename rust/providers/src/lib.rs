@@ -10,6 +10,7 @@ pub mod gemini_generate_content;
 pub mod headers;
 pub mod openai_chat;
 pub mod openai_responses;
+pub mod proxy;
 pub mod sse;
 pub mod state;
 mod sync_bridge;
@@ -17,6 +18,7 @@ pub mod thinking;
 pub mod transport;
 pub mod types;
 pub mod usage;
+pub mod web_tools;
 
 use vesicle_agent_loop::provider::{ProviderStreamEvent, VesicleResponse};
 
@@ -31,10 +33,23 @@ pub use gemini_generate_content::GeminiGenerateContentAdapter;
 pub use openai_chat::OpenAiChatAdapter;
 pub use openai_responses::{
     OpenAiResponsesAdapter,
+    compact::{
+        ProviderCompactRequest, ProviderCompactResult, ResponsesCompactVariant,
+        ResponsesNativeCompactionHook, cached_responses_compact_variant,
+        reset_responses_compact_variant_cache,
+    },
     websocket::{
         close_all_responses_websocket_sessions as close_all_provider_sessions,
         close_responses_websocket_session as close_provider_session,
     },
+};
+pub use proxy::{
+    DirectReason, ExplicitProxySource, PROVIDER_PROXY_ENV_KEY, ProviderProxyDiagnostic,
+    ProviderProxyPolicy, ProviderProxyRoute, ProxyAuth, ProxyDiagnosticRoute, ProxyScheme,
+    ProxySource, SecretProxyUrl, StandardProxyCandidate, StandardProxyVariable,
+    describe_provider_proxy, format_provider_proxy_diagnostic, load_provider_proxy_policy,
+    load_provider_proxy_policy_from_dotenv, matches_no_proxy, proxy_route_fingerprint,
+    resolve_http_route, resolve_proxy_route, resolve_websocket_route, validate_proxy_url,
 };
 pub use state::{
     MAX_PROVIDER_STATE_ENVELOPE_BYTES, PROVIDER_STATE_ENVELOPE_VERSION, ProviderStateEnvelope,
@@ -45,6 +60,15 @@ pub use types::{
     ProviderProtocol, ProviderRequest, ProviderRetryInfo, ReasoningTier, ResponsesProfile,
     ResponsesTransport, RetryObserver, RetryPolicy, WebSearchCallRecord, WebSearchCitation,
     WebSearchReport, merge_generation, protocol_admits_builtin_web_search,
+};
+pub use web_tools::{
+    ResolvedWebSearchSurface, TAVILY_API_KEY_ENV, TAVILY_TOOL_NAMES, WebSearchConfigView,
+    WebSearchSurfaceOptions, WebToolEvent, WebToolExecutionOptions, WebToolExecutionResult,
+    clear_session_web_search_override, effective_web_search_enabled,
+    engine_allows_builtin_web_search, execute_web_tool, filter_tavily_tools, is_tavily_tool_name,
+    load_tavily_api_key_from_dotenv, load_tavily_api_key_from_host,
+    read_session_web_search_override, resolve_web_search_surface, set_session_web_search_override,
+    tavily_tool_definition_by_name, tavily_tool_definitions, web_search_supported,
 };
 
 /// Unified core provider adapter returned by `create_core_provider_adapter`.

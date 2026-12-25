@@ -13,10 +13,19 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 use tokio::sync::Notify;
+use url::Url;
 use vesicle_compact::{
     GenerationDefaults, ModelRef, ToolDefinition, VesicleMessage, VesicleRequest,
 };
 use vesicle_config::ProviderConfig;
+
+use crate::{
+    error::{ProviderError, ProviderErrorKind},
+    proxy::{
+        DirectReason, ProviderProxyPolicy, ProviderProxyRoute, ProxyAuth, ProxySource,
+        resolve_proxy_route, validate_proxy_url,
+    },
+};
 
 pub const PROVIDER_NATIVE_CHECKPOINT_KIND: &str = "provider-native-checkpoint";
 
@@ -362,8 +371,12 @@ pub struct ProviderAdapterConfig {
     pub streaming: bool,
     pub cancel: CancelToken,
     pub on_retry: Option<RetryObserver>,
-    /// Optional explicit proxy URL hook (full proxy policy resolution lives in Slice 3).
+    /// Optional explicit proxy URL override (prefer `proxy_policy` for full env/NO_PROXY support).
     pub proxy_url: Option<String>,
+    /// Runtime-only resolved proxy policy; never serialized.
+    pub proxy_policy: Option<ProviderProxyPolicy>,
+    /// Test-only PEM root certificates for loopback TLS/proxy fixtures; empty in production.
+    pub tls_ca_pems: Vec<String>,
 }
 
 impl fmt::Debug for ProviderAdapterConfig {
@@ -395,7 +408,18 @@ impl fmt::Debug for ProviderAdapterConfig {
             .field("websocket_request_timeout", &self.websocket_request_timeout)
             .field("retry_policy", &self.retry_policy)
             .field("streaming", &self.streaming)
-            .field("proxy_configured", &self.proxy_url.is_some())
+            .field(
+                "proxy_configured",
+                &(self.proxy_url.is_some()
+                    || matches!(
+                        self.proxy_policy,
+                        Some(
+                            ProviderProxyPolicy::Explicit { .. }
+                                | ProviderProxyPolicy::Environment { .. }
+                        )
+                    )),
+            )
+            .field("tls_ca_count", &self.tls_ca_pems.len())
             .finish()
     }
 }
@@ -435,7 +459,42 @@ impl ProviderAdapterConfig {
             cancel: CancelToken::new(),
             on_retry: None,
             proxy_url: None,
+            proxy_policy: None,
+            tls_ca_pems: Vec::new(),
         }
+    }
+
+    /// Resolve the effective proxy route for a destination URL (`http:`, `https:`, `ws:`, or `wss:`).
+    pub fn effective_proxy_route(
+        &self,
+        destination: &str,
+    ) -> Result<ProviderProxyRoute, ProviderError> {
+        if let Some(policy) = self.proxy_policy.as_ref() {
+            let parsed = Url::parse(destination).map_err(|_| {
+                ProviderError::new(
+                    ProviderErrorKind::InvalidRequest,
+                    "Provider base URL must be a valid URL.",
+                )
+                .with_provider(&self.provider_id)
+            })?;
+            return Ok(resolve_proxy_route(&parsed, policy));
+        }
+        if let Some(raw) = self.proxy_url.as_deref() {
+            let secret_url = validate_proxy_url(raw)?;
+            let auth = if secret_url.auth_configured() {
+                ProxyAuth::Basic
+            } else {
+                ProxyAuth::None
+            };
+            return Ok(ProviderProxyRoute::Proxy {
+                secret_url,
+                source: ProxySource::ProcessVesicle,
+                auth,
+            });
+        }
+        Ok(ProviderProxyRoute::Direct {
+            reason: DirectReason::None,
+        })
     }
 
     pub fn from_registry(

@@ -56,7 +56,7 @@ impl Drop for ChannelProviderStream {
 /// Process-wide shared Tokio runtime so synchronous `ProviderAdapter` calls share
 /// one stable I/O reactor across `AgentLoop` rounds (enabling persistent WebSocket reuse
 /// and idle keepalive/close watchers between turns).
-fn shared_runtime() -> Result<&'static tokio::runtime::Runtime, String> {
+pub(crate) fn shared_runtime() -> Result<&'static tokio::runtime::Runtime, String> {
     static RUNTIME: OnceLock<Result<tokio::runtime::Runtime, String>> = OnceLock::new();
     RUNTIME
         .get_or_init(|| {

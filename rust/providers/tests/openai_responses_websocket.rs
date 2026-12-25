@@ -669,6 +669,7 @@ async fn ws_cancellation_one_in_flight_owner_change_and_secret_redaction() {
         rotate_after: DEFAULT_WS_ROTATE_AFTER,
         proxy_url: None,
         proxy_fingerprint: None,
+        tls_ca_pems: Vec::new(),
     };
     let s1 = responses_websocket_session(opts_a.clone());
     let s1_bg = s1.clone();
@@ -883,6 +884,7 @@ async fn ws_proxy_fails_closed_without_direct_bypass_or_credential_leak_and_hand
             rotate_after: DEFAULT_WS_ROTATE_AFTER,
             proxy_url: Some(proxy_url.into()),
             proxy_fingerprint: Some("sha256:abc".into()),
+            tls_ca_pems: Vec::new(),
         }
     );
     assert!(!opts_debug.contains("sk-proxy-secret"));
@@ -901,6 +903,7 @@ async fn ws_proxy_fails_closed_without_direct_bypass_or_credential_leak_and_hand
         rotate_after: DEFAULT_WS_ROTATE_AFTER,
         proxy_url: Some(proxy_url.into()),
         proxy_fingerprint: Some("sha256:proxy-a".into()),
+        tls_ca_pems: Vec::new(),
     });
     let proxy_err = session_a
         .request(
@@ -928,6 +931,7 @@ async fn ws_proxy_fails_closed_without_direct_bypass_or_credential_leak_and_hand
         rotate_after: DEFAULT_WS_ROTATE_AFTER,
         proxy_url: Some("http://other:secret@127.0.0.1:9998".into()),
         proxy_fingerprint: Some("sha256:proxy-b".into()),
+        tls_ca_pems: Vec::new(),
     });
     assert!(!Arc::ptr_eq(&session_a, &session_b));
     close_provider_session(session_proxy);

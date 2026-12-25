@@ -4,6 +4,7 @@
 //! `deepseek-subset-2026-08-19`), HTTP JSON/SSE, and session-scoped WebSocket
 //! with prewarm, sticky continuation, and permanent HTTP downgrade.
 
+pub mod compact;
 pub mod items;
 pub mod owner;
 pub mod request;
@@ -16,7 +17,6 @@ use std::time::Duration;
 
 use reqwest::{Client, Method, Response, header::HeaderMap};
 use serde_json::Value;
-use sha2::{Digest, Sha256};
 use vesicle_agent_loop::provider::{ProviderStreamEvent, ResponseUsage, VesicleResponse};
 use vesicle_compact::VesicleMessage;
 
@@ -39,10 +39,12 @@ use crate::{
         websocket::{
             DEFAULT_WS_ROTATE_AFTER, SessionSocketOptions,
             invalidate_responses_websocket_continuation, responses_websocket_session,
+            responses_websocket_url,
         },
     },
+    proxy::proxy_route_fingerprint,
     transport::{
-        TransportOptions, build_http_client, cancellable_sleep, read_bytes_cancellable,
+        TransportOptions, build_http_client_for_route, cancellable_sleep, read_bytes_cancellable,
         send_with_retry,
     },
     types::{
@@ -59,6 +61,7 @@ const DEFAULT_STREAM_RETRY_MAX_MS: u64 = 4_000;
 pub struct OpenAiResponsesAdapter {
     config: ProviderAdapterConfig,
     client: Client,
+    proxy_active: bool,
     stream_retry_base_ms: u64,
     stream_retry_max_ms: u64,
     ws_rotate_after: Duration,
@@ -66,14 +69,18 @@ pub struct OpenAiResponsesAdapter {
 
 impl OpenAiResponsesAdapter {
     pub fn new(config: ProviderAdapterConfig) -> Result<Self, ProviderError> {
-        let client = build_http_client(
+        let route = config.effective_proxy_route(&config.base_url)?;
+        let proxy_active = route.is_proxy();
+        let client = build_http_client_for_route(
             config.connect_timeout,
             config.request_timeout,
-            config.proxy_url.as_deref(),
+            &route,
+            &config.tls_ca_pems,
         )?;
         Ok(Self {
             config,
             client,
+            proxy_active,
             stream_retry_base_ms: DEFAULT_STREAM_RETRY_BASE_MS,
             stream_retry_max_ms: DEFAULT_STREAM_RETRY_MAX_MS,
             ws_rotate_after: DEFAULT_WS_ROTATE_AFTER,
@@ -145,6 +152,7 @@ impl OpenAiResponsesAdapter {
             Err(err) => {
                 if cancel.is_some_and(CancelToken::is_cancelled)
                     || err.kind == ProviderErrorKind::Cancelled
+                    || is_proxy_auth_error(&err)
                     || !uses_responses_native_checkpoint(&messages, &request.model.model, &req_ctx)
                     || is_retryable_responses_failure(&err)
                 {
@@ -211,7 +219,7 @@ impl OpenAiResponsesAdapter {
         let cancel = request.cancel.or(Some(&self.config.cancel));
         let on_retry = request.on_retry.or(self.config.on_retry.as_ref());
         let secrets = [self.config.api_key.as_str()];
-        let proxy_active = self.config.proxy_url.is_some();
+        let proxy_active = self.proxy_active;
 
         let mut retry: u32 = 0;
         loop {
@@ -250,6 +258,7 @@ impl OpenAiResponsesAdapter {
                         return Err(err);
                     }
                     if allow_native_fallback
+                        && !is_proxy_auth_error(&err)
                         && uses_responses_native_checkpoint(
                             &messages,
                             &request.model.model,
@@ -402,6 +411,8 @@ impl OpenAiResponsesAdapter {
             req_ctx.endpoint_fingerprint,
             ws_profile.as_str(),
         );
+        let ws_url = responses_websocket_url(&self.config.base_url)?;
+        let ws_route = self.config.effective_proxy_route(&ws_url)?;
         let session = responses_websocket_session(SessionSocketOptions {
             session_id: session_id.to_owned(),
             owner,
@@ -410,8 +421,11 @@ impl OpenAiResponsesAdapter {
             headers: self.websocket_headers(ws_profile),
             request_timeout: self.config.websocket_request_timeout,
             rotate_after: self.ws_rotate_after,
-            proxy_url: self.config.proxy_url.clone(),
-            proxy_fingerprint: self.config.proxy_url.as_deref().map(proxy_url_fingerprint),
+            proxy_url: ws_route
+                .secret_url()
+                .map(|secret| secret.as_transport_url().to_owned()),
+            proxy_fingerprint: Some(proxy_route_fingerprint(&ws_route)),
+            tls_ca_pems: self.config.tls_ca_pems.clone(),
         });
 
         if session.is_unavailable() {
@@ -556,6 +570,7 @@ impl OpenAiResponsesAdapter {
                     session.reset_connection("request recovery");
 
                     if !missing_continuation
+                        && !is_proxy_auth_error(&err)
                         && uses_responses_native_checkpoint(
                             &messages,
                             &request.model.model,
@@ -645,7 +660,7 @@ impl OpenAiResponsesAdapter {
         let status_text = status.canonical_reason().unwrap_or("").to_owned();
         let cancel = request.cancel.or(Some(&self.config.cancel));
         let secrets = [self.config.api_key.as_str()];
-        let proxy_active = self.config.proxy_url.is_some();
+        let proxy_active = self.proxy_active;
         let bytes = read_bytes_cancellable(
             response,
             cancel,
@@ -712,7 +727,7 @@ impl OpenAiResponsesAdapter {
             cancel: request.cancel.or(Some(&self.config.cancel)),
             on_retry: request.on_retry.or(self.config.on_retry.as_ref()),
             secrets: &secrets,
-            proxy_active: self.config.proxy_url.is_some(),
+            proxy_active: self.proxy_active,
             attempt_header: None,
         };
         send_with_retry(
@@ -869,13 +884,6 @@ fn is_retryable_responses_failure(err: &ProviderError) -> bool {
     err.summarize().retryable
 }
 
-fn proxy_url_fingerprint(proxy_url: &str) -> String {
-    let digest = Sha256::digest(proxy_url.as_bytes());
-    let mut hex = String::with_capacity(7 + 64);
-    hex.push_str("sha256:");
-    for byte in digest {
-        use std::fmt::Write as _;
-        let _ = write!(&mut hex, "{byte:02x}");
-    }
-    hex
+fn is_proxy_auth_error(err: &ProviderError) -> bool {
+    err.code.as_deref() == Some("proxy_authentication_required")
 }
