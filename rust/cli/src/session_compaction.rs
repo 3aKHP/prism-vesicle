@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 use vesicle_compact::{
     BudgetInputs, Cancellation, CompactSession, CompactionBackend, CompactionSummarizer,
     ModelLimits, ModelRef, NativeCompactionHook, SummaryError, VesicleRequest,
-    compact_conversation, compact_conversation_from_point, estimate_request_tokens,
+    compact_conversation_from_point, compact_conversation_with_skills, estimate_request_tokens,
     evaluate_budget_check, inspect_context_status, project_occupancy,
     resolve_auto_compact_activation,
 };
@@ -25,6 +25,10 @@ use vesicle_session::{
         project_session_title_usage, reset_session_title_generation, set_session_title,
         try_claim_title_generation,
     },
+};
+use vesicle_skills::{
+    ResolveFilesystemSkillsOptions, SessionCatalogRegistry, parse_skill_catalog_snapshot,
+    prepare_skill_compaction_reattach,
 };
 
 use crate::session::string;
@@ -212,7 +216,28 @@ pub(super) fn run(
                     .as_mut()
                     .map(|hook| hook as &mut dyn NativeCompactionHook),
             };
-            Ok(json!(compact_conversation(&session, &mut backend)?))
+            let user_dir = user_directory().map_err(|code| SessionError::new(code, code))?;
+            let persisted = snapshot
+                .get("skillCatalogSnapshot")
+                .and_then(parse_skill_catalog_snapshot);
+            let catalog_registry = SessionCatalogRegistry::new();
+            let skill_reattach = prepare_skill_compaction_reattach(
+                root,
+                Path::new(&user_dir),
+                id,
+                engine,
+                array(&snapshot["records"]),
+                persisted.as_ref(),
+                None,
+                &catalog_registry,
+                &ResolveFilesystemSkillsOptions::default(),
+            );
+            Ok(json!(compact_conversation_with_skills(
+                &session,
+                &skill_reattach.reattach,
+                &skill_reattach.lost,
+                &mut backend
+            )?))
         }
         _ => Err(usage()),
     }

@@ -12,8 +12,8 @@ use crate::{
     roots::{MODEL_READABLE_ROOTS, MODEL_WRITABLE_ROOTS},
 };
 
-const SKILL_WRITE: &str = "skills/ is a read-only mount of activated Skill resources, not a project path; it cannot be written, moved, copied into, or deleted through file tools.";
-const SKILL_READ: &str =
+pub(crate) const SKILL_WRITE: &str = "skills/ is a read-only mount of activated Skill resources, not a project path; it cannot be written, moved, copied into, or deleted through file tools.";
+pub(crate) const SKILL_READ: &str =
     "The skills/ mount is unavailable: no Skill catalog is active in this session.";
 const INSTRUCTIONS: &str = "VESICLE.md and VESICLE.<engine>.md are host-managed Persistent Instruction files outside the model-visible file roots.";
 
@@ -137,10 +137,19 @@ pub(crate) fn link_error(path: &str) -> crate::Error {
 pub(crate) enum ReadPath {
     Project(ProjectPath),
     Asset(String),
+    Skill(String),
 }
 
 impl ReadPath {
     pub fn resolve(root: &Directory, requested: &str) -> Result<Self> {
+        if crate::skill_mount::is_skill_path(requested) {
+            if requested.contains('\0') {
+                return Err("Path is required.".into());
+            }
+            return Ok(Self::Skill(crate::skill_mount::normalize_skill_mount_path(
+                requested,
+            )));
+        }
         let slash = requested.replace('\\', "/");
         if in_mount(&slash, "assets") {
             if slash.contains('\0') {

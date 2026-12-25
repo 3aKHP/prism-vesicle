@@ -2425,6 +2425,7 @@ dependencies = [
  "vesicle-process",
  "vesicle-providers",
  "vesicle-session",
+ "vesicle-skills",
  "vesicle-tools",
  "vesicle-validators",
 ]
@@ -2593,6 +2594,29 @@ dependencies = [
  "tempfile",
  "vesicle-attachments",
  "vesicle-permissions",
+]
+
+[[package]]
+name = "vesicle-skills"
+version = "2.0.0-dev.1"
+dependencies = [
+ "chrono",
+ "icu_collator",
+ "reqwest",
+ "rustls",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "tokio",
+ "url",
+ "vesicle-compact",
+ "vesicle-config",
+ "vesicle-harness",
+ "vesicle-permissions",
+ "vesicle-process",
+ "vesicle-session",
+ "vesicle-tools",
 ]
 
 [[package]]

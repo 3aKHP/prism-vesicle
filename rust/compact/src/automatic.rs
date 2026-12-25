@@ -150,6 +150,7 @@ pub fn run_automatic_compaction(
             phase: options.phase,
             reason,
             reattach: &[],
+            lost_skills: &[],
             automatic_budget: Some(AutomaticBudget {
                 check: budget,
                 before_estimate_tokens: options.budget.estimated_next_request_tokens,

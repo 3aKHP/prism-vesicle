@@ -11,21 +11,60 @@ use vesicle_harness::AssetStack;
 
 use crate::{
     Error, PathArgs, Result, ToolExecutionResult,
-    path_policy::{Directory, EntryInfo, ReadPath, in_mount},
+    path_policy::{Directory, EntryInfo, ReadPath, SKILL_READ},
+    skill_mount::{SkillMount, SkillMountKind, is_skill_path},
 };
+
+pub(crate) fn require_skill_mount(skill_mount: Option<&dyn SkillMount>) -> Result<&dyn SkillMount> {
+    skill_mount.ok_or_else(|| SKILL_READ.into())
+}
 
 pub(crate) fn stat(
     root: &Directory,
     assets: &AssetStack<'_>,
+    skill_mount: Option<&dyn SkillMount>,
     args: PathArgs,
 ) -> Result<ToolExecutionResult> {
-    let (path, info) = match ReadPath::resolve(root, &args.path)? {
-        ReadPath::Project(target) => (target.logical, target.info),
+    match ReadPath::resolve(root, &args.path)? {
+        ReadPath::Skill(path) => {
+            let mount = require_skill_mount(skill_mount)?;
+            let Some(info) = mount.stat(&path)? else {
+                return Ok(ToolExecutionResult::success(
+                    json!({"path": path, "type": "not_found"}).to_string(),
+                    "stat",
+                    false,
+                    json!({"path": path}),
+                ));
+            };
+            let modified = info
+                .modified_at
+                .to_rfc3339_opts(SecondsFormat::Millis, true);
+            let mut body = json!({
+                "path": path,
+                "type": info.kind.label(),
+                "modifiedAt": modified,
+            });
+            let mut event = json!({"path": path});
+            if let Some(size) = info.size {
+                body["size"] = json!(size);
+                event["bytes"] = json!(size);
+            }
+            Ok(ToolExecutionResult::success(
+                body.to_string(),
+                "stat",
+                false,
+                event,
+            ))
+        }
+        ReadPath::Project(target) => stat_entry(target.logical, target.info),
         ReadPath::Asset(path) => {
             let info = asset_stat(assets, &path)?;
-            (path, info)
+            stat_entry(path, info)
         }
-    };
+    }
+}
+
+fn stat_entry(path: String, info: Option<EntryInfo>) -> Result<ToolExecutionResult> {
     let Some(info) = info else {
         return Ok(ToolExecutionResult::success(
             json!({"path": path, "type": "not_found"}).to_string(),
@@ -56,13 +95,14 @@ pub(crate) struct ReadArgs {
 pub(crate) fn text(
     root: &Directory,
     assets: &AssetStack<'_>,
+    skill_mount: Option<&dyn SkillMount>,
     args: ReadArgs,
 ) -> Result<ToolExecutionResult> {
     if args.offset_bytes.is_some() && args.max_bytes.is_none() {
         return Err("read_file offsetBytes requires maxBytes; provide maxBytes for a bounded slice or use startLine/endLine for a line range.".into());
     }
     if let Some(max) = args.max_bytes {
-        if in_mount(&args.path.replace('\\', "/"), "skills") {
+        if is_skill_path(&args.path) {
             return Err("read_file offsetBytes/maxBytes is not supported for the skills mount; use startLine/endLine.".into());
         }
         let ReadPath::Project(target) = ReadPath::resolve(root, &args.path)? else {
@@ -88,23 +128,51 @@ pub(crate) fn text(
             start + (bytes.len() as u64) < total,
         ));
     }
-    let (path, content) = match ReadPath::resolve(root, &args.path)? {
+    match ReadPath::resolve(root, &args.path)? {
+        ReadPath::Skill(path) => {
+            let mount = require_skill_mount(skill_mount)?;
+            let read = mount.read_text(&path)?;
+            let content = slice_lines(read.text, args.start_line, args.end_line)?;
+            let length = content.len();
+            let line_count = if content.is_empty() {
+                0
+            } else {
+                content.split('\n').count()
+            };
+            let body = match read.note {
+                Some(note) => format!("{content}\n{note}"),
+                None => content,
+            };
+            let mut event = json!({"path": path, "bytes": length, "lines": line_count});
+            if read.truncated {
+                event["truncated"] = json!(true);
+            }
+            Ok(ToolExecutionResult::success(body, "read", false, event))
+        }
         ReadPath::Project(target) => {
             let mut bytes = Vec::new();
             target.open_file()?.read_to_end(&mut bytes)?;
-            (target.logical, decode_text(&bytes)?.to_owned())
+            let content = slice_lines(
+                decode_text(&bytes)?.to_owned(),
+                args.start_line,
+                args.end_line,
+            )?;
+            let length = content.len();
+            Ok(read_result(target.logical, content, length, false))
         }
         ReadPath::Asset(path) => {
             let asset = assets
                 .read(&path)
                 .map_err(|code| asset_error(&path, code))?;
-            let content = decode_text(&asset.content)?.to_owned();
-            (path, content)
+            let content = slice_lines(
+                decode_text(&asset.content)?.to_owned(),
+                args.start_line,
+                args.end_line,
+            )?;
+            let length = content.len();
+            Ok(read_result(path, content, length, false))
         }
-    };
-    let content = slice_lines(content, args.start_line, args.end_line)?;
-    let length = content.len();
-    Ok(read_result(path, content, length, false))
+    }
 }
 
 fn decode_text(bytes: &[u8]) -> Result<&str> {
@@ -176,6 +244,7 @@ pub(crate) fn image(
     project: &Path,
     root: &Directory,
     assets: &AssetStack<'_>,
+    skill_mount: Option<&dyn SkillMount>,
     args: ImageArgs,
 ) -> Result<ToolExecutionResult> {
     let detail = args.detail.as_deref().unwrap_or("auto");
@@ -207,6 +276,17 @@ pub(crate) fn image(
                     }
                 })?;
             (path, asset.content)
+        }
+        ReadPath::Skill(path) => {
+            let mount = require_skill_mount(skill_mount)?;
+            if let Some(info) = mount.stat(path)?
+                && info.kind == SkillMountKind::File
+                && info.size.is_some_and(|size| size > MAX_FILE_BYTES)
+            {
+                return Err(TOO_LARGE.into());
+            }
+            let bytes = mount.read_bytes(path)?;
+            (path, std::borrow::Cow::Owned(bytes))
         }
     };
     if bytes.len() as u64 > MAX_FILE_BYTES {

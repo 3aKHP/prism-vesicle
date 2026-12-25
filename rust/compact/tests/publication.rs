@@ -261,6 +261,7 @@ fn cancellation_during_native_compaction_precedes_replacement_validation() {
             phase: CompactPhase::PreTurn,
             reason: CompactReason::HardCeiling,
             reattach: &[],
+            lost_skills: &[],
             automatic_budget: Some(AutomaticBudget {
                 check: TriggerBudget {
                     projected_tokens: 120.0,

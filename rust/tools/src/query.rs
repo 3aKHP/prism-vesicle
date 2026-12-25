@@ -9,7 +9,8 @@ use crate::{
     Result, ToolExecutionResult,
     listing::{Bounds, WalkDirectory},
     path_policy::{Directory, Kind, ProjectPath, ReadPath},
-    read::{asset_error, asset_stat, lines, positive_integer},
+    read::{asset_error, asset_stat, lines, positive_integer, require_skill_mount},
+    skill_mount::SkillMount,
 };
 
 #[derive(Deserialize)]
@@ -30,9 +31,22 @@ pub(crate) struct GrepArgs {
 pub(crate) fn grep(
     root: &Directory,
     assets: &AssetStack<'_>,
+    skill_mount: Option<&dyn SkillMount>,
     args: GrepArgs,
 ) -> Result<ToolExecutionResult> {
     let target = ReadPath::resolve(root, &args.path)?;
+    if let ReadPath::Skill(path) = &target {
+        let mount = require_skill_mount(skill_mount)?;
+        let grep_files = mount.grep_files(path, args.recursive.unwrap_or(true))?;
+        let mut scan = Scan::new(&args)?;
+        for file in grep_files.files {
+            let content = mount.grep_read_text(&file)?;
+            if scan.file(&file, &content) {
+                break;
+            }
+        }
+        return Ok(scan.result(path, grep_files.notes));
+    }
     let (path, kind) = match &target {
         ReadPath::Project(target) => (&target.logical, target.metadata()?.kind),
         ReadPath::Asset(path) => (
@@ -41,6 +55,7 @@ pub(crate) fn grep(
                 .ok_or_else(|| asset_error(path, "harness.asset_missing"))?
                 .kind,
         ),
+        ReadPath::Skill(_) => unreachable!("handled above"),
     };
     let (files, walk_truncated) = if kind == Kind::File {
         (vec![path.clone()], false)
@@ -88,13 +103,14 @@ pub(crate) fn grep(
                     .map_err(|code| asset_error(&file, code))?
                     .content
             }
+            ReadPath::Skill(_) => unreachable!("handled above"),
         };
         if scan.file(&file, &String::from_utf8_lossy(&bytes)) {
             break;
         }
     }
     scan.truncated |= walk_truncated;
-    Ok(scan.result(path))
+    Ok(scan.result(path, Vec::new()))
 }
 
 enum Matcher {
@@ -250,11 +266,11 @@ impl Scan {
         self.entries.len() == self.limit || self.output_units >= OUTPUT_LIMIT
     }
 
-    fn result(self, path: &str) -> ToolExecutionResult {
+    fn result(self, path: &str, notes: Vec<String>) -> ToolExecutionResult {
         let truncated = self.truncated;
         let count = self.entries.len();
         let mut event = json!({"path": path, "truncated": truncated});
-        let result = match self.mode {
+        let mut result = match self.mode {
             Mode::Content => {
                 event["matches"] = json!(count);
                 json!({"outputMode": "content", "matches": self.entries, "truncated": truncated})
@@ -269,6 +285,9 @@ impl Scan {
                 json!({"outputMode": "count", "counts": self.entries, "totalMatches": self.total_matches, "truncated": truncated})
             }
         };
+        if !notes.is_empty() {
+            result["notes"] = json!(notes);
+        }
         event["outputMode"] = result["outputMode"].clone();
         ToolExecutionResult::success(result.to_string(), "grep", false, event)
     }
