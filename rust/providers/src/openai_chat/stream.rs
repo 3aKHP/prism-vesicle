@@ -7,7 +7,7 @@ use serde::Deserialize;
 use vesicle_agent_loop::provider::{ProviderStreamEvent, ResponseUsage, ToolCall, VesicleResponse};
 
 use crate::{
-    error::{ProviderError, ProviderErrorKind},
+    error::{ProviderError, ProviderErrorKind, redact_secrets},
     openai_chat::{
         response::OpenAiErrorBody,
         usage::{OpenAiUsage, usage_from_chat_completion},
@@ -79,6 +79,7 @@ pub async fn read_chat_completion_stream(
     provider_id: &str,
     cancel: Option<&CancelToken>,
     secrets: &[&str],
+    proxy_active: bool,
     mut emit: impl FnMut(ProviderStreamEvent),
 ) -> Result<VesicleResponse, ProviderError> {
     const ATTEMPT: u64 = 1;
@@ -99,6 +100,7 @@ pub async fn read_chat_completion_stream(
         provider_id,
         cancel,
         secrets,
+        proxy_active,
         &mut emit,
     )
     .await;
@@ -130,12 +132,15 @@ async fn consume_sse(
     provider_id: &str,
     cancel: Option<&CancelToken>,
     secrets: &[&str],
+    proxy_active: bool,
     emit: &mut impl FnMut(ProviderStreamEvent),
 ) -> Result<VesicleResponse, ProviderError> {
     let mut decoder = SseDecoder::default();
     let mut saw_done = false;
 
-    while let Some(bytes) = next_chunk_cancellable(response, cancel, provider_id, secrets).await? {
+    while let Some(bytes) =
+        next_chunk_cancellable(response, cancel, provider_id, secrets, proxy_active).await?
+    {
         for sse in decoder
             .push(&bytes)
             .map_err(|err| err.with_provider(provider_id))?
@@ -148,7 +153,10 @@ async fn consume_sse(
             if let Some(message) = chunk.error.as_ref().and_then(|e| e.message.as_deref()) {
                 return Err(ProviderError::new(
                     ProviderErrorKind::StreamError,
-                    format!("Provider stream failed: {message}"),
+                    format!(
+                        "Provider stream failed: {}",
+                        redact_secrets(message, secrets)
+                    ),
                 )
                 .with_provider(provider_id));
             }
@@ -171,7 +179,10 @@ async fn consume_sse(
             if let Some(message) = chunk.error.as_ref().and_then(|e| e.message.as_deref()) {
                 return Err(ProviderError::new(
                     ProviderErrorKind::StreamError,
-                    format!("Provider stream failed: {message}"),
+                    format!(
+                        "Provider stream failed: {}",
+                        redact_secrets(message, secrets)
+                    ),
                 )
                 .with_provider(provider_id));
             }
@@ -228,8 +239,8 @@ fn absorb_chunk(
 
     if let Some(reasoning) = delta
         .reasoning_content
-        .or(delta.reasoning)
         .filter(|value| !value.is_empty())
+        .or_else(|| delta.reasoning.filter(|value| !value.is_empty()))
     {
         state.reasoning_content.push_str(&reasoning);
         emit(ProviderStreamEvent::ReasoningDelta { delta: reasoning });

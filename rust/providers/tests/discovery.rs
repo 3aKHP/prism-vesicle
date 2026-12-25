@@ -65,6 +65,7 @@ async fn discovers_models_across_all_three_core_protocols() {
         .expect("openai discovery");
     assert_eq!(openai.models, vec!["deepseek-v4-flash", "gpt-4.1"]);
     assert!(openai.endpoint.ends_with("/v1/models"));
+    assert!(openai.details[0].capabilities.is_empty());
 
     // 2. Anthropic Messages
     let anthropic_req = DiscoveryRequest::new(
@@ -83,6 +84,7 @@ async fn discovers_models_across_all_three_core_protocols() {
         anthropic.details[0].display_name.as_deref(),
         Some("Claude Opus 4.1")
     );
+    assert!(anthropic.details[0].capabilities.is_empty());
 
     // 3. Gemini
     let gemini_req = DiscoveryRequest::new(
@@ -99,6 +101,7 @@ async fn discovers_models_across_all_three_core_protocols() {
         Some(&true)
     );
     assert_eq!(gemini.details[0].capabilities.get("streaming"), Some(&true));
+    assert_eq!(gemini.details[0].capabilities.get("tools"), None);
 
     let captured = server.captured();
     assert_eq!(captured.len(), 3);
@@ -140,4 +143,70 @@ async fn discovery_rejects_remote_plain_http_and_auth_failure() {
     let auth_err = discover_models(&auth_req).await.unwrap_err();
     assert_eq!(auth_err.kind, ProviderErrorKind::HttpError);
     assert_eq!(auth_err.status, Some(401));
+}
+
+#[tokio::test]
+async fn discovery_follows_anthropic_and_gemini_pagination_and_redacts_debug() {
+    let server = MockServer::start(vec![
+        MockResponse::json(
+            200,
+            json!({
+                "data": [{ "id": "claude-page-1" }],
+                "has_more": true,
+                "last_id": "claude-page-1"
+            }),
+        ),
+        MockResponse::json(
+            200,
+            json!({
+                "data": [{ "id": "claude-page-2" }],
+                "has_more": false,
+                "last_id": "claude-page-2"
+            }),
+        ),
+        MockResponse::json(
+            200,
+            json!({
+                "models": [{ "name": "models/gemini-page-1", "supportedGenerationMethods": ["generateContent"] }],
+                "nextPageToken": "tok-page-2"
+            }),
+        ),
+        MockResponse::json(
+            200,
+            json!({
+                "models": [{ "name": "models/gemini-page-2", "supportedGenerationMethods": ["generateContent"] }]
+            }),
+        ),
+    ])
+    .await;
+
+    let mut ant_req = DiscoveryRequest::new(
+        ProviderProtocol::AnthropicMessages,
+        format!("{}/v1", server.base_url),
+        "sk-ant-never-debug",
+    );
+    ant_req.proxy_url = Some("http://user:pass@proxy.local:8080".into());
+    let debug_str = format!("{ant_req:?}");
+    assert!(!debug_str.contains("sk-ant-never-debug"));
+    assert!(!debug_str.contains("user:pass"));
+    assert!(!debug_str.contains("proxy.local"));
+    ant_req.proxy_url = None;
+
+    let ant = discover_models(&ant_req).await.unwrap();
+    assert_eq!(ant.models, vec!["claude-page-1", "claude-page-2"]);
+
+    let gem_req = DiscoveryRequest::new(
+        ProviderProtocol::GeminiGenerateContent,
+        format!("{}/v1beta", server.base_url),
+        "AIza-page-key",
+    );
+    let gem = discover_models(&gem_req).await.unwrap();
+    assert_eq!(gem.models, vec!["gemini-page-1", "gemini-page-2"]);
+
+    let captured = server.captured();
+    assert_eq!(captured.len(), 4);
+    assert_eq!(captured[0].path, "/v1/models");
+    assert_eq!(captured[1].path, "/v1/models?after_id=claude-page-1");
+    assert_eq!(captured[2].path, "/v1beta/models");
+    assert_eq!(captured[3].path, "/v1beta/models?pageToken=tok-page-2");
 }

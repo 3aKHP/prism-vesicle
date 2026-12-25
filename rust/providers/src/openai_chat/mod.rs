@@ -19,7 +19,7 @@ use crate::{
         },
         stream::{is_retryable_stream_request_failure, read_chat_completion_stream},
     },
-    transport::{TransportOptions, build_http_client, send_with_retry},
+    transport::{TransportOptions, build_http_client, read_bytes_cancellable, send_with_retry},
     types::{AuthMethod, ProviderAdapterConfig, ProviderRequest},
 };
 
@@ -59,19 +59,20 @@ impl OpenAiChatAdapter {
             .await?;
         let status = response.status();
         let status_text = status.canonical_reason().unwrap_or("").to_owned();
-        let bytes = response.bytes().await.map_err(|err| {
-            ProviderError::new(
-                ProviderErrorKind::NetworkError,
-                redact_secrets(&err.to_string(), &[&self.config.api_key]),
-            )
-            .with_provider(&self.config.provider_id)
-        })?;
+        let cancel = request.cancel.or(Some(&self.config.cancel));
+        let secrets = [self.config.api_key.as_str()];
+        let proxy_active = self.config.proxy_url.is_some();
+        let bytes = read_bytes_cancellable(
+            response,
+            cancel,
+            &self.config.provider_id,
+            &secrets,
+            proxy_active,
+        )
+        .await?;
 
         if !status.is_success() {
-            let message = redact_secrets(
-                &extract_error_message(&bytes, &status_text),
-                &[&self.config.api_key],
-            );
+            let message = redact_secrets(&extract_error_message(&bytes, &status_text), &secrets);
             return Err(ProviderError::new(
                 ProviderErrorKind::HttpError,
                 format!("Provider request failed ({}): {message}", status.as_u16()),
@@ -122,14 +123,23 @@ impl OpenAiChatAdapter {
             return Ok(completed);
         }
 
+        let cancel = request.cancel.or(Some(&self.config.cancel));
+        let secrets = [self.config.api_key.as_str()];
+        let proxy_active = self.config.proxy_url.is_some();
+
         if !stream_response.status().is_success() {
             let status = stream_response.status();
             let status_text = status.canonical_reason().unwrap_or("").to_owned();
-            let bytes = stream_response.bytes().await.unwrap_or_default();
-            let message = redact_secrets(
-                &extract_error_message(&bytes, &status_text),
-                &[&self.config.api_key],
-            );
+            let bytes = read_bytes_cancellable(
+                stream_response,
+                cancel,
+                &self.config.provider_id,
+                &secrets,
+                proxy_active,
+            )
+            .await
+            .unwrap_or_default();
+            let message = redact_secrets(&extract_error_message(&bytes, &status_text), &secrets);
             return Err(ProviderError::new(
                 ProviderErrorKind::HttpError,
                 format!("Provider request failed ({}): {message}", status.as_u16()),
@@ -145,13 +155,14 @@ impl OpenAiChatAdapter {
             .is_some_and(|ct| ct.contains("application/json"));
 
         if is_json {
-            let bytes = stream_response.bytes().await.map_err(|err| {
-                ProviderError::new(
-                    ProviderErrorKind::StreamError,
-                    redact_secrets(&err.to_string(), &[&self.config.api_key]),
-                )
-                .with_provider(&self.config.provider_id)
-            })?;
+            let bytes = read_bytes_cancellable(
+                stream_response,
+                cancel,
+                &self.config.provider_id,
+                &secrets,
+                proxy_active,
+            )
+            .await?;
             let parsed: Option<ChatCompletionResponse> = serde_json::from_slice(&bytes).ok();
             let completed =
                 response_from_chat_completion_body(parsed, request.id, &self.config.provider_id)?;
@@ -162,13 +173,13 @@ impl OpenAiChatAdapter {
             return Ok(completed);
         }
 
-        let secrets = [self.config.api_key.as_str()];
         read_chat_completion_stream(
             stream_response,
             request.id,
             &self.config.provider_id,
-            request.cancel.or(Some(&self.config.cancel)),
+            cancel,
             &secrets,
+            proxy_active,
             emit,
         )
         .await

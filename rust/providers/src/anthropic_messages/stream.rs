@@ -12,7 +12,7 @@ use crate::{
         response::AnthropicErrorBody,
         usage::{AnthropicUsage, usage_from_anthropic},
     },
-    error::{ProviderError, ProviderErrorKind},
+    error::{ProviderError, ProviderErrorKind, redact_secrets},
     sse::SseDecoder,
     thinking::display_text_from_thinking_blocks,
     transport::next_chunk_cancellable,
@@ -34,7 +34,6 @@ struct AnthropicStreamEvent {
 #[derive(Clone, Debug, Deserialize)]
 struct StreamMessageStart {
     id: Option<String>,
-    model: Option<String>,
     usage: Option<AnthropicUsage>,
 }
 
@@ -67,7 +66,6 @@ struct StreamToolCall {
 
 struct AnthropicStreamState {
     id: String,
-    _model: String,
     text_parts: Vec<String>,
     thinking_blocks: BTreeMap<usize, StreamThinkingBlock>,
     tool_calls: BTreeMap<usize, StreamToolCall>,
@@ -78,10 +76,10 @@ struct AnthropicStreamState {
 pub async fn read_anthropic_messages_stream(
     mut response: Response,
     fallback_id: &str,
-    fallback_model: &str,
     provider_id: &str,
     cancel: Option<&CancelToken>,
     secrets: &[&str],
+    proxy_active: bool,
     mut emit: impl FnMut(ProviderStreamEvent),
 ) -> Result<VesicleResponse, ProviderError> {
     const ATTEMPT: u64 = 1;
@@ -89,7 +87,6 @@ pub async fn read_anthropic_messages_stream(
 
     let mut state = AnthropicStreamState {
         id: fallback_id.to_owned(),
-        _model: fallback_model.to_owned(),
         text_parts: Vec::new(),
         thinking_blocks: BTreeMap::new(),
         tool_calls: BTreeMap::new(),
@@ -103,6 +100,7 @@ pub async fn read_anthropic_messages_stream(
         provider_id,
         cancel,
         secrets,
+        proxy_active,
         &mut emit,
     )
     .await;
@@ -134,17 +132,20 @@ async fn consume_sse(
     provider_id: &str,
     cancel: Option<&CancelToken>,
     secrets: &[&str],
+    proxy_active: bool,
     emit: &mut impl FnMut(ProviderStreamEvent),
 ) -> Result<VesicleResponse, ProviderError> {
     let mut decoder = SseDecoder::default();
     let mut saw_stop = false;
 
-    while let Some(bytes) = next_chunk_cancellable(response, cancel, provider_id, secrets).await? {
+    while let Some(bytes) =
+        next_chunk_cancellable(response, cancel, provider_id, secrets, proxy_active).await?
+    {
         for sse in decoder
             .push(&bytes)
             .map_err(|err| err.with_provider(provider_id))?
         {
-            if handle_event(state, &sse.event, &sse.data, provider_id, emit)? {
+            if handle_event(state, &sse.event, &sse.data, provider_id, secrets, emit)? {
                 saw_stop = true;
             }
         }
@@ -153,7 +154,14 @@ async fn consume_sse(
     if let Some(trailing) = decoder
         .finish()
         .map_err(|err| err.with_provider(provider_id))?
-        && handle_event(state, &trailing.event, &trailing.data, provider_id, emit)?
+        && handle_event(
+            state,
+            &trailing.event,
+            &trailing.data,
+            provider_id,
+            secrets,
+            emit,
+        )?
     {
         saw_stop = true;
     }
@@ -175,6 +183,7 @@ fn handle_event(
     sse_event: &str,
     raw_data: &str,
     provider_id: &str,
+    secrets: &[&str],
     emit: &mut impl FnMut(ProviderStreamEvent),
 ) -> Result<bool, ProviderError> {
     let data = parse_event(raw_data, provider_id)?;
@@ -191,10 +200,11 @@ fn handle_event(
             .and_then(|e| e.message.as_ref())
             .is_some()
     {
-        let message = data
+        let raw_message = data
             .error
             .and_then(|e| e.message)
             .unwrap_or_else(|| raw_data.to_owned());
+        let message = redact_secrets(&raw_message, secrets);
         return Err(ProviderError::new(
             ProviderErrorKind::StreamError,
             format!("Provider stream failed: {message}"),
@@ -207,9 +217,6 @@ fn handle_event(
             if let Some(msg) = data.message {
                 if let Some(id) = msg.id.filter(|v| !v.is_empty()) {
                     state.id = id;
-                }
-                if let Some(model) = msg.model.filter(|v| !v.is_empty()) {
-                    state._model = model;
                 }
                 apply_input_usage(&mut state.usage, msg.usage.as_ref());
             }

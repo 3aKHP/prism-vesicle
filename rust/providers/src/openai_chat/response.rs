@@ -66,13 +66,13 @@ pub fn response_from_chat_completion_body(
     let content = message
         .and_then(|msg| msg.content.clone())
         .unwrap_or_default();
-    let reasoning_content = message
-        .and_then(|msg| {
-            msg.reasoning_content
-                .clone()
-                .or_else(|| msg.reasoning.clone())
-        })
-        .filter(|value| !value.is_empty());
+    let reasoning_content = message.and_then(|msg| {
+        msg.reasoning_content
+            .as_deref()
+            .filter(|value| !value.is_empty())
+            .or_else(|| msg.reasoning.as_deref().filter(|value| !value.is_empty()))
+            .map(str::to_owned)
+    });
     let tool_calls: Vec<ToolCall> = message
         .and_then(|msg| msg.tool_calls.as_ref())
         .map(|calls| {

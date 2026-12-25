@@ -9,7 +9,7 @@ use vesicle_compact::{GenerationDefaults, ModelRef, ToolDefinition, VesicleMessa
 
 use crate::{
     CoreProviderAdapter,
-    types::{CancelToken, ProviderRequest},
+    types::{CancelToken, ProviderRequest, merge_generation},
 };
 
 struct OwnedRequest {
@@ -74,9 +74,14 @@ impl ProviderAdapter for CoreProviderAdapter {
         let adapter = self.clone();
         let owned = OwnedRequest::from_vesicle(request);
         let stream_cancel = CancelToken::new();
-        let worker_cancel = stream_cancel.clone();
         let parent_cancel = self.config().cancel.clone();
-        let (tx, rx) = mpsc::sync_channel::<Result<ProviderStreamEvent, String>>(64);
+        if parent_cancel.is_cancelled() {
+            stream_cancel.cancel();
+        }
+        let worker_cancel = stream_cancel.clone();
+        // Unbounded channel avoids blocking the single-threaded Tokio reactor while
+        // still detecting consumer drop immediately via `send(...) -> Err`.
+        let (tx, rx) = mpsc::channel::<Result<ProviderStreamEvent, String>>();
 
         std::thread::spawn(move || {
             let runtime = match tokio::runtime::Builder::new_current_thread()
@@ -129,15 +134,7 @@ fn build_provider_request<'a>(
     defaults: &'a crate::types::ProviderAdapterConfig,
     cancel_override: Option<&'a CancelToken>,
 ) -> ProviderRequest<'a> {
-    let generation = match (defaults.default_generation, owned.generation) {
-        (None, None) => None,
-        (Some(base), None) => Some(base),
-        (None, Some(over)) => Some(over),
-        (Some(base), Some(over)) => Some(GenerationDefaults {
-            max_tokens: over.max_tokens.or(base.max_tokens),
-            temperature: over.temperature.or(base.temperature),
-        }),
-    };
+    let generation = merge_generation(defaults.default_generation, owned.generation);
     ProviderRequest {
         id: &owned.id,
         model: &owned.model,

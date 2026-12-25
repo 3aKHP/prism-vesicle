@@ -2,7 +2,8 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
-    time::Duration,
+    fmt,
+    time::{Duration, Instant},
 };
 
 use reqwest::{Method, header::HeaderMap};
@@ -16,14 +17,15 @@ use crate::{
         anthropic_messages_headers, gemini_generate_content_headers, insert_sensitive,
         open_ai_chat_headers,
     },
-    transport::build_http_client,
+    transport::{build_http_client, next_chunk_cancellable},
     types::{AuthMethod, CancelToken, ProviderProtocol},
 };
 
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(12);
 const DEFAULT_MAX_BYTES: usize = 1_000_000;
+const MAX_DISCOVERY_PAGES: usize = 10;
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct DiscoveryRequest {
     pub protocol: ProviderProtocol,
     pub base_url: String,
@@ -34,6 +36,21 @@ pub struct DiscoveryRequest {
     pub timeout: Duration,
     pub max_bytes: usize,
     pub cancel: Option<CancelToken>,
+}
+
+impl fmt::Debug for DiscoveryRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DiscoveryRequest")
+            .field("protocol", &self.protocol)
+            .field("base_url", &self.base_url)
+            .field("api_key", &"<redacted>")
+            .field("auth_method", &self.auth_method)
+            .field("user_agent", &self.user_agent)
+            .field("proxy_configured", &self.proxy_url.is_some())
+            .field("timeout", &self.timeout)
+            .field("max_bytes", &self.max_bytes)
+            .finish()
+    }
 }
 
 impl DiscoveryRequest {
@@ -92,95 +109,160 @@ pub async fn discover_models(request: &DiscoveryRequest) -> Result<DiscoveryResu
         request.proxy_url.as_deref(),
     )?;
     let headers = discovery_headers(request)?;
+    let proxy_active = request.proxy_url.is_some();
+    let secrets = [request.api_key.as_str()];
+    let deadline = Instant::now() + request.timeout;
 
-    let send_fut = client
-        .request(Method::GET, endpoint.as_str())
-        .headers(headers)
-        .send();
+    let mut seen = BTreeSet::new();
+    let mut details = Vec::new();
+    let mut total_bytes: usize = 0;
+    let mut page_token: Option<String> = None;
 
-    let mut response = match &request.cancel {
-        Some(cancel) => {
-            if cancel.is_cancelled() {
-                return Err(ProviderError::cancelled(None));
-            }
-            tokio::select! {
-                biased;
-                _ = cancel.cancelled() => return Err(ProviderError::cancelled(None)),
-                res = send_fut => res,
+    for _page in 0..MAX_DISCOVERY_PAGES {
+        let remaining = deadline
+            .checked_duration_since(Instant::now())
+            .ok_or_else(|| timeout_error(request.timeout))?;
+        if remaining.is_zero() {
+            return Err(timeout_error(request.timeout));
+        }
+
+        let mut page_url = endpoint.clone();
+        if let Some(token) = &page_token {
+            match request.protocol {
+                ProviderProtocol::AnthropicMessages => {
+                    page_url.query_pairs_mut().append_pair("after_id", token);
+                }
+                ProviderProtocol::GeminiGenerateContent => {
+                    page_url.query_pairs_mut().append_pair("pageToken", token);
+                }
+                ProviderProtocol::OpenAiChatCompatible => {}
             }
         }
-        None => send_fut.await,
-    }
-    .map_err(|err| {
-        let message = if request.proxy_url.is_some() {
-            "Could not reach the provider through the configured proxy.".to_owned()
-        } else if err.is_timeout() {
-            format!(
-                "Model discovery timed out after {} seconds.",
-                request.timeout.as_secs().max(1)
-            )
-        } else {
-            format!(
-                "Could not reach the provider: {}",
-                redact_secrets(&err.to_string(), &[&request.api_key])
-            )
-        };
-        ProviderError::new(ProviderErrorKind::NetworkError, message).with_retryable(true)
-    })?;
 
-    let status = response.status();
-    if !status.is_success() {
-        let code = status.as_u16();
-        let message = match code {
-            300..=399 => "The provider attempted to redirect model discovery (refused).".to_owned(),
-            401 | 403 => format!("The provider rejected the API key (HTTP {code})."),
-            407 => "Provider proxy authentication failed.".to_owned(),
-            404 => format!("The provider does not expose /models at this Base URL (HTTP {code})."),
-            429 => "The provider rate-limited model discovery (HTTP 429). Try again shortly."
-                .to_owned(),
-            _ => format!("The provider model request failed with HTTP {code}."),
-        };
-        let mut error = ProviderError::new(ProviderErrorKind::HttpError, message).with_status(code);
-        if code == 407 {
-            error = error.with_code("proxy_authentication_required");
+        let send_fut = client
+            .request(Method::GET, page_url.as_str())
+            .headers(headers.clone())
+            .timeout(remaining)
+            .send();
+
+        let mut response = match &request.cancel {
+            Some(cancel) => {
+                if cancel.is_cancelled() {
+                    return Err(ProviderError::cancelled(None));
+                }
+                tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => return Err(ProviderError::cancelled(None)),
+                    res = send_fut => res,
+                }
+            }
+            None => send_fut.await,
         }
-        return Err(error);
-    }
+        .map_err(|err| {
+            let message = if proxy_active {
+                "Could not reach the provider through the configured proxy.".to_owned()
+            } else if err.is_timeout() {
+                timeout_message(request.timeout)
+            } else {
+                format!(
+                    "Could not reach the provider: {}",
+                    redact_secrets(&err.to_string(), &secrets)
+                )
+            };
+            ProviderError::new(ProviderErrorKind::NetworkError, message).with_retryable(true)
+        })?;
 
-    if response
-        .content_length()
-        .is_some_and(|length| length > request.max_bytes as u64)
-    {
-        return Err(ProviderError::new(
-            ProviderErrorKind::MalformedResponse,
-            "The provider model list is too large to read safely.",
-        ));
-    }
+        let status = response.status();
+        if !status.is_success() {
+            let code = status.as_u16();
+            let message = match code {
+                300..=399 => {
+                    "The provider attempted to redirect model discovery (refused).".to_owned()
+                }
+                401 | 403 => format!("The provider rejected the API key (HTTP {code})."),
+                407 => "Provider proxy authentication failed.".to_owned(),
+                404 => {
+                    format!("The provider does not expose /models at this Base URL (HTTP {code}).")
+                }
+                429 => "The provider rate-limited model discovery (HTTP 429). Try again shortly."
+                    .to_owned(),
+                _ => format!("The provider model request failed with HTTP {code}."),
+            };
+            let mut error =
+                ProviderError::new(ProviderErrorKind::HttpError, message).with_status(code);
+            if code == 407 {
+                error = error.with_code("proxy_authentication_required");
+            }
+            return Err(error);
+        }
 
-    let mut body = Vec::new();
-    while let Some(chunk) = response.chunk().await.map_err(|err| {
-        ProviderError::new(
-            ProviderErrorKind::NetworkError,
-            redact_secrets(&err.to_string(), &[&request.api_key]),
-        )
-    })? {
-        if chunk.len() > request.max_bytes.saturating_sub(body.len()) {
+        let remaining_bytes = request.max_bytes.saturating_sub(total_bytes);
+        if response
+            .content_length()
+            .is_some_and(|length| length > remaining_bytes as u64)
+        {
             return Err(ProviderError::new(
                 ProviderErrorKind::MalformedResponse,
                 "The provider model list is too large to read safely.",
             ));
         }
-        body.extend_from_slice(&chunk);
+
+        let mut body = Vec::new();
+        while let Some(chunk) = next_chunk_cancellable(
+            &mut response,
+            request.cancel.as_ref(),
+            request.protocol.as_str(),
+            &secrets,
+            proxy_active,
+        )
+        .await
+        .map_err(|err| {
+            if err.kind == ProviderErrorKind::Cancelled {
+                err
+            } else if proxy_active {
+                ProviderError::new(
+                    ProviderErrorKind::NetworkError,
+                    "Could not read the provider model list through the configured proxy.",
+                )
+                .with_retryable(true)
+            } else {
+                err
+            }
+        })? {
+            if chunk.len() > request.max_bytes.saturating_sub(total_bytes + body.len()) {
+                return Err(ProviderError::new(
+                    ProviderErrorKind::MalformedResponse,
+                    "The provider model list is too large to read safely.",
+                ));
+            }
+            body.extend_from_slice(&chunk);
+        }
+        total_bytes += body.len();
+
+        let document: Value = serde_json::from_slice(&body).map_err(|_| {
+            ProviderError::new(
+                ProviderErrorKind::MalformedResponse,
+                "The provider returned an invalid JSON model list.",
+            )
+        })?;
+
+        parse_discovered_models(
+            request.protocol,
+            &document,
+            &request.api_key,
+            &mut seen,
+            &mut details,
+        );
+
+        let next = next_page_token(request.protocol, &document);
+        match next {
+            Some(token) if page_token.as_deref() != Some(token.as_str()) => {
+                page_token = Some(token);
+            }
+            _ => break,
+        }
     }
 
-    let document: Value = serde_json::from_slice(&body).map_err(|_| {
-        ProviderError::new(
-            ProviderErrorKind::MalformedResponse,
-            "The provider returned an invalid JSON model list.",
-        )
-    })?;
-
-    let mut details = parse_discovered_models(request.protocol, &document, &request.api_key);
     if details.is_empty() {
         return Err(ProviderError::new(
             ProviderErrorKind::MalformedResponse,
@@ -198,6 +280,41 @@ pub async fn discover_models(request: &DiscoveryRequest) -> Result<DiscoveryResu
         models,
         details,
     })
+}
+
+fn next_page_token(protocol: ProviderProtocol, document: &Value) -> Option<String> {
+    match protocol {
+        ProviderProtocol::AnthropicMessages => {
+            if document.get("has_more").and_then(Value::as_bool) != Some(true) {
+                return None;
+            }
+            document
+                .get("last_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_owned)
+        }
+        ProviderProtocol::GeminiGenerateContent => document
+            .get("nextPageToken")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned),
+        ProviderProtocol::OpenAiChatCompatible => None,
+    }
+}
+
+fn timeout_error(timeout: Duration) -> ProviderError {
+    ProviderError::new(ProviderErrorKind::NetworkError, timeout_message(timeout))
+        .with_retryable(true)
+}
+
+fn timeout_message(timeout: Duration) -> String {
+    format!(
+        "Model discovery timed out after {} seconds.",
+        timeout.as_secs().max(1)
+    )
 }
 
 fn normalize_discovery_endpoints(
@@ -319,10 +436,9 @@ fn parse_discovered_models(
     protocol: ProviderProtocol,
     document: &Value,
     api_key: &str,
-) -> Vec<DiscoveredModel> {
-    let mut seen = BTreeSet::new();
-    let mut models = Vec::new();
-
+    seen: &mut BTreeSet<String>,
+    models: &mut Vec<DiscoveredModel>,
+) {
     match protocol {
         ProviderProtocol::OpenAiChatCompatible | ProviderProtocol::AnthropicMessages => {
             let entries = document
@@ -348,13 +464,10 @@ fn parse_discovered_models(
                     .map(str::trim)
                     .filter(|value| !value.is_empty())
                     .map(str::to_owned);
-                let mut capabilities = BTreeMap::new();
-                capabilities.insert("streaming".into(), true);
-                capabilities.insert("tools".into(), true);
                 models.push(DiscoveredModel {
                     id: id.to_owned(),
                     display_name,
-                    capabilities,
+                    capabilities: BTreeMap::new(),
                 });
             }
         }
@@ -365,9 +478,10 @@ fn parse_discovered_models(
                 .map(Vec::as_slice)
                 .unwrap_or(&[]);
             for entry in entries {
-                if let Some(methods) = entry
+                let methods = entry
                     .get("supportedGenerationMethods")
-                    .and_then(Value::as_array)
+                    .and_then(Value::as_array);
+                if let Some(methods) = methods
                     && !methods
                         .iter()
                         .any(|method| method.as_str() == Some("generateContent"))
@@ -393,20 +507,14 @@ fn parse_discovered_models(
                     .filter(|value| !value.is_empty())
                     .map(str::to_owned);
                 let mut capabilities = BTreeMap::new();
-                if let Some(methods) = entry
-                    .get("supportedGenerationMethods")
-                    .and_then(Value::as_array)
-                {
+                if let Some(methods) = methods {
                     capabilities.insert(
                         "streaming".into(),
                         methods
                             .iter()
                             .any(|method| method.as_str() == Some("streamGenerateContent")),
                     );
-                } else {
-                    capabilities.insert("streaming".into(), true);
                 }
-                capabilities.insert("tools".into(), true);
                 if entry.get("thinking").and_then(Value::as_bool) == Some(true) {
                     capabilities.insert("reasoningTier".into(), true);
                     capabilities.insert("reasoningContent".into(), true);
@@ -419,8 +527,6 @@ fn parse_discovered_models(
             }
         }
     }
-
-    models
 }
 
 fn leaks_key(candidate: &str, api_key: &str) -> bool {

@@ -90,11 +90,27 @@ fn provider_discover_and_complete_use_user_registry_and_dotenv() {
     .unwrap();
     fs::write(app_dir.join(".env"), "LOCAL_MOCK_KEY=sk-cli-fixture\n").unwrap();
 
-    let discover = Command::new(env!("CARGO_BIN_EXE_vesicle-rust-dev"))
-        .args(["provider", "discover", "local-mock"])
-        .env("XDG_CONFIG_HOME", config_home.path())
-        .output()
-        .expect("run provider discover");
+    let run_isolated = |args: &[&str]| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_vesicle-rust-dev"));
+        for key in [
+            "VESICLE_PROVIDERS_FILE",
+            "VESICLE_CONFIG_DIR",
+            "VESICLE_HOST_CONFIG_DIR",
+            "APPDATA",
+            "XDG_CONFIG_HOME",
+            "VESICLE_PROVIDER_PROXY",
+        ] {
+            cmd.env_remove(key);
+        }
+        cmd.args(args)
+            .env("VESICLE_CONFIG_DIR", &app_dir)
+            .env("APPDATA", config_home.path())
+            .env("XDG_CONFIG_HOME", config_home.path())
+            .output()
+            .expect("run provider subcommand")
+    };
+
+    let discover = run_isolated(&["provider", "discover", "local-mock"]);
     assert!(
         discover.status.success(),
         "stderr: {}",
@@ -103,11 +119,7 @@ fn provider_discover_and_complete_use_user_registry_and_dotenv() {
     let discover_json: serde_json::Value = serde_json::from_slice(&discover.stdout).unwrap();
     assert_eq!(discover_json["models"], serde_json::json!(["mock-model"]));
 
-    let complete = Command::new(env!("CARGO_BIN_EXE_vesicle-rust-dev"))
-        .args(["provider", "complete", "--prompt", "ping"])
-        .env("XDG_CONFIG_HOME", config_home.path())
-        .output()
-        .expect("run provider complete");
+    let complete = run_isolated(&["provider", "complete", "--prompt", "ping"]);
     assert!(
         complete.status.success(),
         "stderr: {}",
@@ -115,6 +127,12 @@ fn provider_discover_and_complete_use_user_registry_and_dotenv() {
     );
     let complete_json: serde_json::Value = serde_json::from_slice(&complete.stdout).unwrap();
     assert_eq!(complete_json["response"]["content"], "CLI ok");
+
+    // Non-Gemini / non-builtinWebSearch model must reject --web-search explicitly.
+    let rejected = run_isolated(&["provider", "complete", "--prompt", "ping", "--web-search"]);
+    assert!(!rejected.status.success());
+    let stderr = String::from_utf8_lossy(&rejected.stderr);
+    assert!(stderr.contains("provider.web_search_unsupported"));
 
     server.join().expect("server thread finished cleanly");
 }

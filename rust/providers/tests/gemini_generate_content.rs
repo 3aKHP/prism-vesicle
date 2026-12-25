@@ -506,3 +506,93 @@ async fn gemini_redacts_query_key_on_error_and_incomplete_stream_never_commits()
     }
     assert!(discarded);
 }
+
+#[tokio::test]
+async fn gemini_degrades_malformed_tool_args_and_redacts_sse_error_query_key() {
+    let server = MockServer::start(vec![
+        MockResponse::json(
+            200,
+            json!({
+                "candidates": [{
+                    "finishReason": "STOP",
+                    "content": { "parts": [{ "text": "Degraded args handled." }] }
+                }]
+            }),
+        ),
+        MockResponse::sse(vec![
+            "data: {\"error\":{\"message\":\"stream error at https://example.test/v1beta?key=AIzaStreamSecret777\"}}\n\n",
+        ]),
+    ])
+    .await;
+
+    let cfg = ProviderAdapterConfig::new(
+        "google",
+        ProviderProtocol::GeminiGenerateContent,
+        format!("{}/v1beta", server.base_url),
+        "AIzaHeaderSecret777",
+        "gemini-2.5-pro",
+    );
+    let adapter = create_core_provider_adapter(cfg).unwrap();
+    let model = ModelRef {
+        provider: "google".into(),
+        model: "gemini-2.5-pro".into(),
+    };
+    let messages = vec![
+        user_message("run tool"),
+        VesicleMessage {
+            role: MessageRole::Assistant,
+            content: String::new(),
+            kind: None,
+            reasoning_content: None,
+            thinking_blocks: None,
+            tool_call_id: None,
+            tool_ok: None,
+            tool_calls: vec![ToolCall {
+                id: "call_bad_json".into(),
+                name: "read_file".into(),
+                arguments: "[1, 2, 3]".into(),
+            }],
+            provider_state: None,
+            web_search: None,
+            images: None,
+        },
+        VesicleMessage {
+            role: MessageRole::Tool,
+            content: "malformed tool args".into(),
+            kind: None,
+            reasoning_content: None,
+            thinking_blocks: None,
+            tool_call_id: Some("call_bad_json".into()),
+            tool_ok: Some(false),
+            tool_calls: Vec::new(),
+            provider_state: None,
+            web_search: None,
+            images: None,
+        },
+    ];
+    let req = ProviderRequest {
+        id: "gem-degrade",
+        model: &model,
+        system: &[],
+        messages: &messages,
+        tools: &[],
+        generation: None,
+        reasoning_tier: None,
+        web_search: false,
+        project_root: None,
+        cancel: None,
+        on_retry: None,
+    };
+
+    let resp = adapter.complete_async(&req).await.unwrap();
+    assert_eq!(resp.content, "Degraded args handled.");
+    assert_eq!(
+        server.captured()[0].json_body()["contents"][1]["parts"][0]["functionCall"]["args"],
+        json!({})
+    );
+
+    let sse_err = adapter.stream_async(&req, |_| {}).await.unwrap_err();
+    assert_eq!(sse_err.kind, ProviderErrorKind::StreamError);
+    assert!(!sse_err.message.contains("AIzaStreamSecret777"));
+    assert!(sse_err.message.contains("?key=[REDACTED]"));
+}

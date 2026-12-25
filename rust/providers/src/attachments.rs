@@ -39,85 +39,96 @@ pub fn prepare_provider_messages(
         );
     }
 
-    let mut prepared = Vec::with_capacity(messages.len());
-    for message in messages {
-        let mut cloned = message.clone();
-        if let Some(images) = &message.images
-            && !images.is_empty()
-        {
-            let mut materialized = Vec::with_capacity(images.len());
-            for image in images {
-                materialized.push(materialize_one(image, project_root, provider_id)?);
+    let mut prepared: Vec<VesicleMessage> = messages.to_vec();
+    let mut pending_refs: Vec<(usize, usize, String, Value)> = Vec::new();
+
+    for (msg_idx, message) in prepared.iter_mut().enumerate() {
+        let Some(images) = message.images.as_mut() else {
+            continue;
+        };
+        for (img_idx, image) in images.iter_mut().enumerate() {
+            let object = image.as_object().ok_or_else(|| {
+                ProviderError::new(
+                    ProviderErrorKind::InvalidRequest,
+                    "Image attachment entry must be a JSON object.",
+                )
+                .with_provider(provider_id)
+            })?;
+            let id = object
+                .get("id")
+                .and_then(Value::as_str)
+                .filter(|value| !value.is_empty())
+                .unwrap_or("unknown")
+                .to_owned();
+
+            if let Some(data) = object
+                .get("data")
+                .and_then(Value::as_str)
+                .filter(|value| !value.is_empty())
+            {
+                validate_media_type(object, &id, provider_id)?;
+                let mut copy = object.clone();
+                copy.insert("data".into(), json!(data));
+                *image = Value::Object(copy);
+            } else {
+                pending_refs.push((msg_idx, img_idx, id, image.clone()));
             }
-            cloned.images = Some(materialized);
         }
-        prepared.push(cloned);
     }
+
+    if !pending_refs.is_empty() {
+        let root = project_root.ok_or_else(|| {
+            ProviderError::new(
+                ProviderErrorKind::InvalidRequest,
+                format!(
+                    "Image attachment was not materialized before provider serialization: {}.",
+                    pending_refs[0].2
+                ),
+            )
+            .with_provider(provider_id)
+        })?;
+        let raw_values: Vec<Value> = pending_refs
+            .iter()
+            .map(|(_, _, _, value)| value.clone())
+            .collect();
+        // Batch all unmaterialized references in one call so cumulative
+        // MAX_TOTAL_BYTES and MAX_REFERENCES limits are enforced across the request.
+        let loaded = materialize_message_images(root, &raw_values).map_err(|err| {
+            let label = if pending_refs.len() == 1 {
+                pending_refs[0].2.as_str()
+            } else {
+                "batch"
+            };
+            ProviderError::new(
+                ProviderErrorKind::InvalidRequest,
+                format!(
+                    "Failed to materialize image attachment {label} ({}): {}",
+                    err.code,
+                    attachment_error_detail(err.code)
+                ),
+            )
+            .with_provider(provider_id)
+            .with_code(err.code)
+        })?;
+
+        if loaded.len() != pending_refs.len() {
+            return Err(ProviderError::new(
+                ProviderErrorKind::InvalidRequest,
+                "Image attachment materialization returned an unexpected count.",
+            )
+            .with_provider(provider_id));
+        }
+
+        for ((msg_idx, img_idx, _, _), materialized) in pending_refs.into_iter().zip(loaded) {
+            if let Some(images) = prepared[msg_idx].images.as_mut()
+                && let Some(object) = images[img_idx].as_object_mut()
+            {
+                object.insert("data".into(), json!(materialized.base64));
+            }
+        }
+    }
+
     Ok(prepared)
-}
-
-fn materialize_one(
-    image: &Value,
-    project_root: Option<&Path>,
-    provider_id: &str,
-) -> Result<Value, ProviderError> {
-    let object = image.as_object().ok_or_else(|| {
-        ProviderError::new(
-            ProviderErrorKind::InvalidRequest,
-            "Image attachment entry must be a JSON object.",
-        )
-        .with_provider(provider_id)
-    })?;
-
-    let id = object
-        .get("id")
-        .and_then(Value::as_str)
-        .filter(|value| !value.is_empty())
-        .unwrap_or("unknown");
-
-    if let Some(data) = object
-        .get("data")
-        .and_then(Value::as_str)
-        .filter(|value| !value.is_empty())
-    {
-        validate_media_type(object, id, provider_id)?;
-        let mut copy = object.clone();
-        copy.insert("data".into(), json!(data));
-        return Ok(Value::Object(copy));
-    }
-
-    let root = project_root.ok_or_else(|| {
-        ProviderError::new(
-            ProviderErrorKind::InvalidRequest,
-            format!("Image attachment was not materialized before provider serialization: {id}."),
-        )
-        .with_provider(provider_id)
-    })?;
-
-    let loaded = materialize_message_images(root, std::slice::from_ref(image)).map_err(|err| {
-        ProviderError::new(
-            ProviderErrorKind::InvalidRequest,
-            format!(
-                "Failed to materialize image attachment {id} ({}): {}",
-                err.code,
-                attachment_error_detail(err.code)
-            ),
-        )
-        .with_provider(provider_id)
-        .with_code(err.code)
-    })?;
-
-    let first = loaded.into_iter().next().ok_or_else(|| {
-        ProviderError::new(
-            ProviderErrorKind::InvalidRequest,
-            format!("Image attachment could not be read: {id}."),
-        )
-        .with_provider(provider_id)
-    })?;
-
-    let mut copy = object.clone();
-    copy.insert("data".into(), json!(first.base64));
-    Ok(Value::Object(copy))
 }
 
 fn validate_media_type<'a>(

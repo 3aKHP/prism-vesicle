@@ -5,7 +5,7 @@ use serde_json::Value;
 use vesicle_agent_loop::provider::{ProviderStreamEvent, VesicleResponse};
 
 use crate::{
-    error::{ProviderError, ProviderErrorKind},
+    error::{ProviderError, ProviderErrorKind, redact_secrets},
     gemini_generate_content::{
         response::response_from_gemini_parts,
         types::{GeminiGroundingMetadata, GeminiResponse, GeminiUsageMetadata},
@@ -29,21 +29,33 @@ pub async fn read_gemini_generate_content_stream(
     provider_id: &str,
     cancel: Option<&CancelToken>,
     secrets: &[&str],
+    proxy_active: bool,
     mut emit: impl FnMut(ProviderStreamEvent),
 ) -> Result<VesicleResponse, ProviderError> {
     const ATTEMPT: u64 = 1;
     emit(ProviderStreamEvent::AttemptStarted { attempt: ATTEMPT });
 
     let mut state = GeminiStreamState::default();
-    let outcome = consume_sse(
-        &mut response,
-        &mut state,
-        fallback_id,
-        provider_id,
-        cancel,
-        secrets,
-        &mut emit,
-    )
+    let outcome = async {
+        consume_sse(
+            &mut response,
+            &mut state,
+            provider_id,
+            cancel,
+            secrets,
+            proxy_active,
+            &mut emit,
+        )
+        .await?;
+        response_from_gemini_parts(
+            &state.parts,
+            state.finish_reason.clone(),
+            state.usage.as_ref(),
+            state.grounding_metadata.as_ref(),
+            fallback_id,
+            provider_id,
+        )
+    }
     .await;
 
     match outcome {
@@ -70,16 +82,18 @@ pub async fn read_gemini_generate_content_stream(
 async fn consume_sse(
     response: &mut Response,
     state: &mut GeminiStreamState,
-    fallback_id: &str,
     provider_id: &str,
     cancel: Option<&CancelToken>,
     secrets: &[&str],
+    proxy_active: bool,
     emit: &mut impl FnMut(ProviderStreamEvent),
-) -> Result<VesicleResponse, ProviderError> {
+) -> Result<(), ProviderError> {
     let mut decoder = SseDecoder::default();
     let mut saw_done = false;
 
-    while let Some(bytes) = next_chunk_cancellable(response, cancel, provider_id, secrets).await? {
+    while let Some(bytes) =
+        next_chunk_cancellable(response, cancel, provider_id, secrets, proxy_active).await?
+    {
         for sse in decoder
             .push(&bytes)
             .map_err(|err| err.with_provider(provider_id))?
@@ -88,7 +102,7 @@ async fn consume_sse(
                 saw_done = true;
                 break;
             }
-            absorb_sse_payload(state, &sse.event, &sse.data, provider_id, emit)?;
+            absorb_sse_payload(state, &sse.event, &sse.data, provider_id, secrets, emit)?;
         }
         if saw_done {
             break;
@@ -103,7 +117,14 @@ async fn consume_sse(
         if trailing.data == "[DONE]" {
             saw_done = true;
         } else {
-            absorb_sse_payload(state, &trailing.event, &trailing.data, provider_id, emit)?;
+            absorb_sse_payload(
+                state,
+                &trailing.event,
+                &trailing.data,
+                provider_id,
+                secrets,
+                emit,
+            )?;
         }
     }
 
@@ -116,14 +137,7 @@ async fn consume_sse(
         .with_retryable(true));
     }
 
-    response_from_gemini_parts(
-        &state.parts,
-        state.finish_reason.clone(),
-        state.usage.as_ref(),
-        state.grounding_metadata.as_ref(),
-        fallback_id,
-        provider_id,
-    )
+    Ok(())
 }
 
 fn absorb_sse_payload(
@@ -131,6 +145,7 @@ fn absorb_sse_payload(
     event_name: &str,
     payload: &str,
     provider_id: &str,
+    secrets: &[&str],
     emit: &mut impl FnMut(ProviderStreamEvent),
 ) -> Result<(), ProviderError> {
     let chunk: GeminiResponse = serde_json::from_str(payload).map_err(|err| {
@@ -148,10 +163,11 @@ fn absorb_sse_payload(
             .and_then(|e| e.message.as_ref())
             .is_some()
     {
-        let message = chunk
+        let raw_message = chunk
             .error
             .and_then(|e| e.message)
             .unwrap_or_else(|| payload.to_owned());
+        let message = redact_secrets(&raw_message, secrets);
         return Err(ProviderError::new(
             ProviderErrorKind::StreamError,
             format!("Provider stream failed: {message}"),

@@ -51,7 +51,7 @@ impl FromStr for ProviderProtocol {
 
     fn from_str(value: &str) -> Result<Self, Self::Err> {
         match value.trim() {
-            "openai-chat-compatible" | "openai-chat" => Ok(Self::OpenAiChatCompatible),
+            "openai-chat-compatible" => Ok(Self::OpenAiChatCompatible),
             "anthropic-messages" => Ok(Self::AnthropicMessages),
             "gemini-generate-content" => Ok(Self::GeminiGenerateContent),
             "openai-responses" => Err(
@@ -205,6 +205,7 @@ pub struct ProviderAdapterConfig {
     pub user_agent: Option<String>,
     pub model: String,
     pub vision_enabled: bool,
+    pub builtin_web_search_capable: bool,
     pub default_generation: Option<GenerationDefaults>,
     pub default_reasoning_tier: Option<ReasoningTier>,
     pub default_web_search: bool,
@@ -231,6 +232,10 @@ impl fmt::Debug for ProviderAdapterConfig {
             .field("user_agent", &self.user_agent)
             .field("model", &self.model)
             .field("vision_enabled", &self.vision_enabled)
+            .field(
+                "builtin_web_search_capable",
+                &self.builtin_web_search_capable,
+            )
             .field("default_generation", &self.default_generation)
             .field("default_reasoning_tier", &self.default_reasoning_tier)
             .field("default_web_search", &self.default_web_search)
@@ -262,6 +267,7 @@ impl ProviderAdapterConfig {
             user_agent: None,
             model: model.into(),
             vision_enabled: false,
+            builtin_web_search_capable: false,
             default_generation: None,
             default_reasoning_tier: None,
             default_web_search: false,
@@ -297,9 +303,11 @@ impl ProviderAdapterConfig {
                     temperature: gen_cfg.temperature,
                 });
         let vision_enabled = selected.model.capabilities.get("vision") == Some(&true);
+        let builtin_web_search_capable =
+            selected.model.capabilities.get("builtinWebSearch") == Some(&true);
         let streaming = selected.model.capabilities.get("streaming") != Some(&false);
-        let default_web_search = selected.model.web_search_default == Some(true)
-            && selected.model.capabilities.get("builtinWebSearch") == Some(&true);
+        let default_web_search =
+            selected.model.web_search_default == Some(true) && builtin_web_search_capable;
 
         let mut config = Self::new(
             selected.profile.id.clone(),
@@ -312,6 +320,7 @@ impl ProviderAdapterConfig {
         config.auth_method = auth_method;
         config.user_agent = selected.profile.user_agent.clone();
         config.vision_enabled = vision_enabled;
+        config.builtin_web_search_capable = builtin_web_search_capable;
         config.default_generation = default_generation;
         config.default_web_search = default_web_search;
         config.streaming = streaming;
@@ -357,7 +366,7 @@ impl<'a> ProviderRequest<'a> {
     }
 }
 
-fn merge_generation(
+pub fn merge_generation(
     defaults: Option<GenerationDefaults>,
     override_value: Option<GenerationDefaults>,
 ) -> Option<GenerationDefaults> {

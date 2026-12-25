@@ -49,13 +49,15 @@ pub fn build_http_client(
         builder = builder.proxy(proxy);
     }
     builder.build().map_err(|err| {
-        ProviderError::new(
-            ProviderErrorKind::NetworkError,
+        let message = if proxy_url.is_some() {
+            "Failed to build proxied provider HTTP client.".to_owned()
+        } else {
             format!(
                 "Failed to build provider HTTP client: {}",
                 redact_secrets(&err.to_string(), &[])
-            ),
-        )
+            )
+        };
+        ProviderError::new(ProviderErrorKind::NetworkError, message)
     })
 }
 
@@ -173,12 +175,54 @@ pub async fn send_with_retry(
     }
 }
 
+/// Read an entire HTTP response body while respecting host cancellation and secret/proxy sanitization.
+pub async fn read_bytes_cancellable(
+    response: Response,
+    cancel: Option<&CancelToken>,
+    provider_id: &str,
+    secrets: &[&str],
+    proxy_active: bool,
+) -> Result<Vec<u8>, ProviderError> {
+    if cancel.is_some_and(CancelToken::is_cancelled) {
+        return Err(ProviderError::cancelled(Some(provider_id)));
+    }
+    let result = match cancel {
+        Some(token) => {
+            tokio::select! {
+                biased;
+                _ = token.cancelled() => {
+                    return Err(ProviderError::cancelled(Some(provider_id)));
+                }
+                bytes = response.bytes() => bytes,
+            }
+        }
+        None => response.bytes().await,
+    };
+    match result {
+        Ok(bytes) => Ok(bytes.to_vec()),
+        Err(err) => {
+            if cancel.is_some_and(CancelToken::is_cancelled) {
+                return Err(ProviderError::cancelled(Some(provider_id)));
+            }
+            let message = if proxy_active {
+                "Provider proxy response read failed.".to_owned()
+            } else {
+                redact_secrets(&err.to_string(), secrets)
+            };
+            Err(ProviderError::new(ProviderErrorKind::NetworkError, message)
+                .with_provider(provider_id)
+                .with_retryable(true))
+        }
+    }
+}
+
 /// Read the next HTTP chunk while respecting host cancellation.
 pub async fn next_chunk_cancellable(
     response: &mut Response,
     cancel: Option<&CancelToken>,
     provider_id: &str,
     secrets: &[&str],
+    proxy_active: bool,
 ) -> Result<Option<Vec<u8>>, ProviderError> {
     if cancel.is_some_and(CancelToken::is_cancelled) {
         return Err(ProviderError::cancelled(Some(provider_id)));
@@ -202,13 +246,17 @@ pub async fn next_chunk_cancellable(
             if cancel.is_some_and(CancelToken::is_cancelled) {
                 return Err(ProviderError::cancelled(Some(provider_id)));
             }
-            let detail = redact_secrets(&err.to_string(), secrets);
-            Err(ProviderError::new(
-                ProviderErrorKind::StreamError,
-                format!("Provider stream failed: {detail}"),
-            )
-            .with_provider(provider_id)
-            .with_retryable(true))
+            let message = if proxy_active {
+                "Provider proxy stream failed.".to_owned()
+            } else {
+                format!(
+                    "Provider stream failed: {}",
+                    redact_secrets(&err.to_string(), secrets)
+                )
+            };
+            Err(ProviderError::new(ProviderErrorKind::StreamError, message)
+                .with_provider(provider_id)
+                .with_retryable(true))
         }
     }
 }
@@ -254,7 +302,7 @@ pub fn parse_retry_after_ms(value: &str, now_ms: i64) -> Option<u64> {
     let parsed = chrono::DateTime::parse_from_rfc2822(trimmed)
         .or_else(|_| chrono::DateTime::parse_from_rfc3339(trimmed))
         .ok()?;
-    let delta = parsed.timestamp_millis() - now_ms;
+    let delta = parsed.timestamp_millis().saturating_sub(now_ms);
     Some(delta.max(0) as u64)
 }
 

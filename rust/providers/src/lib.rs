@@ -30,7 +30,7 @@ pub use openai_chat::OpenAiChatAdapter;
 pub use types::{
     AuthMethod, CancelToken, PROVIDER_NATIVE_CHECKPOINT_KIND, ProviderAdapterConfig,
     ProviderProtocol, ProviderRequest, ProviderRetryInfo, ReasoningTier, RetryObserver,
-    RetryPolicy, WebSearchCitation, WebSearchReport,
+    RetryPolicy, WebSearchCitation, WebSearchReport, merge_generation,
 };
 
 /// Unified core provider adapter returned by `create_core_provider_adapter`.

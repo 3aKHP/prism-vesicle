@@ -367,3 +367,118 @@ async fn anthropic_incomplete_stream_missing_message_stop_never_commits() {
     }
     assert!(discarded);
 }
+
+#[tokio::test]
+async fn anthropic_degrades_malformed_tool_args_rejects_low_thinking_budget_and_redacts_sse_error()
+{
+    let server = MockServer::start(vec![
+        MockResponse::json(
+            200,
+            json!({
+                "id": "msg_degraded",
+                "stop_reason": "end_turn",
+                "content": [{ "type": "text", "text": "Recovered from malformed history." }]
+            }),
+        ),
+        MockResponse::sse(vec![
+            "event: error\ndata: {\"type\":\"error\",\"error\":{\"message\":\"invalid x-api-key: sk-ant-secret-leak\"}}\n\n",
+        ]),
+    ])
+    .await;
+
+    let cfg = ProviderAdapterConfig::new(
+        "anthropic",
+        ProviderProtocol::AnthropicMessages,
+        format!("{}/v1", server.base_url),
+        "sk-ant-secret-leak",
+        "claude-sonnet",
+    );
+    let adapter = create_core_provider_adapter(cfg).unwrap();
+    let model = ModelRef {
+        provider: "anthropic".into(),
+        model: "claude-sonnet".into(),
+    };
+
+    // 1. max_tokens <= 1024 with reasoning tier enabled must fail before sending HTTP.
+    let low_budget_messages = vec![user_message("think")];
+    let low_budget_req = ProviderRequest {
+        id: "req-low-budget",
+        model: &model,
+        system: &[],
+        messages: &low_budget_messages,
+        tools: &[],
+        generation: Some(GenerationDefaults {
+            max_tokens: Some(1024.0),
+            temperature: None,
+        }),
+        reasoning_tier: Some(ReasoningTier::Low),
+        web_search: false,
+        project_root: None,
+        cancel: None,
+        on_retry: None,
+    };
+    let budget_err = adapter.complete_async(&low_budget_req).await.unwrap_err();
+    assert_eq!(budget_err.kind, ProviderErrorKind::MalformedResponse);
+    assert!(budget_err.message.contains("1024"));
+    assert!(server.captured().is_empty());
+
+    // 2. Malformed legacy tool-call arguments degrade to `{}` instead of throwing.
+    let history = vec![
+        user_message("read it"),
+        VesicleMessage {
+            role: MessageRole::Assistant,
+            content: String::new(),
+            kind: None,
+            reasoning_content: None,
+            thinking_blocks: None,
+            tool_call_id: None,
+            tool_ok: None,
+            tool_calls: vec![vesicle_agent_loop::provider::ToolCall {
+                id: "toolu_bad".into(),
+                name: "read_file".into(),
+                arguments: "{not-json".into(),
+            }],
+            provider_state: None,
+            web_search: None,
+            images: None,
+        },
+        VesicleMessage {
+            role: MessageRole::Tool,
+            content: "invalid arguments".into(),
+            kind: None,
+            reasoning_content: None,
+            thinking_blocks: None,
+            tool_call_id: Some("toolu_bad".into()),
+            tool_ok: Some(false),
+            tool_calls: Vec::new(),
+            provider_state: None,
+            web_search: None,
+            images: None,
+        },
+    ];
+    let req = ProviderRequest {
+        id: "req-degraded",
+        model: &model,
+        system: &[],
+        messages: &history,
+        tools: &[],
+        generation: None,
+        reasoning_tier: None,
+        web_search: false,
+        project_root: None,
+        cancel: None,
+        on_retry: None,
+    };
+    let resp = adapter.complete_async(&req).await.unwrap();
+    assert_eq!(resp.content, "Recovered from malformed history.");
+    assert_eq!(
+        server.captured()[0].json_body()["messages"][1]["content"][0]["input"],
+        json!({})
+    );
+
+    // 3. SSE error event must redact secret values.
+    let sse_err = adapter.stream_async(&req, |_| {}).await.unwrap_err();
+    assert_eq!(sse_err.kind, ProviderErrorKind::StreamError);
+    assert!(!sse_err.message.contains("sk-ant-secret-leak"));
+    assert!(sse_err.message.contains("[REDACTED]"));
+}

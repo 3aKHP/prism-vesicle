@@ -230,10 +230,11 @@ fn redact_query_key(input: &str) -> String {
     while i < bytes.len() {
         let rest = &input[i..];
         let matched = (bytes[i] == b'?' || bytes[i] == b'&')
-            && rest.len() >= 5
-            && rest[1..5].eq_ignore_ascii_case("key=");
+            && bytes
+                .get(i + 1..i + 5)
+                .is_some_and(|slice| slice.eq_ignore_ascii_case(b"key="));
         if matched {
-            out.push_str(&rest[..5]);
+            out.push_str(&input[i..i + 5]);
             out.push_str("[REDACTED]");
             i += 5;
             while i < bytes.len() && !is_url_param_delimiter(bytes[i]) {
@@ -251,16 +252,17 @@ fn redact_query_key(input: &str) -> String {
 fn redact_token_after_prefix(input: &str, prefix: &str) -> String {
     let mut out = String::with_capacity(input.len());
     let bytes = input.as_bytes();
-    let plen = prefix.len();
+    let pbytes = prefix.as_bytes();
+    let plen = pbytes.len();
     let mut i = 0;
     while i < bytes.len() {
         let rest = &input[i..];
-        if rest.len() >= plen
-            && rest.is_char_boundary(plen)
-            && rest[..plen].eq_ignore_ascii_case(prefix)
-            && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric())
-        {
-            out.push_str(&rest[..plen]);
+        let matched = bytes
+            .get(i..i + plen)
+            .is_some_and(|slice| slice.eq_ignore_ascii_case(pbytes))
+            && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric());
+        if matched {
+            out.push_str(&input[i..i + plen]);
             i += plen;
             while i < bytes.len() && bytes[i] == b' ' {
                 out.push(' ');
@@ -285,17 +287,20 @@ fn redact_token_after_prefix(input: &str, prefix: &str) -> String {
 fn redact_header_value(input: &str, header: &str) -> String {
     let mut out = String::with_capacity(input.len());
     let bytes = input.as_bytes();
-    let hlen = header.len();
+    let hbytes = header.as_bytes();
+    let hlen = hbytes.len();
     let mut i = 0;
     while i < bytes.len() {
         let rest = &input[i..];
-        if rest.len() > hlen
-            && rest.is_char_boundary(hlen)
-            && rest[..hlen].eq_ignore_ascii_case(header)
+        let matched = bytes
+            .get(i..i + hlen)
+            .is_some_and(|slice| slice.eq_ignore_ascii_case(hbytes))
             && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric())
-            && matches!(bytes[i + hlen], b':' | b'=')
-        {
-            out.push_str(&rest[..=hlen]);
+            && bytes
+                .get(i + hlen)
+                .is_some_and(|delim| matches!(delim, b':' | b'='));
+        if matched {
+            out.push_str(&input[i..=i + hlen]);
             i += hlen + 1;
             while i < bytes.len() && bytes[i] == b' ' {
                 out.push(' ');
@@ -341,6 +346,14 @@ mod tests {
         assert!(scrubbed.contains("?key=[REDACTED]&alt=sse"));
         assert!(scrubbed.contains("Bearer [REDACTED]"));
         assert!(scrubbed.contains("x-api-key: [REDACTED]"));
+    }
+
+    #[test]
+    fn redacts_utf8_error_prose_containing_question_and_ampersand_without_panicking() {
+        let raw = "错误?你好世界 &中文错误 ?key=AIzaUtf8Secret&next=你好";
+        let scrubbed = redact_secrets(raw, &[]);
+        assert!(!scrubbed.contains("AIzaUtf8Secret"));
+        assert!(scrubbed.contains("错误?你好世界 &中文错误 ?key=[REDACTED]&next=你好"));
     }
 
     #[test]

@@ -20,7 +20,7 @@ use vesicle_harness::{AssetStack, bundled_root, load_selection};
 use vesicle_permissions::PermissionRuntimeOptions;
 use vesicle_providers::{
     AuthMethod, DiscoveryRequest, ProviderAdapterConfig, ProviderProtocol, ProviderRequest,
-    ReasoningTier, create_core_provider_adapter, discover_models,
+    ReasoningTier, create_core_provider_adapter, discover_models, merge_generation,
 };
 use vesicle_session::SessionError;
 
@@ -112,6 +112,7 @@ fn run_complete<'a>(mut args: impl Iterator<Item = &'a OsStr>) -> Result<Value, 
         );
     }
     if web_search {
+        require_web_search_support(&adapter_config)?;
         adapter_config.default_web_search = true;
     }
     adapter_config.streaming = stream;
@@ -120,15 +121,8 @@ fn run_complete<'a>(mut args: impl Iterator<Item = &'a OsStr>) -> Result<Value, 
         flags.get("--max-tokens").copied(),
         flags.get("--temperature").copied(),
     )?;
-    let merged_generation = match (adapter_config.default_generation, generation_override) {
-        (None, None) => None,
-        (Some(base), None) => Some(base),
-        (None, Some(over)) => Some(over),
-        (Some(base), Some(over)) => Some(GenerationDefaults {
-            max_tokens: over.max_tokens.or(base.max_tokens),
-            temperature: over.temperature.or(base.temperature),
-        }),
-    };
+    let merged_generation =
+        merge_generation(adapter_config.default_generation, generation_override);
 
     let model_ref = ModelRef {
         provider: adapter_config.provider_id.clone(),
@@ -229,11 +223,13 @@ fn run_loop<'a>(mut args: impl Iterator<Item = &'a OsStr>) -> Result<Value, Sess
         );
     }
     if web_search {
+        require_web_search_support(&adapter_config)?;
         adapter_config.default_web_search = true;
     }
     adapter_config.streaming = stream;
     adapter_config.project_root = Some(root.to_path_buf());
 
+    let vision_enabled = adapter_config.vision_enabled;
     let model_ref = ModelRef {
         provider: adapter_config.provider_id.clone(),
         model: adapter_config.model.clone(),
@@ -250,7 +246,10 @@ fn run_loop<'a>(mut args: impl Iterator<Item = &'a OsStr>) -> Result<Value, Sess
         crate::prompt::load_engine_prompt(&assets, engine).map_err(SessionError::from)?;
 
     let mut tools = filesystem_tool_definitions();
-    tools.retain(|tool| profile.default_tools.iter().any(|name| name == tool.name()));
+    tools.retain(|tool| {
+        profile.default_tools.iter().any(|name| name == tool.name())
+            && (vision_enabled || tool.name() != "view_image")
+    });
     tools.extend(
         interaction_tool_definitions()
             .into_iter()
@@ -348,6 +347,28 @@ fn parse_generation_override(
             temperature,
         }))
     }
+}
+
+fn require_web_search_support(config: &ProviderAdapterConfig) -> Result<(), SessionError> {
+    if config.protocol != ProviderProtocol::GeminiGenerateContent {
+        return Err(error(
+            "provider.web_search_unsupported",
+            format!(
+                "Protocol '{}' does not support provider-native built-in web search in the core provider runtime.",
+                config.protocol
+            ),
+        ));
+    }
+    if !config.builtin_web_search_capable {
+        return Err(error(
+            "provider.web_search_unsupported",
+            format!(
+                "Model '{}/{}' does not declare capabilities.builtinWebSearch: true.",
+                config.provider_id, config.model
+            ),
+        ));
+    }
+    Ok(())
 }
 
 fn build_runtime() -> Result<tokio::runtime::Runtime, SessionError> {
