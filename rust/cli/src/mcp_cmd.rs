@@ -281,6 +281,7 @@ fn run_call(alias: &str, args: &[&str]) -> Result<Value, SessionError> {
         session_id,
         permission_approver: approver,
         cancel: None,
+        output_persistence: None,
     };
     let call = McpToolCall {
         id: "cli_call_1".to_owned(),

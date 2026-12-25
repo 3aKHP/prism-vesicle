@@ -21,7 +21,9 @@ pub fn diagnostic_origin(value: &str) -> String {
     dotenv::proxy_description(value)
 }
 pub use editing::{EnvEdit, EnvEditResult, edit_environment};
-pub use flat::{PermissionSettings, permission_settings};
+pub use flat::{
+    PermissionSettings, ProjectPreferences, permission_settings, project_preferences_at,
+};
 pub use mcp::{McpRegistry, McpServer};
 pub use mutations::{
     SetResult, UnsetResult, add_mcp, add_model, add_provider, remove_mcp, remove_model,

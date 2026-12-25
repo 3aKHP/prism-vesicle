@@ -113,6 +113,10 @@ impl AgentLoop<'_> {
                 )?;
             }
             turn.checkpoint = self.checkpoint(session_id, user_record_uuid)?;
+            turn.checkpoint_message_id = turn
+                .checkpoint
+                .as_ref()
+                .map(|_| user_record_uuid.to_owned());
             turn.initialize_checkpoint(root)?;
             self.run_loop(&mut turn)
         })();

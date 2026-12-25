@@ -78,7 +78,16 @@ pub(super) fn pin_write_directory(path: &Path) -> Result<PreferenceDirectory, Co
 }
 
 #[cfg(unix)]
-pub(super) fn read_preferences(_path: &Path) -> Result<Option<String>, ConfigError> {
+pub(super) fn read_preferences(path: &Path) -> Result<Option<String>, ConfigError> {
+    let project_root = path
+        .parent()
+        .and_then(Path::parent)
+        .unwrap_or_else(|| Path::new("."));
+    read_preferences_in(project_root)
+}
+
+#[cfg(unix)]
+pub(super) fn read_preferences_in(project_root: &Path) -> Result<Option<String>, ConfigError> {
     use rustix::{
         fs::{CWD, Mode, OFlags, openat},
         io::Errno,
@@ -88,9 +97,10 @@ pub(super) fn read_preferences(_path: &Path) -> Result<Option<String>, ConfigErr
     let lookup = OFlags::PATH;
     #[cfg(not(target_os = "linux"))]
     let lookup = OFlags::RDONLY;
-    let directory_flags = lookup | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let root_flags = lookup | OFlags::DIRECTORY | OFlags::CLOEXEC;
+    let directory_flags = root_flags | OFlags::NOFOLLOW;
     let root =
-        openat(CWD, ".", directory_flags, Mode::empty()).map_err(|_| "config.read_failed")?;
+        openat(CWD, project_root, root_flags, Mode::empty()).map_err(|_| "config.read_failed")?;
     let directory = match openat(&root, ".vesicle", directory_flags, Mode::empty()) {
         Ok(directory) => directory,
         Err(Errno::NOENT) => return Ok(None),
@@ -109,6 +119,11 @@ pub(super) fn read_preferences(_path: &Path) -> Result<Option<String>, ConfigErr
         Err(_) => return Err("config.read_failed".into()),
     };
     read_open_file(File::from(file)).map(Some)
+}
+
+#[cfg(windows)]
+pub(super) fn read_preferences_in(project_root: &Path) -> Result<Option<String>, ConfigError> {
+    read_preferences(&project_root.join(".vesicle").join("preferences.yaml"))
 }
 
 #[cfg(windows)]

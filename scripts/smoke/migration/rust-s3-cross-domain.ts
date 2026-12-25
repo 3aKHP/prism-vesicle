@@ -492,5 +492,5 @@ try {
   );
 } finally {
   server.stop(true);
-  await rm(temporary, { recursive: true, force: true });
+  await rm(temporary, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
 }

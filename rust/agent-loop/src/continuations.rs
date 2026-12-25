@@ -380,6 +380,7 @@ impl AgentLoop<'_> {
         let mut turn = self.create_turn(store, session_id, &snapshot, true);
         if let Some(user) = active_user(records(&snapshot)) {
             turn.checkpoint = self.checkpoint(session_id, user)?;
+            turn.checkpoint_message_id = turn.checkpoint.as_ref().map(|_| user.to_owned());
         }
         Ok((lock, turn, snapshot, regeneration))
     }

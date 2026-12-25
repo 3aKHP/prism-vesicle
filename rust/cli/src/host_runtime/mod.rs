@@ -10,12 +10,15 @@ pub mod surface;
 use std::{
     env,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use serde::Serialize;
-use serde_json::{Value, json};
+use serde_json::Value;
 use vesicle_agent_loop::{
     AgentLoop, AgentLoopEvent, AutoCompactOptions, LoopOptions, ResolveEngineSwitchResult,
     RunPromptResult, TurnPromptCache,
@@ -27,6 +30,7 @@ use vesicle_compact::{
     Cancellation, CompactSession, CompactionBackend, CompactionSummarizer, ConversationCompact,
     GenerationDefaults, ModelLimits, NativeCompactionHook, compact_conversation_with_skills,
 };
+use vesicle_config::{ProjectPreferences, project_preferences_at};
 use vesicle_harness::{AssetStack, QualityMode, Selection, bundled_root, load_selection};
 use vesicle_mcp::{
     McpConfig, McpOutputPersistenceOptions, McpRegistry, McpRegistryOptions,
@@ -37,8 +41,7 @@ use vesicle_permissions::{
     restore_permission_mode,
 };
 use vesicle_process::{
-    delivery::track_background_process_completion, manager::ProcessManager,
-    runtime::ProcessCancellation, shell_profile::HostShellPlanResolver,
+    manager::ProcessManager, runtime::ProcessCancellation, shell_profile::HostShellPlanResolver,
 };
 use vesicle_providers::{ProviderAdapterConfig, create_core_provider_adapter};
 use vesicle_quality::{
@@ -143,8 +146,10 @@ pub struct HostRuntime {
     agent_events: Arc<Mutex<Vec<AgentRuntimeEvent>>>,
     recovered_agents: Vec<AgentMetadata>,
     mcp_registry: Option<Arc<McpRegistry>>,
+    process_manager: Option<ProcessManager>,
     prompt_cache: TurnPromptCache,
     runtime: Arc<tokio::runtime::Runtime>,
+    closed: AtomicBool,
 }
 
 impl HostRuntime {
@@ -202,14 +207,17 @@ impl HostRuntime {
         let mcp_registry = if options.engine == "stage" {
             None
         } else {
+            let prefs = project_preferences_at(&options.project_root).unwrap_or_default();
             let mcp_options = McpRegistryOptions {
                 cancel: None,
-                output_persistence: options.mcp_session_id_for_persistence.map(|session_id| {
-                    McpOutputPersistenceOptions {
+                output_persistence: prefs
+                    .mcp_output_persistence
+                    .then_some(options.mcp_session_id_for_persistence)
+                    .flatten()
+                    .map(|session_id| McpOutputPersistenceOptions {
                         session_id,
-                        auto_truncate: true,
-                    }
-                }),
+                        auto_truncate: prefs.mcp_output_auto_truncate,
+                    }),
             };
             let connected = runtime.block_on(async {
                 match options.mcp_config_override {
@@ -248,9 +256,23 @@ impl HostRuntime {
             agent_events,
             recovered_agents,
             mcp_registry,
+            process_manager: None,
             prompt_cache: TurnPromptCache::default(),
             runtime,
+            closed: AtomicBool::new(false),
         })
+    }
+
+    /// Check whether the active Engine profile includes `web_search` in its
+    /// declared model-visible tool surface.
+    pub fn engine_admits_web_search(&self) -> Result<bool, SessionError> {
+        let assets = self.asset_stack();
+        let (profile, _, _) =
+            crate::prompt::load_engine_prompt(&assets, &self.engine).map_err(SessionError::from)?;
+        Ok(profile
+            .default_tools
+            .iter()
+            .any(|name| name == "web_search"))
     }
 
     pub fn project_root(&self) -> &Path {
@@ -312,6 +334,7 @@ impl HostRuntime {
     ) -> Result<ResolvedHostSurface, SessionError> {
         let snapshot = self.load_snapshot_or_null(session_id)?;
         let assets = self.asset_stack();
+        let prefs = self.project_preferences();
         resolve_host_surface(&SurfaceInputs {
             project_root: &self.project_root,
             user_config_dir: &self.user_config_dir,
@@ -327,6 +350,7 @@ impl HostRuntime {
             skill_catalogs: &self.skill_catalogs,
             skill_activations: &self.skill_activations,
             mcp_registry: self.mcp_registry.as_deref(),
+            mcp_output_persistence: prefs.mcp_output_persistence,
         })
     }
 
@@ -420,6 +444,8 @@ impl HostRuntime {
 
         let mut adapter_config = options.adapter_config;
         adapter_config.streaming = false;
+        adapter_config.default_web_search = false;
+        adapter_config.default_reasoning_tier = None;
         adapter_config.project_root = Some(self.project_root.clone());
         adapter_config.session_id = Some(session_id.to_owned());
         let model = ModelRef {
@@ -609,8 +635,14 @@ impl HostRuntime {
         .map_err(|err| SessionError::new(err.code, err.message))
     }
 
-    /// Cleanly close live MCP server connections.
+    /// Cleanly close live MCP server connections and shut down supervised processes.
     pub fn close(&self) {
+        if self.closed.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        if let Some(ref manager) = self.process_manager {
+            let _ = self.runtime.block_on(manager.shutdown());
+        }
         if let Some(ref registry) = self.mcp_registry {
             self.runtime.block_on(registry.close());
         }
@@ -625,7 +657,8 @@ impl HostRuntime {
         let exec = self.with_agent_loop(&session_id, &options, run_action)?;
         let result = exec.value;
 
-        // Post-turn Quality Guard observation (Stage stays strictly observe-only).
+        // Post-turn Quality Guard observation (always clamped to Observe after
+        // an already-committed assistant reply).
         let quality_outcome = if options.enable_quality_guard
             && let RunPromptResult::Complete { ref response, .. } = result
             && let Some(ref quality) = self.quality_runtime
@@ -635,32 +668,36 @@ impl HostRuntime {
             None
         };
 
-        // Post-turn Live Title Generation via CoreProviderAdapter (honors manual titles).
-        let title_outcome = if options.enable_auto_title
-            && matches!(result, RunPromptResult::Complete { .. })
-        {
-            let mut title_cfg = exec.adapter_config;
-            title_cfg.streaming = false;
-            let mut title_adapter = create_core_provider_adapter(title_cfg)
-                .map_err(|err| SessionError::new("title.provider_init_failed", err.to_string()))?;
-            let now_ms = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_millis() as i64;
-            let outcome = maybe_generate_session_title(
-                &self.project_root,
-                &session_id,
-                &mut title_adapter,
-                &exec.model_ref,
-                now_ms,
-                true,
-                None,
-            )
-            .map_err(|err| SessionError::new(err.code, err.message))?;
-            Some(outcome)
-        } else {
-            None
-        };
+        // Post-turn Live Title Generation via isolated CoreProviderAdapter
+        // (fire-and-forget: auxiliary title failures must never abort a
+        // completed primary turn; honors manual-title precedence).
+        let title_outcome =
+            if options.enable_auto_title && matches!(result, RunPromptResult::Complete { .. }) {
+                let mut title_cfg = exec.adapter_config;
+                title_cfg.streaming = false;
+                title_cfg.default_web_search = false;
+                title_cfg.default_reasoning_tier = None;
+                let now_ms = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_millis() as i64;
+                create_core_provider_adapter(title_cfg)
+                    .ok()
+                    .and_then(|mut title_adapter| {
+                        maybe_generate_session_title(
+                            &self.project_root,
+                            &session_id,
+                            &mut title_adapter,
+                            &exec.model_ref,
+                            now_ms,
+                            true,
+                            None,
+                        )
+                        .ok()
+                    })
+            } else {
+                None
+            };
 
         Ok(HostTurnOutcome {
             session_id,
@@ -680,6 +717,29 @@ impl HostRuntime {
         run_action: impl FnOnce(&mut AgentLoop<'_>, &str, &str) -> Result<R, SessionError>,
     ) -> Result<LoopExecution<R>, SessionError> {
         let snapshot = self.load_snapshot_or_null(session_id)?;
+        let effective_permission = effective_permission_options(
+            &snapshot,
+            &options.permission,
+            options.permission_mode_override,
+        );
+        let shell_enabled = effective_permission.shell_exec_enabled
+            || effective_permission.dangerously_skip_permissions;
+        if self.engine != "stage" && shell_enabled && self.process_manager.is_none() {
+            self.process_manager = Some(
+                ProcessManager::open(&self.project_root)
+                    .map_err(|msg| SessionError::new("process.runtime_failed", msg))?,
+            );
+        }
+
+        let prefs = self.project_preferences();
+        let mcp_output_persistence =
+            prefs
+                .mcp_output_persistence
+                .then(|| McpOutputPersistenceOptions {
+                    session_id: session_id.to_owned(),
+                    auto_truncate: prefs.mcp_output_auto_truncate,
+                });
+
         let prompt_cache = std::mem::take(&mut self.prompt_cache);
         let assets = self.asset_stack();
         let mut adapter_config = options.adapter_config.clone();
@@ -701,27 +761,12 @@ impl HostRuntime {
             skill_catalogs: &self.skill_catalogs,
             skill_activations: &self.skill_activations,
             mcp_registry: self.mcp_registry.as_deref(),
+            mcp_output_persistence: prefs.mcp_output_persistence,
         })?;
         adapter_config.default_web_search = surface.web_search_surface.builtin_search_enabled;
 
         let mut provider = create_core_provider_adapter(adapter_config.clone())
             .map_err(|err| SessionError::new("provider.init_failed", err.to_string()))?;
-
-        let effective_permission = effective_permission_options(
-            &snapshot,
-            &options.permission,
-            options.permission_mode_override,
-        );
-        let shell_enabled = effective_permission.shell_exec_enabled
-            || effective_permission.dangerously_skip_permissions;
-        let process_manager = if self.engine != "stage" && shell_enabled {
-            Some(
-                ProcessManager::open(&self.project_root)
-                    .map_err(|msg| SessionError::new("process.runtime_failed", msg))?,
-            )
-        } else {
-            None
-        };
 
         let skill_mount = SessionSkillMount::new(
             surface.skill_catalog.clone(),
@@ -741,11 +786,12 @@ impl HostRuntime {
 
         let mut composite = HostCompositeToolExecutor {
             runtime: Arc::clone(&self.runtime),
-            process_manager,
+            process_manager: self.process_manager.as_ref(),
             process_cancellation: ProcessCancellation::default(),
             skill_catalog: surface.skill_catalog.clone(),
             skill_activations: Arc::clone(&self.skill_activations),
             mcp_registry: self.mcp_registry.clone(),
+            mcp_output_persistence,
             tavily_api_key: options.tavily_api_key.clone(),
             tavily_base_url: options.tavily_base_url.clone(),
             agent_manager: Arc::clone(&self.agent_manager),
@@ -761,17 +807,18 @@ impl HostRuntime {
             generation: adapter_config.default_generation,
             permission: effective_permission,
             parent_tool_definitions: surface.tools.clone(),
-            parent_system_prompt: surface.system_prompt.clone(),
         };
 
-        // Optional automatic compaction wired with live summarizer, Responses
-        // native compaction hook, and Skill compaction reattach.
+        // Optional automatic compaction wired with isolated live summarizer,
+        // Responses native compaction hook, and Skill compaction reattach.
         let mut auto_summarizer = options
             .auto_compact_limits
             .as_ref()
             .map(|_| {
                 let mut sum_cfg = adapter_config.clone();
                 sum_cfg.streaming = false;
+                sum_cfg.default_web_search = false;
+                sum_cfg.default_reasoning_tier = None;
                 create_core_provider_adapter(sum_cfg)
                     .map(ProviderCompactionSummarizer::new)
                     .map_err(|err| {
@@ -870,15 +917,6 @@ impl HostRuntime {
             let outcome = run_action(&mut agent_loop, session_id, &options.prompt);
             (outcome, agent_loop.prompt_cache)
         };
-
-        if let Some(manager) = composite.process_manager.as_ref() {
-            let _ = self.runtime.block_on(manager.shutdown());
-            if let Ok(store) = SessionStore::open(&self.project_root, session_id)
-                && let Ok(Some(head)) = store.head_uuid()
-            {
-                let _ = track_background_process_completion(manager, &store, &head);
-            }
-        }
         self.prompt_cache = next_cache;
 
         Ok(LoopExecution {
@@ -897,16 +935,15 @@ impl HostRuntime {
         quality: &QualityRuntimeContext,
         response: &vesicle_agent_loop::provider::VesicleResponse,
     ) -> Result<Option<String>, SessionError> {
+        // Post-turn observation runs after the assistant reply is already
+        // committed, so always clamp Rewrite/Strict to Observe to avoid
+        // persisting misleading `action: "rewrite"` records.
         let configured_mode = quality_mode_for_engine(Some(quality), &self.engine);
-        let mode = if self.engine == "stage" {
-            match configured_mode {
-                QualityMode::Off | QualityMode::Analyze => configured_mode,
-                QualityMode::Observe | QualityMode::Rewrite | QualityMode::Strict => {
-                    QualityMode::Observe
-                }
+        let mode = match configured_mode {
+            QualityMode::Off | QualityMode::Analyze => configured_mode,
+            QualityMode::Observe | QualityMode::Rewrite | QualityMode::Strict => {
+                QualityMode::Observe
             }
-        } else {
-            configured_mode
         };
         let mut state = QualityRewriteState::default();
         let evaluated: Option<BoundQualityEvaluation> = evaluate_bound_quality(
@@ -942,12 +979,22 @@ impl HostRuntime {
         )
     }
 
+    fn project_preferences(&self) -> ProjectPreferences {
+        project_preferences_at(&self.project_root).unwrap_or_default()
+    }
+
     fn load_snapshot_or_null(&self, session_id: &str) -> Result<Value, SessionError> {
         match load_session_snapshot(&self.project_root, session_id, SnapshotOptions::default()) {
             Ok(snapshot) => Ok(snapshot),
             Err(error) if error.code == "session.not_found" => Ok(Value::Null),
             Err(error) => Err(error),
         }
+    }
+}
+
+impl Drop for HostRuntime {
+    fn drop(&mut self) {
+        self.close();
     }
 }
 
@@ -996,15 +1043,4 @@ fn resolve_bundle_root(project_root: &Path) -> Result<PathBuf, SessionError> {
         return Ok(project_root.to_path_buf());
     }
     bundled_root().map_err(|code| SessionError::new(code, "Bundled Harness root is unavailable."))
-}
-
-/// Build a JSON summary of the HostRuntime's active registries (used by CLI diagnostics).
-pub fn host_summary_json(host: &HostRuntime) -> Value {
-    json!({
-        "engine": host.engine(),
-        "harness": host.selection().identity.session_identity(),
-        "recoveredAgents": host.recovered_agents().len(),
-        "mcpServers": host.mcp_registry().map(|r| r.statuses()).unwrap_or(&[]),
-        "qualityLoaded": host.quality_runtime().is_some(),
-    })
 }

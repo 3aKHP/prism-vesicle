@@ -10,9 +10,11 @@ use vesicle_agent_loop::{
     executor::{HostMutationGuard, ToolExecutionContext, ToolExecutor},
     provider::{ModelRef, ProviderAdapter, ToolCall, ToolDefinition, VesicleMessage},
 };
+use vesicle_checkpoints::file_history::{FileCheckpointManager, file_checkpointing_enabled};
 use vesicle_compact::GenerationDefaults;
 use vesicle_mcp::{
-    McpCancellation, McpExecutionContext, McpPermissionApprover, McpRegistry, McpToolCall,
+    McpCancellation, McpExecutionContext, McpOutputPersistenceOptions, McpPermissionApprover,
+    McpRegistry, McpToolCall,
 };
 use vesicle_permissions::{
     PermissionMode, PermissionRequest, PermissionResolution, PermissionRuntimeOptions,
@@ -24,8 +26,8 @@ use vesicle_process::{
     tools::{ShellExecOptions, execute_shell_exec, execute_shell_output, execute_shell_stop},
 };
 use vesicle_providers::{
-    ProviderAdapterConfig, WebToolExecutionOptions, create_core_provider_adapter, execute_web_tool,
-    is_tavily_tool_name,
+    CancelToken, ProviderAdapterConfig, WebToolExecutionOptions, create_core_provider_adapter,
+    execute_web_tool, is_tavily_tool_name, tavily_tool_definitions,
 };
 use vesicle_session::{SnapshotOptions, load_session_snapshot};
 use vesicle_skills::{
@@ -34,10 +36,11 @@ use vesicle_skills::{
     execute_run_skill_script,
 };
 use vesicle_subagents::{
-    AgentCancellation, AgentInvocationContext, AgentManager, ChildExtraToolExecutor,
-    ChildProviderFactory, HarnessRuntimeContext, execute_agent_tool, is_agent_tool,
+    AgentCancellation, AgentInvocationContext, AgentManager, BeforeMutationHook,
+    ChildExtraToolExecutor, ChildProviderFactory, HarnessRuntimeContext, execute_agent_tool,
+    is_agent_tool,
 };
-use vesicle_tools::ToolExecutionResult;
+use vesicle_tools::{PreMutationHook, ToolExecutionResult};
 
 /// Approver used by `HostCompositeToolExecutor` and `HostChildExtraToolExecutor`
 /// ONLY after `AgentLoop` or `execute_child_tool` has already enforced
@@ -81,6 +84,7 @@ impl HostMutationGuard for AgentPathOwnershipGuard {
 /// SubAgents via `vesicle_subagents::ChildExtraToolExecutor`.
 pub struct HostChildExtraToolExecutor {
     mcp_registry: Option<Arc<McpRegistry>>,
+    mcp_output_persistence: Option<McpOutputPersistenceOptions>,
     tavily_api_key: Option<String>,
     tavily_base_url: Option<String>,
     permission_mode: PermissionMode,
@@ -91,6 +95,7 @@ pub struct HostChildExtraToolExecutor {
 impl HostChildExtraToolExecutor {
     pub fn new(
         mcp_registry: Option<Arc<McpRegistry>>,
+        mcp_output_persistence: Option<McpOutputPersistenceOptions>,
         tavily_api_key: Option<String>,
         tavily_base_url: Option<String>,
         permission_mode: PermissionMode,
@@ -99,6 +104,7 @@ impl HostChildExtraToolExecutor {
     ) -> Self {
         Self {
             mcp_registry,
+            mcp_output_persistence,
             tavily_api_key,
             tavily_base_url,
             permission_mode,
@@ -119,6 +125,9 @@ impl ChildExtraToolExecutor for HostChildExtraToolExecutor {
                     defs.push(def);
                 }
             }
+        }
+        if self.tavily_api_key.is_some() {
+            defs.extend(tavily_tool_definitions());
         }
         defs
     }
@@ -153,6 +162,7 @@ impl ChildExtraToolExecutor for HostChildExtraToolExecutor {
                 session_id: self.session_id.clone(),
                 permission_approver: Some(Arc::new(HostPreApprovedMcpApprover)),
                 cancel: Some(mcp_cancel),
+                output_persistence: self.mcp_output_persistence.clone(),
             };
             let mcp_call = McpToolCall {
                 id: call.id.clone(),
@@ -180,6 +190,7 @@ impl ChildExtraToolExecutor for HostChildExtraToolExecutor {
                 call,
                 self.tavily_api_key.as_deref(),
                 self.tavily_base_url.as_deref(),
+                Some(cancellation),
             );
         }
 
@@ -205,13 +216,14 @@ pub fn build_child_provider_factory(
 }
 
 /// Composite host executor plugged into `GuardedFsToolExecutor::new(&assets, Some(&mut composite))`.
-pub struct HostCompositeToolExecutor {
+pub struct HostCompositeToolExecutor<'a> {
     pub runtime: Arc<tokio::runtime::Runtime>,
-    pub process_manager: Option<ProcessManager>,
+    pub process_manager: Option<&'a ProcessManager>,
     pub process_cancellation: ProcessCancellation,
     pub skill_catalog: ResolvedSkillCatalog,
     pub skill_activations: Arc<ActivationRegistry>,
     pub mcp_registry: Option<Arc<McpRegistry>>,
+    pub mcp_output_persistence: Option<McpOutputPersistenceOptions>,
     pub tavily_api_key: Option<String>,
     pub tavily_base_url: Option<String>,
     pub agent_manager: Arc<AgentManager>,
@@ -227,12 +239,11 @@ pub struct HostCompositeToolExecutor {
     pub generation: Option<GenerationDefaults>,
     pub permission: PermissionRuntimeOptions,
     pub parent_tool_definitions: Vec<ToolDefinition>,
-    pub parent_system_prompt: String,
 }
 
-impl ToolExecutor for HostCompositeToolExecutor {
+impl ToolExecutor for HostCompositeToolExecutor<'_> {
     fn process_manager(&self) -> Option<&ProcessManager> {
-        self.process_manager.as_ref()
+        self.process_manager
     }
 
     fn execute(
@@ -250,6 +261,7 @@ impl ToolExecutor for HostCompositeToolExecutor {
                 call,
                 self.tavily_api_key.as_deref(),
                 self.tavily_base_url.as_deref(),
+                None,
             ),
             name if is_agent_tool(name) => self.execute_subagent(call, &context),
             name if self
@@ -266,13 +278,13 @@ impl ToolExecutor for HostCompositeToolExecutor {
     }
 }
 
-impl HostCompositeToolExecutor {
+impl HostCompositeToolExecutor<'_> {
     fn execute_process(
         &self,
         call: &ToolCall,
         context: &ToolExecutionContext<'_>,
     ) -> ToolExecutionResult {
-        let Some(ref manager) = self.process_manager else {
+        let Some(manager) = self.process_manager else {
             return ToolExecutionResult::failure("Host process runtime is not enabled.");
         };
         let session_id = Some(context.session_id);
@@ -355,6 +367,7 @@ impl HostCompositeToolExecutor {
             session_id: context.session_id.to_owned(),
             permission_approver: Some(Arc::new(HostPreApprovedMcpApprover)),
             cancel: None,
+            output_persistence: self.mcp_output_persistence.clone(),
         };
         let mcp_call = McpToolCall {
             id: call.id.clone(),
@@ -385,6 +398,7 @@ impl HostCompositeToolExecutor {
             if self.mcp_registry.is_some() || self.tavily_api_key.is_some() {
                 Some(Arc::new(HostChildExtraToolExecutor::new(
                     self.mcp_registry.clone(),
+                    self.mcp_output_persistence.clone(),
                     self.tavily_api_key.clone(),
                     self.tavily_base_url.clone(),
                     self.permission.mode,
@@ -394,6 +408,22 @@ impl HostCompositeToolExecutor {
             } else {
                 None
             };
+
+        let before_mutation: Option<BeforeMutationHook> = if file_checkpointing_enabled()
+            && let Some(message_id) = context.checkpoint_message_id
+        {
+            let root = context.root.to_path_buf();
+            let parent_session_id = context.session_id.to_owned();
+            let message_id = message_id.to_owned();
+            Some(Arc::new(move |paths: &[String]| {
+                let mut manager =
+                    FileCheckpointManager::open(&root, &parent_session_id, &message_id)
+                        .map_err(|err| err.to_string())?;
+                manager.before_mutate(paths)
+            }))
+        } else {
+            None
+        };
 
         let invocation = AgentInvocationContext {
             root_dir: context.root.to_path_buf(),
@@ -406,10 +436,10 @@ impl HostCompositeToolExecutor {
             built_in_search_enabled: self.built_in_search_enabled,
             generation: self.generation,
             parent_tool_definitions: self.parent_tool_definitions.clone(),
-            parent_system_prompt: self.parent_system_prompt.clone(),
+            parent_system_prompt: context.parent_system_prompt.to_owned(),
             parent_messages,
             parent_signal: None,
-            before_mutation: None,
+            before_mutation,
             permission: self.permission.clone(),
             permission_broker: Some(Arc::clone(&self.permission_broker)),
             harness: self.harness_runtime.clone(),
@@ -442,15 +472,41 @@ fn execute_tavily_call(
     call: &ToolCall,
     api_key: Option<&str>,
     base_url: Option<&str>,
+    cancellation: Option<&AgentCancellation>,
 ) -> ToolExecutionResult {
-    let mut options = WebToolExecutionOptions {
-        api_key,
-        ..WebToolExecutionOptions::default()
-    };
-    if let Some(url) = base_url {
-        options.base_url = url;
-    }
-    let outcome = runtime.block_on(execute_web_tool(call, &options));
+    let cancel_token = cancellation.map(|signal| {
+        let token = CancelToken::new();
+        if signal.is_cancelled() {
+            token.cancel();
+        }
+        token
+    });
+    let outcome = runtime.block_on(async {
+        let forwarder = match (cancellation, cancel_token.as_ref()) {
+            (Some(signal), Some(token)) => {
+                let signal = signal.clone();
+                let token = token.clone();
+                Some(tokio::spawn(async move {
+                    signal.cancelled().await;
+                    token.cancel();
+                }))
+            }
+            _ => None,
+        };
+        let mut options = WebToolExecutionOptions {
+            api_key,
+            cancel: cancel_token.as_ref(),
+            ..WebToolExecutionOptions::default()
+        };
+        if let Some(url) = base_url {
+            options.base_url = url;
+        }
+        let outcome = execute_web_tool(call, &options).await;
+        if let Some(handle) = forwarder {
+            handle.abort();
+        }
+        outcome
+    });
     ToolExecutionResult {
         ok: outcome.ok,
         result: outcome.content,

@@ -45,6 +45,7 @@ pub struct McpExecutionContext {
     pub session_id: String,
     pub permission_approver: Option<Arc<dyn McpPermissionApprover>>,
     pub cancel: Option<McpCancellation>,
+    pub output_persistence: Option<McpOutputPersistenceOptions>,
 }
 
 impl McpExecutionContext {
@@ -56,6 +57,7 @@ impl McpExecutionContext {
             session_id: "default".to_owned(),
             permission_approver: None,
             cancel: None,
+            output_persistence: None,
         }
     }
 }
@@ -385,19 +387,21 @@ impl McpRegistry {
             }
         };
 
+        let effective_persistence = context
+            .output_persistence
+            .as_ref()
+            .or(self.output_persistence.as_ref());
         let delivery_ctx = McpResultDeliveryContext {
             root_dir: context.root_dir.clone(),
             vision_enabled: context.vision_enabled,
             server_id: binding.server_id.clone(),
             tool_name: binding.tool_name.clone(),
             cancel: context.cancel.clone(),
-            output_persistence: self.output_persistence.as_ref().map(|cfg| {
-                McpCallOutputPersistence {
-                    session_id: cfg.session_id.clone(),
-                    tool_call_id: call.id.clone(),
-                    arguments: call.arguments.clone(),
-                    auto_truncate: cfg.auto_truncate,
-                }
+            output_persistence: effective_persistence.map(|cfg| McpCallOutputPersistence {
+                session_id: cfg.session_id.clone(),
+                tool_call_id: call.id.clone(),
+                arguments: call.arguments.clone(),
+                auto_truncate: cfg.auto_truncate,
             }),
         };
 

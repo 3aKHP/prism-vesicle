@@ -16,7 +16,7 @@ use vesicle_agent_loop::{
 };
 use vesicle_compact::{GenerationDefaults, ModelLimits};
 use vesicle_config::{Dotenv, ProviderRegistry, user_directory};
-use vesicle_harness::{AssetStack, bundled_root, load_selection};
+use vesicle_harness::bundled_root;
 use vesicle_permissions::PermissionRuntimeOptions;
 use vesicle_providers::{
     AuthMethod, DiscoveryRequest, ProviderAdapterConfig, ProviderProtocol, ProviderRequest,
@@ -244,15 +244,6 @@ fn run_loop<'a>(mut args: impl Iterator<Item = &'a OsStr>) -> Result<Value, Sess
     let config_dir = user_directory().map_err(|code| error(code, code))?;
     let config_path = PathBuf::from(&config_dir);
     let bundle = bundled_root().map_err(|code| error(code, code))?;
-    let selection =
-        load_selection(root, &config_path, &bundle).map_err(|code| error(code, code))?;
-    let assets = AssetStack::new(&selection, root, &config_path, &bundle);
-    let (profile, _, _) =
-        crate::prompt::load_engine_prompt(&assets, engine).map_err(SessionError::from)?;
-    let engine_admits_web_search = profile
-        .default_tools
-        .iter()
-        .any(|name| name == "web_search");
 
     let (mut adapter_config, context_window) = load_adapter_config_with_window(
         flags.get("--provider").copied(),
@@ -264,6 +255,19 @@ fn run_loop<'a>(mut args: impl Iterator<Item = &'a OsStr>) -> Result<Value, Sess
                 .map_err(|msg| error("provider.invalid_reasoning_tier", msg))?,
         );
     }
+
+    let session_id = flags.get("--session").copied().map(str::to_owned);
+    let mut host = HostRuntime::new(HostRuntimeOptions {
+        project_root: root.to_path_buf(),
+        user_config_dir: config_path,
+        bundle_dir: Some(bundle),
+        engine: engine.to_owned(),
+        mcp_config_override: None,
+        mcp_session_id_for_persistence: session_id.clone(),
+        max_concurrent_subagents: None,
+    })?;
+
+    let engine_admits_web_search = host.engine_admits_web_search()?;
     if web_search {
         require_web_search_support(&adapter_config)?;
         if !engine_admits_web_search {
@@ -293,17 +297,6 @@ fn run_loop<'a>(mut args: impl Iterator<Item = &'a OsStr>) -> Result<Value, Sess
                 .map_err(|err| error("provider.auto_compact_invalid", err.to_string()))
         })
         .transpose()?;
-
-    let session_id = flags.get("--session").copied().map(str::to_owned);
-    let mut host = HostRuntime::new(HostRuntimeOptions {
-        project_root: root.to_path_buf(),
-        user_config_dir: config_path,
-        bundle_dir: Some(bundle),
-        engine: engine.to_owned(),
-        mcp_config_override: None,
-        mcp_session_id_for_persistence: session_id.clone(),
-        max_concurrent_subagents: None,
-    })?;
 
     let permission = PermissionRuntimeOptions {
         shell_exec_enabled: shell_exec,

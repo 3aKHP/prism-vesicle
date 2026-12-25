@@ -59,6 +59,7 @@ pub struct SurfaceInputs<'a> {
     pub skill_catalogs: &'a SessionCatalogRegistry,
     pub skill_activations: &'a ActivationRegistry,
     pub mcp_registry: Option<&'a McpRegistry>,
+    pub mcp_output_persistence: bool,
 }
 
 /// Assemble the complete model-visible tool surface and prompt suffix from the
@@ -84,13 +85,23 @@ pub fn resolve_host_surface(
     );
 
     if inputs.engine == "stage" {
-        profile.stop_gates.clear();
-        let system_suffix = inputs.snapshot["stageBootstrap"]["renderedCharacterContext"]
+        if inputs.snapshot.is_null() {
+            return Err(SessionError::new(
+                "stage.bootstrap_required",
+                "Stage sessions must start with /stage <character-card-path> <scenario-card-path> so bootstrap context is persisted before the first player action.",
+            ));
+        }
+        let rendered_context = inputs.snapshot["stageBootstrap"]["renderedCharacterContext"]
             .as_str()
             .filter(|text| !text.is_empty())
-            .map(str::to_owned)
-            .into_iter()
-            .collect();
+            .ok_or_else(|| {
+                SessionError::new(
+                    "stage.missing_bootstrap",
+                    "Stage session is missing frozen bootstrap metadata.",
+                )
+            })?;
+        profile.stop_gates.clear();
+        let system_suffix = vec![rendered_context.to_owned()];
         let empty_catalog = resolve_engine_eligible_catalog(
             &inputs.skill_catalogs.resolve_session_catalog(
                 inputs.project_root,
@@ -244,7 +255,7 @@ pub fn resolve_host_surface(
     if !skill_block.is_empty() {
         system_suffix.push(skill_block);
     }
-    if mcp_tool_count > 0 {
+    if inputs.mcp_output_persistence && mcp_tool_count > 0 {
         let mcp_hint = compose_mcp_output_persistence_hint(inputs.session_id);
         if !mcp_hint.is_empty() {
             system_suffix.push(mcp_hint);

@@ -426,14 +426,28 @@ fn responses_tool_call_reply(id: &str, call_id: &str, name: &str, args: &Value) 
 
 fn run_cli(config_dir: &Path, args: &[&str]) -> (bool, Value) {
     let bin = env!("CARGO_BIN_EXE_vesicle-rust-dev");
-    let output = Command::new(bin)
-        .args(args)
+    let mut cmd = Command::new(bin);
+    cmd.args(args)
         .env("VESICLE_CONFIG_DIR", config_dir)
-        .env("VESICLE_BUNDLED_ROOT", repo_root())
-        .env_remove("VESICLE_PROVIDERS_FILE")
-        .env_remove("VESICLE_MCP_FILE")
-        .output()
-        .expect("run vesicle-rust-dev");
+        .env("VESICLE_BUNDLED_ROOT", repo_root());
+    for key in [
+        "VESICLE_PROVIDERS_FILE",
+        "VESICLE_MCP_FILE",
+        "VESICLE_PROVIDER_PROXY",
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+        "http_proxy",
+        "https_proxy",
+        "all_proxy",
+        "VESICLE_HOST_ASSETS_DIR",
+        "VESICLE_PERMISSIONS_FILE",
+        "VESICLE_QUALITY_FILE",
+        "VESICLE_SETTINGS_FILE",
+    ] {
+        cmd.env_remove(key);
+    }
+    let output = cmd.output().expect("run vesicle-rust-dev");
     let raw = if output.status.success() {
         String::from_utf8_lossy(&output.stdout).into_owned()
     } else {
@@ -507,6 +521,13 @@ fn legacy_corpus_multi_domain_resume_and_continuation() {
     for (fixture_name, engine, has_project_skill) in cases {
         let work = tempdir().unwrap();
         copy_dir_recursive(&corpus.join(fixture_name).join("project"), work.path());
+        if has_project_skill {
+            fs::write(
+                work.path().join(".vesicle/preferences.yaml"),
+                "version: 1\nmcpOutputPersistence: true\nmcpOutputAutoTruncate: true\n",
+            )
+            .unwrap();
+        }
 
         let work_str = work.path().to_string_lossy().into_owned();
         let (ok, migrated) = run_cli(
@@ -604,11 +625,16 @@ fn legacy_corpus_multi_domain_resume_and_continuation() {
                 system_text.contains("fixture-skill"),
                 "{fixture_name}: re-frozen project skill must appear in <skill_catalog>"
             );
+            assert!(
+                system_text.contains("MCP tool outputs"),
+                "{fixture_name}: system prompt must include MCP output persistence hint when preference enabled"
+            );
+        } else {
+            assert!(
+                !system_text.contains("MCP tool outputs"),
+                "{fixture_name}: MCP output persistence hint must be omitted when preference is disabled"
+            );
         }
-        assert!(
-            system_text.contains("MCP tool outputs"),
-            "{fixture_name}: system prompt must include MCP output persistence hint"
-        );
 
         let snapshot =
             load_session_snapshot(work.path(), "fixture", SnapshotOptions::default()).unwrap();
@@ -799,9 +825,11 @@ fn subagent_permission_broker_relay_and_background_inbox_isolation() {
 
     // Parent & child share one loopback server distinguished by message contents.
     let parent_step = Arc::new(AtomicUsize::new(0));
-    let child_step = Arc::new(AtomicUsize::new(0));
+    let deny_child_step = Arc::new(AtomicUsize::new(0));
+    let allow_child_step = Arc::new(AtomicUsize::new(0));
     let p_ref = Arc::clone(&parent_step);
-    let c_ref = Arc::clone(&child_step);
+    let deny_c_ref = Arc::clone(&deny_child_step);
+    let allow_c_ref = Arc::clone(&allow_child_step);
 
     let provider_server = LoopbackServer::start(Arc::new(move |_path, body| {
         // Children NEVER receive `spawn_agent` (no-recursion invariant).
@@ -817,9 +845,8 @@ fn subagent_permission_broker_relay_and_background_inbox_isolation() {
                     openai_text_response("child-bg-done", "Background analysis finished."),
                 );
             }
-            let step = c_ref.fetch_add(1, Ordering::SeqCst);
             if raw.contains("CHILD_WRITE_DENY") {
-                if step == 0 {
+                if deny_c_ref.fetch_add(1, Ordering::SeqCst) == 0 {
                     return (
                         200,
                         openai_tool_call_response(
@@ -835,20 +862,26 @@ fn subagent_permission_broker_relay_and_background_inbox_isolation() {
                     openai_text_response("child-deny-2", "Understood, write was denied."),
                 );
             }
-            if step == 2 {
+            if raw.contains("CHILD_WRITE_ALLOW") {
+                if allow_c_ref.fetch_add(1, Ordering::SeqCst) == 0 {
+                    return (
+                        200,
+                        openai_tool_call_response(
+                            "child-allow-1",
+                            "call-child-allow",
+                            "write_file",
+                            &json!({ "path": "workspace/approved.md", "content": "Approved child output." }),
+                        ),
+                    );
+                }
                 return (
                     200,
-                    openai_tool_call_response(
-                        "child-allow-1",
-                        "call-child-allow",
-                        "write_file",
-                        &json!({ "path": "workspace/approved.md", "content": "Approved child output." }),
-                    ),
+                    openai_text_response("child-allow-2", "Approved write succeeded."),
                 );
             }
             return (
                 200,
-                openai_text_response("child-allow-2", "Approved write succeeded."),
+                openai_text_response("child-summary", "Child summary ready."),
             );
         }
 
@@ -1754,4 +1787,634 @@ fn quality_recovery_live_benchmark_stage_zero_tools_and_live_title() {
     assert!(output_path.is_file());
     assert!(report_path.is_file());
     assert_eq!(judge_server.captured().len(), 1);
+}
+
+#[test]
+fn mcp_permission_pause_zero_wire_calls_on_parent_and_child() {
+    let work = tempdir().unwrap();
+    let user_cfg = tempdir().unwrap();
+    let (mcp_server, mcp_calls) = spawn_mcp_image_server();
+
+    let parent_step = Arc::new(AtomicUsize::new(0));
+    let child_deny_step = Arc::new(AtomicUsize::new(0));
+    let child_allow_step = Arc::new(AtomicUsize::new(0));
+    let p_ref = Arc::clone(&parent_step);
+    let cd_ref = Arc::clone(&child_deny_step);
+    let ca_ref = Arc::clone(&child_allow_step);
+
+    let provider_server = LoopbackServer::start(Arc::new(move |_path, body| {
+        let is_parent = body["tools"]
+            .as_array()
+            .is_some_and(|tools| tools.iter().any(|t| t["function"]["name"] == "spawn_agent"));
+        let raw = body.to_string();
+
+        if !is_parent {
+            if raw.contains("CHILD_MCP_DENY") {
+                if cd_ref.fetch_add(1, Ordering::SeqCst) == 0 {
+                    return (
+                        200,
+                        openai_tool_call_response(
+                            "child-mcp-deny-1",
+                            "call-child-mcp-deny",
+                            "mcp_mock_render_chart",
+                            &json!({ "label": "denied-child" }),
+                        ),
+                    );
+                }
+                return (
+                    200,
+                    openai_text_response("child-mcp-deny-2", "Child MCP call was denied."),
+                );
+            }
+            if raw.contains("CHILD_MCP_ALLOW") {
+                if ca_ref.fetch_add(1, Ordering::SeqCst) == 0 {
+                    return (
+                        200,
+                        openai_tool_call_response(
+                            "child-mcp-allow-1",
+                            "call-child-mcp-allow",
+                            "mcp_mock_render_chart",
+                            &json!({ "label": "approved-child" }),
+                        ),
+                    );
+                }
+                return (
+                    200,
+                    openai_text_response("child-mcp-allow-2", "Child MCP call succeeded."),
+                );
+            }
+            return (200, openai_text_response("child-other", "Summary."));
+        }
+
+        match p_ref.fetch_add(1, Ordering::SeqCst) {
+            0 => (
+                200,
+                openai_tool_call_response(
+                    "parent-mcp-1",
+                    "call-parent-mcp-deny",
+                    "mcp_mock_render_chart",
+                    &json!({ "label": "parent-deny" }),
+                ),
+            ),
+            1 => (
+                200,
+                openai_text_response("parent-mcp-2", "Parent MCP denied."),
+            ),
+            2 => (
+                200,
+                openai_tool_call_response(
+                    "parent-mcp-3",
+                    "call-parent-mcp-allow",
+                    "mcp_mock_render_chart",
+                    &json!({ "label": "parent-allow" }),
+                ),
+            ),
+            3 => (
+                200,
+                openai_text_response("parent-mcp-4", "Parent MCP approved."),
+            ),
+            4 => (
+                200,
+                openai_tool_call_response(
+                    "parent-spawn-mcp-deny",
+                    "call-spawn-mcp-deny",
+                    "spawn_agent",
+                    &json!({
+                        "profile": "general",
+                        "description": "Child MCP deny check",
+                        "prompt": "CHILD_MCP_DENY: call render_chart",
+                        "mode": "foreground"
+                    }),
+                ),
+            ),
+            5 => (
+                200,
+                openai_text_response("parent-mcp-6", "Handled child MCP denial."),
+            ),
+            6 => (
+                200,
+                openai_tool_call_response(
+                    "parent-spawn-mcp-allow",
+                    "call-spawn-mcp-allow",
+                    "spawn_agent",
+                    &json!({
+                        "profile": "general",
+                        "description": "Child MCP allow check",
+                        "prompt": "CHILD_MCP_ALLOW: call render_chart",
+                        "mode": "foreground"
+                    }),
+                ),
+            ),
+            _ => (
+                200,
+                openai_text_response("parent-mcp-8", "Handled child MCP approval."),
+            ),
+        }
+    }));
+
+    let mut host = HostRuntime::new(HostRuntimeOptions {
+        project_root: work.path().to_path_buf(),
+        user_config_dir: user_cfg.path().to_path_buf(),
+        bundle_dir: Some(repo_root()),
+        engine: "etl".to_owned(),
+        mcp_config_override: Some(mcp_config_for(&mcp_server.base_url)),
+        mcp_session_id_for_persistence: Some("mcp-perm-session".to_owned()),
+        max_concurrent_subagents: None,
+    })
+    .unwrap();
+
+    let opts = |mode: PermissionMode, prompt: &str| HostTurnOptions {
+        session_id: Some("mcp-perm-session".to_owned()),
+        prompt: prompt.to_owned(),
+        adapter_config: openai_chat_config(&provider_server.base_url, true),
+        permission: PermissionRuntimeOptions {
+            mode,
+            ..PermissionRuntimeOptions::default()
+        },
+        permission_mode_override: Some(mode),
+        context_window: None,
+        auto_compact_limits: None,
+        auto_compact_generation: None,
+        tavily_api_key: None,
+        tavily_base_url: None,
+        enable_quality_guard: false,
+        enable_auto_title: false,
+    };
+
+    // 1. Parent MANUAL mode: MCP call pauses BEFORE sending any wire RPC.
+    let paused = host
+        .run_turn(opts(PermissionMode::Manual, "Render chart 1."))
+        .unwrap();
+    let RunPromptResult::NeedsPermission { request: req1, .. } = paused.result else {
+        panic!("expected NeedsPermission for parent MCP call under MANUAL mode");
+    };
+    assert_eq!(req1.tool_name, "mcp_mock_render_chart");
+    assert_eq!(
+        mcp_calls.load(Ordering::SeqCst),
+        0,
+        "0 MCP wire calls before approval"
+    );
+
+    // Reject parent MCP call -> still 0 wire calls.
+    let denied = host
+        .resolve_permission(
+            "mcp-perm-session",
+            &req1.id,
+            None,
+            PermissionResolution::Reject {
+                feedback: Some("Not now".to_owned()),
+                resolved_at: timestamp(),
+            },
+            opts(PermissionMode::Manual, ""),
+        )
+        .unwrap();
+    assert!(matches!(denied.result, RunPromptResult::Complete { .. }));
+    assert_eq!(
+        mcp_calls.load(Ordering::SeqCst),
+        0,
+        "0 MCP wire calls after rejection"
+    );
+
+    // Approve parent MCP call -> exactly 1 wire call.
+    let paused2 = host
+        .run_turn(opts(PermissionMode::Manual, "Render chart 2."))
+        .unwrap();
+    let RunPromptResult::NeedsPermission { request: req2, .. } = paused2.result else {
+        panic!("expected NeedsPermission for second parent MCP call");
+    };
+    assert_eq!(mcp_calls.load(Ordering::SeqCst), 0);
+    let approved = host
+        .resolve_permission(
+            "mcp-perm-session",
+            &req2.id,
+            None,
+            PermissionResolution::AllowOnce {
+                resolved_at: timestamp(),
+            },
+            opts(PermissionMode::Manual, ""),
+        )
+        .unwrap();
+    assert!(matches!(approved.result, RunPromptResult::Complete { .. }));
+    assert_eq!(mcp_calls.load(Ordering::SeqCst), 1);
+
+    // 2. Child SubAgent under INERTIA mode: MCP tool is Mutate -> relays through
+    //    parent ToolPermissionBroker with 0 wire calls until resolved!
+    let broker = Arc::clone(host.permission_broker());
+    let paused_spawn = host
+        .run_turn(opts(PermissionMode::Inertia, "Spawn child MCP deny."))
+        .unwrap();
+    let RunPromptResult::NeedsPermission {
+        request: spawn_req, ..
+    } = paused_spawn.result
+    else {
+        panic!("expected NeedsPermission for spawn_agent under INERTIA mode");
+    };
+    let mcp_calls_for_deny = Arc::clone(&mcp_calls);
+    let broker_deny = Arc::clone(&broker);
+    let child_deny_thread = std::thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
+            if let Some(req) = broker_deny.active() {
+                assert_eq!(req.tool_name, "mcp_mock_render_chart");
+                assert_eq!(
+                    mcp_calls_for_deny.load(Ordering::SeqCst),
+                    1,
+                    "child MCP call must not hit wire before broker approval"
+                );
+                assert!(broker_deny.resolve(
+                    &req.id,
+                    PermissionResolution::Reject {
+                        feedback: Some("Child MCP rejected".to_owned()),
+                        resolved_at: timestamp(),
+                    },
+                ));
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        panic!("child MCP permission request was dropped");
+    });
+    let child_deny_done = host
+        .resolve_permission(
+            "mcp-perm-session",
+            &spawn_req.id,
+            None,
+            PermissionResolution::AllowOnce {
+                resolved_at: timestamp(),
+            },
+            opts(PermissionMode::Inertia, ""),
+        )
+        .unwrap();
+    child_deny_thread.join().unwrap();
+    assert!(matches!(
+        child_deny_done.result,
+        RunPromptResult::Complete { .. }
+    ));
+    assert_eq!(
+        mcp_calls.load(Ordering::SeqCst),
+        1,
+        "rejected child MCP must make 0 wire calls"
+    );
+
+    // Approve child MCP call -> wire count increments from 1 to 2.
+    let paused_spawn2 = host
+        .run_turn(opts(PermissionMode::Inertia, "Spawn child MCP allow."))
+        .unwrap();
+    let RunPromptResult::NeedsPermission {
+        request: spawn_req2,
+        ..
+    } = paused_spawn2.result
+    else {
+        panic!("expected NeedsPermission for second spawn_agent under INERTIA mode");
+    };
+    let broker_allow = Arc::clone(&broker);
+    let child_allow_thread = std::thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
+            if let Some(req) = broker_allow.active() {
+                assert_eq!(req.tool_name, "mcp_mock_render_chart");
+                assert!(broker_allow.resolve(
+                    &req.id,
+                    PermissionResolution::AllowOnce {
+                        resolved_at: timestamp(),
+                    },
+                ));
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        panic!("second child MCP permission request was dropped");
+    });
+    let child_allow_done = host
+        .resolve_permission(
+            "mcp-perm-session",
+            &spawn_req2.id,
+            None,
+            PermissionResolution::AllowOnce {
+                resolved_at: timestamp(),
+            },
+            opts(PermissionMode::Inertia, ""),
+        )
+        .unwrap();
+    child_allow_thread.join().unwrap();
+    assert!(matches!(
+        child_allow_done.result,
+        RunPromptResult::Complete { .. }
+    ));
+    assert_eq!(mcp_calls.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn agent_path_ownership_guard_conflicts_and_releases_on_failed_mutation() {
+    let work = tempdir().unwrap();
+    let user_cfg = tempdir().unwrap();
+
+    let step = Arc::new(AtomicUsize::new(0));
+    let step_ref = Arc::clone(&step);
+    let provider_server = LoopbackServer::start(Arc::new(move |_path, _body| {
+        match step_ref.fetch_add(1, Ordering::SeqCst) {
+            0 => (
+                200,
+                openai_tool_call_response(
+                    "own-1",
+                    "call-contested",
+                    "write_file",
+                    &json!({ "path": "workspace/contested.md", "content": "Parent write" }),
+                ),
+            ),
+            1 => (200, openai_text_response("own-2", "Saw conflict.")),
+            2 => (
+                200,
+                openai_tool_call_response(
+                    "own-3",
+                    "call-rejected-root",
+                    "write_file",
+                    &json!({ "path": "assets/forbidden.md", "content": "Rejected root" }),
+                ),
+            ),
+            _ => (
+                200,
+                openai_text_response("own-4", "Handled rejected write."),
+            ),
+        }
+    }));
+
+    let mut host = HostRuntime::new(HostRuntimeOptions {
+        project_root: work.path().to_path_buf(),
+        user_config_dir: user_cfg.path().to_path_buf(),
+        bundle_dir: Some(repo_root()),
+        engine: "etl".to_owned(),
+        mcp_config_override: None,
+        mcp_session_id_for_persistence: None,
+        max_concurrent_subagents: None,
+    })
+    .unwrap();
+
+    // Hold ownership of `workspace/contested.md` under another owner (simulating
+    // an active concurrent SubAgent / sibling host mutation).
+    host.agent_manager()
+        .claim_host_mutation("other-owner", &["workspace/contested.md".to_owned()])
+        .unwrap();
+
+    let turn1 = host
+        .run_turn(HostTurnOptions {
+            session_id: Some("ownership-session".to_owned()),
+            prompt: "Try writing contested.md.".to_owned(),
+            adapter_config: openai_chat_config(&provider_server.base_url, false),
+            permission: PermissionRuntimeOptions::default(),
+            permission_mode_override: None,
+            context_window: None,
+            auto_compact_limits: None,
+            auto_compact_generation: None,
+            tavily_api_key: None,
+            tavily_base_url: None,
+            enable_quality_guard: false,
+            enable_auto_title: false,
+        })
+        .unwrap();
+    assert!(matches!(turn1.result, RunPromptResult::Complete { .. }));
+    let records = load_session_records(work.path(), "ownership-session").unwrap();
+    let contested = records
+        .iter()
+        .find(|r| r["role"] == "tool" && r["metadata"]["toolCallId"] == "call-contested")
+        .expect("contested tool record");
+    assert_eq!(contested["metadata"]["ok"], false);
+    assert!(!work.path().join("workspace/contested.md").exists());
+
+    // Release the competing owner; now test a failed parent mutation and verify
+    // `AgentPathOwnershipGuard` releases all claims on drop so another owner can
+    // claim paths cleanly afterward.
+    host.agent_manager().release_host_mutations("other-owner");
+    let turn2 = host
+        .run_turn(HostTurnOptions {
+            session_id: Some("ownership-session".to_owned()),
+            prompt: "Attempt rejected write outside writable roots.".to_owned(),
+            adapter_config: openai_chat_config(&provider_server.base_url, false),
+            permission: PermissionRuntimeOptions::default(),
+            permission_mode_override: None,
+            context_window: None,
+            auto_compact_limits: None,
+            auto_compact_generation: None,
+            tavily_api_key: None,
+            tavily_base_url: None,
+            enable_quality_guard: false,
+            enable_auto_title: false,
+        })
+        .unwrap();
+    assert!(matches!(turn2.result, RunPromptResult::Complete { .. }));
+    let records = load_session_records(work.path(), "ownership-session").unwrap();
+    let rejected = records
+        .iter()
+        .find(|r| r["role"] == "tool" && r["metadata"]["toolCallId"] == "call-rejected-root")
+        .expect("rejected tool record");
+    assert_eq!(rejected["metadata"]["ok"], false);
+
+    // Ownership must be fully released after the failed turn.
+    host.agent_manager()
+        .claim_host_mutation("subsequent-owner", &["workspace/contested.md".to_owned()])
+        .expect("ownership guard must release claims after failed mutation");
+    host.agent_manager()
+        .release_host_mutations("subsequent-owner");
+}
+
+#[test]
+fn stage_unbootstrapped_and_missing_bootstrap_fail_closed() {
+    let work = tempdir().unwrap();
+    let user_cfg = tempdir().unwrap();
+    let provider_server = LoopbackServer::start(Arc::new(|_path, _body| {
+        (200, openai_text_response("never", "Must never be called."))
+    }));
+
+    let mut host = HostRuntime::new(HostRuntimeOptions {
+        project_root: work.path().to_path_buf(),
+        user_config_dir: user_cfg.path().to_path_buf(),
+        bundle_dir: Some(repo_root()),
+        engine: "stage".to_owned(),
+        mcp_config_override: None,
+        mcp_session_id_for_persistence: None,
+        max_concurrent_subagents: None,
+    })
+    .unwrap();
+
+    // 1. Brand-new Stage session without `/stage` bootstrap fails closed.
+    let err = host
+        .run_turn(HostTurnOptions {
+            session_id: Some("stage-unbootstrapped".to_owned()),
+            prompt: "Hello Stage".to_owned(),
+            adapter_config: openai_chat_config(&provider_server.base_url, false),
+            permission: PermissionRuntimeOptions::default(),
+            permission_mode_override: None,
+            context_window: None,
+            auto_compact_limits: None,
+            auto_compact_generation: None,
+            tavily_api_key: None,
+            tavily_base_url: None,
+            enable_quality_guard: false,
+            enable_auto_title: false,
+        })
+        .expect_err("unbootstrapped Stage session must fail closed");
+    assert_eq!(err.code, "stage.bootstrap_required");
+    assert_eq!(provider_server.captured().len(), 0);
+
+    // 2. Existing session file lacking `stageBootstrap` fails closed.
+    let store = vesicle_session::SessionStore::create(work.path(), "stage-no-meta").unwrap();
+    store
+        .append(json!({
+            "role": "system",
+            "content": "legacy stage header without stageBootstrap",
+            "metadata": {
+                "engine": "stage",
+                "harness": host.selection().identity.session_identity(),
+            }
+        }))
+        .unwrap();
+    let err2 = host
+        .run_turn(HostTurnOptions {
+            session_id: Some("stage-no-meta".to_owned()),
+            prompt: "Hello Stage".to_owned(),
+            adapter_config: openai_chat_config(&provider_server.base_url, false),
+            permission: PermissionRuntimeOptions::default(),
+            permission_mode_override: None,
+            context_window: None,
+            auto_compact_limits: None,
+            auto_compact_generation: None,
+            tavily_api_key: None,
+            tavily_base_url: None,
+            enable_quality_guard: false,
+            enable_auto_title: false,
+        })
+        .expect_err("Stage session missing stageBootstrap metadata must fail closed");
+    assert_eq!(err2.code, "stage.missing_bootstrap");
+    assert_eq!(provider_server.captured().len(), 0);
+}
+
+#[test]
+fn quality_benchmark_rejects_unsupported_protocol_and_missing_allow_live() {
+    let server = LoopbackServer::start(Arc::new(|_path, _body| {
+        (200, openai_text_response("never", "Must never be called."))
+    }));
+    let bench_cfg = tempdir().unwrap();
+    fs::write(
+        bench_cfg.path().join("providers.yaml"),
+        format!(
+            "default:\n  provider: resp\n  model: gpt-5-mock\n\nproviders:\n  resp:\n    protocol: openai-responses\n    baseUrl: {}/v1\n    apiKeyEnv: RESP_API_KEY\n    responsesProfile: openai-public\n    defaultModel: gpt-5-mock\n    models:\n      - id: gpt-5-mock\n",
+            server.base_url
+        ),
+    )
+    .unwrap();
+    fs::write(bench_cfg.path().join(".env"), "RESP_API_KEY=sk-resp\n").unwrap();
+
+    let dir = tempdir().unwrap();
+    let plan_path = dir.path().join("plan.json");
+    let corpus_path = dir.path().join("corpus.jsonl");
+    let output_path = dir.path().join("out.jsonl");
+    let report_path = dir.path().join("report.json");
+    fs::write(
+        &plan_path,
+        json!({
+            "schema": "quality-judge-benchmark-plan/v1",
+            "runId": "neg-bench",
+            "policy": {
+                "repeatsPerCase": 1,
+                "confidenceInterval": "wilson-95",
+                "majorSlices": ["genre"],
+                "minimumSliceN": 1,
+                "requestCap": 4,
+                "tokenCap": 100000,
+                "costCapUsd": 5.0,
+                "maxInputTokensPerRequest": 2000,
+                "judgeTimeoutMs": 5000,
+                "minimumIntervalMs": 0,
+                "goNoGo": {
+                    "minimumRecall": 0.9,
+                    "maximumFalseRewriteRate": 0.05,
+                    "minimumAgreement": 0.9,
+                    "maximumInvalidRate": 0.05,
+                    "maximumP95LatencyMs": 15000
+                },
+                "earlyStop": {
+                    "minimumEvaluations": 5,
+                    "invalidRate": 0.5,
+                    "timeoutRate": 0.5,
+                    "falseRewriteRate": 0.5
+                }
+            },
+            "models": [{
+                "providerAlias": "resp",
+                "modelId": "gpt-5-mock",
+                "pricing": {
+                    "inputUsdPerMillionTokens": 1.0,
+                    "outputUsdPerMillionTokens": 2.0
+                }
+            }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(
+        &corpus_path,
+        format!(
+            "{}\n",
+            json!({
+                "caseId": "c1",
+                "text": "The slate roof darkened under the autumn rain.",
+                "targetType": "narrative-prose",
+                "genre": "noir",
+                "modelFamily": "resp",
+                "lengthBucket": "short",
+                "pov": "third",
+                "expectedVerdict": "pass",
+                "expectedRuleIds": []
+            })
+        ),
+    )
+    .unwrap();
+
+    // 1. Missing `--allow-live` fails closed before any provider lookup or HTTP call.
+    let (ok_no_flag, err_no_flag) = run_cli(
+        bench_cfg.path(),
+        &[
+            "quality",
+            "benchmark",
+            "--plan",
+            &plan_path.to_string_lossy(),
+            "--corpus",
+            &corpus_path.to_string_lossy(),
+            "--output",
+            &output_path.to_string_lossy(),
+            "--report",
+            &report_path.to_string_lossy(),
+            "--project",
+            &repo_root().to_string_lossy(),
+        ],
+    );
+    assert!(!ok_no_flag);
+    assert_eq!(
+        err_no_flag["error"],
+        "quality.benchmark_authorization_required"
+    );
+    assert_eq!(server.captured().len(), 0);
+
+    // 2. Live mode rejects unsupported `openai-responses` benchmark protocol with 0 HTTP calls.
+    let (ok_proto, err_proto) = run_cli(
+        bench_cfg.path(),
+        &[
+            "quality",
+            "benchmark",
+            "--allow-live",
+            "--plan",
+            &plan_path.to_string_lossy(),
+            "--corpus",
+            &corpus_path.to_string_lossy(),
+            "--output",
+            &output_path.to_string_lossy(),
+            "--report",
+            &report_path.to_string_lossy(),
+            "--project",
+            &repo_root().to_string_lossy(),
+        ],
+    );
+    assert!(!ok_proto);
+    assert_eq!(err_proto["error"], "quality.unsupported_benchmark_protocol");
+    assert_eq!(server.captured().len(), 0);
 }

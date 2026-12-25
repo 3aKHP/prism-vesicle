@@ -19,7 +19,8 @@ use vesicle_process::delivery::{
     track_background_process_completion,
 };
 use vesicle_session::{
-    HeadWriter, SessionError, SessionStore, SnapshotOptions, load_session_snapshot,
+    HeadWriter, SessionError, SessionStore, SnapshotOptions, load_session_records,
+    load_session_snapshot,
 };
 use vesicle_tools::{
     PreMutationHook, ToolExecutionResult, guarded_fs::Directory, roots::ensure_writable_roots,
@@ -49,6 +50,7 @@ pub(crate) struct Turn {
     pub head: Option<String>,
     pub round: Option<ExecutionRound>,
     pub checkpoint: Option<FileCheckpointManager>,
+    pub checkpoint_message_id: Option<String>,
     pub permission: PermissionRuntimeOptions,
     pub tools: Vec<ToolDefinition>,
     pub system: crate::turn_prompt::TurnSystem,
@@ -177,11 +179,24 @@ impl AgentLoop<'_> {
         turn.round = Some(ExecutionRound::fresh(None)?);
         if turn.head.is_none() {
             turn.append_record(self.header(&turn))?;
+        } else if snapshot["skillCatalogSnapshot"].is_null()
+            && let Some(skills) = &self.options.skill_catalog_snapshot
+        {
+            turn.append_record(json!({
+                "role": "system",
+                "content": "Skill catalog frozen for this session.",
+                "metadata": {
+                    "kind": "skill-catalog",
+                    "skills": skills,
+                },
+            }))?;
         }
         let user = turn.append("user", input, self.model_metadata())?;
         self.prompt_cache.0.remove(&id);
         let result = (|| {
-            turn.checkpoint = self.checkpoint(&turn.id, uuid(&user))?;
+            let user_id = uuid(&user).to_owned();
+            turn.checkpoint = self.checkpoint(&turn.id, &user_id)?;
+            turn.checkpoint_message_id = turn.checkpoint.as_ref().map(|_| user_id);
             turn.initialize_checkpoint(root)?;
             self.run_loop(&mut turn)
         })();
@@ -246,6 +261,7 @@ impl AgentLoop<'_> {
             head: snapshot["headUuid"].as_str().map(str::to_owned),
             round: ExecutionRound::recover(history),
             checkpoint: None,
+            checkpoint_message_id: None,
             permission,
             tools,
             system,
@@ -712,33 +728,63 @@ impl AgentLoop<'_> {
             }
             return Ok(self.emit_tool_result(call, result, event));
         }
-        let _lock = turn
-            .checkpoint
-            .as_ref()
-            .map(|_| lock_file_history(self.options.root))
-            .transpose()?;
-        let process = process_started(turn, &prepared, &metadata);
-        let result = turn.with_locked_head(|turn, writer| {
-            if let Some(process) = process {
-                if let Some(checkpoint) = &turn.checkpoint {
-                    checkpoint.mark_tainted_locked(writer)?;
-                }
-                writer.append(process)?;
-            }
-            let mut hook = turn
+        let parent_system = turn.system.blocks.join("\n\n");
+        let result = if self.executor.is_filesystem_tool(&call.name) {
+            let _lock = turn
                 .checkpoint
                 .as_ref()
-                .map(|checkpoint| LockedCheckpoint { checkpoint, writer });
+                .map(|_| lock_file_history(self.options.root))
+                .transpose()?;
+            turn.with_locked_head(|turn, writer| {
+                let mut hook = turn
+                    .checkpoint
+                    .as_ref()
+                    .map(|checkpoint| LockedCheckpoint { checkpoint, writer });
+                let context = ToolExecutionContext {
+                    root: self.options.root,
+                    session_id: &turn.id,
+                    engine: self.options.engine,
+                    parent_system_prompt: &parent_system,
+                    checkpoint_message_id: turn.checkpoint_message_id.as_deref(),
+                    shell_interpreter: &turn.permission.shell_interpreter,
+                    shell_plan: prepared.shell_plan.as_ref(),
+                    before_mutation: hook.as_mut().map(|hook| hook as &mut dyn PreMutationHook),
+                };
+                Ok(self.executor.execute(call, context))
+            })?
+        } else {
+            if let Some(process) = process_started(turn, &prepared, &metadata) {
+                let _lock = turn
+                    .checkpoint
+                    .as_ref()
+                    .map(|_| lock_file_history(self.options.root))
+                    .transpose()?;
+                turn.with_locked_head(|turn, writer| {
+                    if let Some(checkpoint) = &turn.checkpoint {
+                        checkpoint.mark_tainted_locked(writer)?;
+                    }
+                    writer.append(process)?;
+                    Ok(())
+                })?;
+            }
             let context = ToolExecutionContext {
                 root: self.options.root,
                 session_id: &turn.id,
                 engine: self.options.engine,
+                parent_system_prompt: &parent_system,
+                checkpoint_message_id: turn.checkpoint_message_id.as_deref(),
                 shell_interpreter: &turn.permission.shell_interpreter,
                 shell_plan: prepared.shell_plan.as_ref(),
-                before_mutation: hook.as_mut().map(|hook| hook as &mut dyn PreMutationHook),
+                before_mutation: None,
             };
-            Ok(self.executor.execute(call, context))
-        })?;
+            let outcome = self.executor.execute(call, context);
+            if call.name == "spawn_agent"
+                && let Some(msg_id) = turn.checkpoint_message_id.clone()
+            {
+                sync_child_checkpoint_head(self.options.root, turn, &msg_id)?;
+            }
+            outcome
+        };
         self.record_tool(turn, call, result, metadata)
     }
 
@@ -1130,6 +1176,49 @@ pub(crate) fn omit_nulls(metadata: &mut Value) {
     if let Some(fields) = metadata.as_object_mut() {
         fields.retain(|_, value| !value.is_null());
     }
+}
+
+/// Advance `turn.head` after `spawn_agent` ONLY when the sole records appended
+/// while the child ran are parent `file-history-snapshot` entries for this
+/// turn's active checkpoint. Any other concurrent append leaves `turn.head`
+/// stale so `append_if_head` still fails closed.
+fn sync_child_checkpoint_head(root: &Path, turn: &mut Turn, message_id: &str) -> LoopResult<()> {
+    let Some(expected) = turn.head.as_deref() else {
+        return Ok(());
+    };
+    let Some(disk_head) = turn.store.head_uuid()? else {
+        return Ok(());
+    };
+    if disk_head == expected {
+        return Ok(());
+    }
+    let all = load_session_records(root, &turn.id)?;
+    let by_uuid: HashMap<&str, &Value> = all
+        .iter()
+        .filter_map(|record| Some((record["uuid"].as_str()?, record)))
+        .collect();
+    let mut cursor = disk_head.as_str();
+    let mut saw_any = false;
+    while cursor != expected {
+        let Some(record) = by_uuid.get(cursor) else {
+            return Ok(());
+        };
+        let is_turn_checkpoint = record["role"] == "system"
+            && record["metadata"]["kind"] == "file-history-snapshot"
+            && record["metadata"]["snapshot"]["messageId"] == message_id;
+        if !is_turn_checkpoint {
+            return Ok(());
+        }
+        saw_any = true;
+        let Some(parent) = record["parentUuid"].as_str() else {
+            return Ok(());
+        };
+        cursor = parent;
+    }
+    if saw_any {
+        turn.head = Some(disk_head);
+    }
+    Ok(())
 }
 
 pub(crate) fn records(snapshot: &Value) -> &[Value] {

@@ -45,6 +45,8 @@ pub struct ToolExecutionContext<'a> {
     pub root: &'a Path,
     pub session_id: &'a str,
     pub engine: &'a str,
+    pub parent_system_prompt: &'a str,
+    pub checkpoint_message_id: Option<&'a str>,
     pub shell_interpreter: &'a str,
     pub shell_plan: Option<&'a ProcessExecutionPlan>,
     pub before_mutation: Option<&'a mut dyn PreMutationHook>,
@@ -75,6 +77,12 @@ pub struct GuardedFsToolExecutor<'a> {
 impl<'a> GuardedFsToolExecutor<'a> {
     pub(crate) fn assets(&self) -> &AssetStack<'_> {
         self.assets
+    }
+
+    pub(crate) fn is_filesystem_tool(&self, name: &str) -> bool {
+        self.definitions
+            .iter()
+            .any(|definition| definition.name() == name)
     }
 
     pub fn new(assets: &'a AssetStack<'a>, extra: Option<&'a mut dyn ToolExecutor>) -> Self {

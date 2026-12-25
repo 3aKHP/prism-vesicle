@@ -6,6 +6,7 @@ use std::{
     io::Write,
     path::{Component, Path, PathBuf},
     process::Command,
+    time::Duration,
 };
 
 use serde_json::{Value, json};
@@ -14,7 +15,7 @@ use vesicle_agent_loop::provider::{ProviderAdapter, VesicleRequest, VesicleRespo
 use vesicle_config::{Dotenv, ProviderRegistry, user_directory};
 use vesicle_harness::{QualityMode, bundled_root, load_selection};
 use vesicle_providers::{
-    CoreProviderAdapter, ProviderAdapterConfig, create_core_provider_adapter,
+    CoreProviderAdapter, ProviderAdapterConfig, ReasoningTier, create_core_provider_adapter,
     load_provider_proxy_policy_from_dotenv,
 };
 use vesicle_quality::{
@@ -293,7 +294,11 @@ fn run_benchmark(args: &[OsString]) -> Result<Value, SessionError> {
         })
         .map_err(|e| err(e.code, e.message))?
     } else {
-        let mut live = build_live_benchmark_adapters(&plan.models, &project_dir)?;
+        let mut live = build_live_benchmark_adapters(
+            &plan.models,
+            &project_dir,
+            plan.policy.judge_timeout_ms,
+        )?;
         let models: Vec<QualityBenchmarkModel<'_>> = plan
             .models
             .iter()
@@ -337,9 +342,22 @@ struct LiveBenchmarkAdapter {
     reasoning_tier_supported: Option<bool>,
 }
 
+fn benchmark_protocol_name(protocol: &str) -> Result<&'static str, SessionError> {
+    match protocol {
+        "openai-chat-compatible" => Ok("openai-chat-completions"),
+        "anthropic-messages" => Ok("anthropic-messages"),
+        "gemini-generate-content" => Ok("gemini-generate-content"),
+        _ => Err(err(
+            "quality.unsupported_benchmark_protocol",
+            format!("Unsupported benchmark provider protocol {protocol}."),
+        )),
+    }
+}
+
 fn build_live_benchmark_adapters(
     plan_models: &[vesicle_quality::QualityBenchmarkPlanModel],
     project_dir: &Path,
+    judge_timeout_ms: u32,
 ) -> Result<Vec<LiveBenchmarkAdapter>, SessionError> {
     let registry = ProviderRegistry::load().map_err(|e| err(e.code, e.code))?;
     let environment = Dotenv::load().map_err(|e| err(e.code, e.code))?;
@@ -351,6 +369,7 @@ fn build_live_benchmark_adapters(
         let selected = registry
             .select(Some(&entry.provider_alias), Some(&entry.model_id))
             .map_err(|e| err(e.code, e.code))?;
+        let protocol = benchmark_protocol_name(&selected.profile.protocol)?.to_owned();
         let api_key = selected
             .credential(&environment)
             .ok_or_else(|| {
@@ -360,11 +379,6 @@ fn build_live_benchmark_adapters(
                 )
             })?
             .into_owned();
-        let mut config = ProviderAdapterConfig::from_registry(&selected, api_key)
-            .map_err(|msg| err("quality.provider_config_invalid", msg))?;
-        config.proxy_policy = Some(proxy_policy.clone());
-        config.project_root = Some(project_dir.to_path_buf());
-        config.streaming = false;
         let temperature_supported = selected.model.capabilities.get("temperature").copied();
         let reasoning_tier_supported = selected
             .model
@@ -372,7 +386,15 @@ fn build_live_benchmark_adapters(
             .get("reasoningEffort")
             .or_else(|| selected.model.capabilities.get("reasoningTier"))
             .copied();
-        let protocol = selected.profile.protocol.clone();
+        let mut config = ProviderAdapterConfig::from_registry(&selected, api_key)
+            .map_err(|msg| err("quality.provider_config_invalid", msg))?;
+        config.proxy_policy = Some(proxy_policy.clone());
+        config.project_root = Some(project_dir.to_path_buf());
+        config.streaming = false;
+        config.default_web_search = false;
+        config.default_reasoning_tier =
+            (reasoning_tier_supported == Some(true)).then_some(ReasoningTier::Off);
+        config.request_timeout = Duration::from_millis(u64::from(judge_timeout_ms));
         let provider = create_core_provider_adapter(config)
             .map_err(|e| err("quality.provider_init_failed", e.to_string()))?;
         adapters.push(LiveBenchmarkAdapter {
