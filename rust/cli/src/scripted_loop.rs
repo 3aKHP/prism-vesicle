@@ -152,6 +152,9 @@ impl ToolExecutor for ScriptedShell {
                 file_event: None,
                 process_event: None,
                 web_event: None,
+                mcp_event: None,
+                skill_event: None,
+                agent_event: None,
                 images: None,
             },
             None => {
@@ -309,6 +312,7 @@ pub(super) fn run(args: &[OsString], events: &mut Vec<AgentLoopEvent>) -> LoopRe
             native_hook: None,
         },
         cancellation: Cancellation::default(),
+        skill_reattach: None,
     });
     let catalog = crate::prompt::catalog::resolve(engine, &assets, root, config, &bundle, None)
         .restore(&snapshot["skillCatalogSnapshot"]);

@@ -341,6 +341,9 @@ fn result_with_event(ok: bool, result: String, event: Value) -> ToolExecutionRes
         file_event: None,
         process_event: Some(event),
         web_event: None,
+        mcp_event: None,
+        skill_event: None,
+        agent_event: None,
         images: None,
     }
 }

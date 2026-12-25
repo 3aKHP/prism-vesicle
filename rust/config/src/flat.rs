@@ -197,6 +197,38 @@ pub(super) fn settings(source: &str) -> Result<String, ConfigError> {
     Ok(format!("{prefix}sessionTitle={title}"))
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ProjectPreferences {
+    pub mcp_output_persistence: bool,
+    pub mcp_output_auto_truncate: bool,
+}
+
+pub fn project_preferences_at(project_root: &Path) -> Result<ProjectPreferences, ConfigError> {
+    let Some(source) = crate::project_preferences::read_preferences_in(project_root)? else {
+        return Ok(ProjectPreferences::default());
+    };
+    let fields = read_fields(&source, true, true)?;
+    known(
+        &fields,
+        &[
+            "version",
+            "theme",
+            "mcpOutputPersistence",
+            "mcpOutputAutoTruncate",
+        ],
+    )?;
+    version(&fields, &["1"], false)?;
+    let parse_bool = |key: &str| match get(&fields, key) {
+        None | Some("false") => Ok(false),
+        Some("true") => Ok(true),
+        _ => Err(ConfigError::from("config.invalid_preference_boolean")),
+    };
+    Ok(ProjectPreferences {
+        mcp_output_persistence: parse_bool("mcpOutputPersistence")?,
+        mcp_output_auto_truncate: parse_bool("mcpOutputAutoTruncate")?,
+    })
+}
+
 pub(super) fn preferences(source: &str) -> Result<String, ConfigError> {
     let fields = read_fields(source, true, true)?;
     known(

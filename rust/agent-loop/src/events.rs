@@ -95,13 +95,21 @@ pub enum AgentLoopEvent {
         ok: bool,
         content: String,
         #[serde(skip_serializing_if = "Option::is_none")]
-        file_event: Option<Value>,
+        file_event: Option<Box<Value>>,
         #[serde(skip_serializing_if = "Option::is_none")]
-        process_event: Option<Value>,
+        process_event: Option<Box<Value>>,
         #[serde(skip_serializing_if = "Option::is_none")]
-        web_event: Option<Value>,
+        web_event: Option<Box<Value>>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        mcp_event: Option<Box<Value>>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        skill_event: Option<Box<Value>>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        agent_event: Option<Box<Value>>,
         #[serde(skip_serializing_if = "Option::is_none")]
         instruction_event: Option<Box<vesicle_instructions::InstructionToolEvent>>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        images: Option<Vec<Value>>,
     },
     PermissionPending {
         request: Box<PermissionRequest>,

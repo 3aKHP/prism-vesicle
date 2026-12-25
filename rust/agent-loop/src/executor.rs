@@ -7,14 +7,46 @@ use vesicle_process::{
     runtime::ProcessCancellation,
     tools::{ShellExecOptions, execute_shell_exec, execute_shell_output, execute_shell_stop},
 };
-use vesicle_tools::{PreMutationHook, ToolExecutionResult};
+use vesicle_tools::{PreMutationHook, SkillMount, ToolExecutionResult};
 
 use crate::provider::{ToolCall, ToolDefinition};
+
+/// Optional host-level path-ownership guard (e.g. `AgentManager` host mutation
+/// claims) invoked around guarded filesystem mutations.
+pub trait HostMutationGuard {
+    fn claim(&self, paths: &[String]) -> Result<(), String>;
+    fn release(&self);
+}
+
+struct GuardedMutationHook<'a, 'b> {
+    guard: &'a dyn HostMutationGuard,
+    inner: Option<&'b mut dyn PreMutationHook>,
+}
+
+impl PreMutationHook for GuardedMutationHook<'_, '_> {
+    fn before_mutate(&mut self, paths: &[String]) -> Result<(), String> {
+        self.guard.claim(paths)?;
+        if let Some(inner) = self.inner.as_mut() {
+            inner.before_mutate(paths)?;
+        }
+        Ok(())
+    }
+}
+
+struct ReleaseOnDrop<'a>(&'a dyn HostMutationGuard);
+
+impl Drop for ReleaseOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0.release();
+    }
+}
 
 pub struct ToolExecutionContext<'a> {
     pub root: &'a Path,
     pub session_id: &'a str,
     pub engine: &'a str,
+    pub parent_system_prompt: &'a str,
+    pub checkpoint_message_id: Option<&'a str>,
     pub shell_interpreter: &'a str,
     pub shell_plan: Option<&'a ProcessExecutionPlan>,
     pub before_mutation: Option<&'a mut dyn PreMutationHook>,
@@ -37,6 +69,8 @@ pub trait ToolExecutor {
 pub struct GuardedFsToolExecutor<'a> {
     assets: &'a AssetStack<'a>,
     definitions: Vec<ToolDefinition>,
+    skill_mount: Option<&'a dyn SkillMount>,
+    mutation_guard: Option<&'a dyn HostMutationGuard>,
     extra: Option<&'a mut dyn ToolExecutor>,
 }
 
@@ -45,12 +79,30 @@ impl<'a> GuardedFsToolExecutor<'a> {
         self.assets
     }
 
+    pub(crate) fn is_filesystem_tool(&self, name: &str) -> bool {
+        self.definitions
+            .iter()
+            .any(|definition| definition.name() == name)
+    }
+
     pub fn new(assets: &'a AssetStack<'a>, extra: Option<&'a mut dyn ToolExecutor>) -> Self {
         Self {
             assets,
             definitions: filesystem_tool_definitions(),
+            skill_mount: None,
+            mutation_guard: None,
             extra,
         }
+    }
+
+    pub fn with_skill_mount(mut self, skill_mount: Option<&'a dyn SkillMount>) -> Self {
+        self.skill_mount = skill_mount;
+        self
+    }
+
+    pub fn with_mutation_guard(mut self, guard: Option<&'a dyn HostMutationGuard>) -> Self {
+        self.mutation_guard = guard;
+        self
     }
 }
 
@@ -71,9 +123,25 @@ impl ToolExecutor for GuardedFsToolExecutor<'_> {
             .iter()
             .any(|definition| definition.name() == call.name)
         {
-            return vesicle_tools::execute(
+            if let Some(guard) = self.mutation_guard {
+                let _release = ReleaseOnDrop(guard);
+                let mut hook = GuardedMutationHook {
+                    guard,
+                    inner: context.before_mutation,
+                };
+                return vesicle_tools::execute_with_skills(
+                    context.root,
+                    self.assets,
+                    self.skill_mount,
+                    &call.name,
+                    &call.arguments,
+                    Some(&mut hook),
+                );
+            }
+            return vesicle_tools::execute_with_skills(
                 context.root,
                 self.assets,
+                self.skill_mount,
                 &call.name,
                 &call.arguments,
                 context.before_mutation,

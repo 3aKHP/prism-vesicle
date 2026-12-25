@@ -155,6 +155,12 @@ pub fn record_child_tool_result(
     if let Some(ref file_event) = result.file_event {
         metadata.insert("fileEvent".into(), file_event.clone());
     }
+    if let Some(ref web_event) = result.web_event {
+        metadata.insert("webEvent".into(), web_event.clone());
+    }
+    if let Some(ref mcp_event) = result.mcp_event {
+        metadata.insert("mcpEvent".into(), mcp_event.clone());
+    }
     if let Some(ref images) = persisted_images {
         metadata.insert("images".into(), Value::Array(images.clone()));
     }
