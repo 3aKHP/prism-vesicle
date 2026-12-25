@@ -36,7 +36,6 @@ use vesicle_providers::{
         owner::responses_endpoint_fingerprint,
         websocket::{DEFAULT_WS_ROTATE_AFTER, SessionSocketOptions, responses_websocket_session},
     },
-    reset_responses_compact_variant_cache,
 };
 
 struct StaticSummarizer(String);
@@ -170,7 +169,6 @@ fn inline_v2_compact_ok(token: &str) -> MockResponse {
 
 #[tokio::test]
 async fn standalone_200_caches_variant_installs_checkpoint_and_invalidates_ws_continuation() {
-    reset_responses_compact_variant_cache();
     let server = MockServer::start(vec![
         standalone_compact_ok("enc_standalone_1"),
         standalone_compact_ok("enc_standalone_2"),
@@ -382,7 +380,6 @@ async fn standalone_200_caches_variant_installs_checkpoint_and_invalidates_ws_co
 
 #[tokio::test]
 async fn standalone_404_negotiates_inline_v2_caches_per_owner_and_never_persists_sentinel() {
-    reset_responses_compact_variant_cache();
     let server = MockServer::start(vec![
         // Owner A attempt 1: standalone 404 -> inline v2 200.
         MockResponse::json(404, json!({ "error": { "message": "not found" } })),
@@ -529,7 +526,6 @@ async fn standalone_404_negotiates_inline_v2_caches_per_owner_and_never_persists
 
 #[tokio::test]
 async fn non_404_standalone_failure_stays_terminal_and_double_failure_reports_both() {
-    reset_responses_compact_variant_cache();
     let server = MockServer::start(vec![
         // Case 1: standalone 500 -> stays terminal (NO inline v2 fallback!).
         MockResponse::json(500, json!({ "error": { "message": "upstream boom" } })),
@@ -599,8 +595,6 @@ async fn non_404_standalone_failure_stays_terminal_and_double_failure_reports_bo
 
 #[tokio::test]
 async fn mid_flight_cancel_leaves_zero_checkpoint_and_remote_failure_preserves_portable_recovery() {
-    reset_responses_compact_variant_cache();
-
     // 1. Mid-flight cancellation during remote compaction leaves session JSONL untouched.
     let hang_server = MockServer::start(vec![MockResponse::Hang {
         delay: Duration::from_secs(5),
@@ -773,8 +767,6 @@ fn cancel_at_publication_hook() -> Result<(), SummaryError> {
 
 #[tokio::test]
 async fn publication_cancel_skips_commit_compact_malformed_items_rejected_and_v2_degrades_search() {
-    reset_responses_compact_variant_cache();
-
     // 1. Cancellation::AtPublication prevents checkpoint install AND skips commit_compact().
     let server = MockServer::start(vec![
         standalone_compact_ok("enc_uncommitted"),
