@@ -2432,6 +2432,7 @@ dependencies = [
  "vesicle-providers",
  "vesicle-session",
  "vesicle-skills",
+ "vesicle-subagents",
  "vesicle-tools",
  "vesicle-validators",
 ]
@@ -2623,6 +2624,26 @@ dependencies = [
  "vesicle-harness",
  "vesicle-permissions",
  "vesicle-process",
+ "vesicle-session",
+ "vesicle-tools",
+]
+
+[[package]]
+name = "vesicle-subagents"
+version = "2.0.0-dev.1"
+dependencies = [
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "tokio",
+ "vesicle-agent-loop",
+ "vesicle-attachments",
+ "vesicle-checkpoints",
+ "vesicle-compact",
+ "vesicle-harness",
+ "vesicle-instructions",
+ "vesicle-permissions",
  "vesicle-session",
  "vesicle-tools",
 ]

@@ -275,3 +275,72 @@ providers:
 
     server.join().expect("server thread finished cleanly");
 }
+
+#[test]
+fn agents_subcommand_lists_profiles_and_runs_offline_script() {
+    let project = tempfile::TempDir::new().unwrap();
+    let script_path = project.path().join("child-script.json");
+    std::fs::write(
+        &script_path,
+        r#"{"rounds":[{"response":{"id":"r1","content":"scripted cli answer","toolCalls":[]}}]}"#,
+    )
+    .unwrap();
+
+    let repo_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(std::path::Path::parent)
+        .expect("workspace root");
+
+    let profiles = Command::new(env!("CARGO_BIN_EXE_vesicle-rust-dev"))
+        .current_dir(repo_root)
+        .args(["agents", "profiles", project.path().to_str().unwrap()])
+        .output()
+        .expect("run agents profiles");
+    assert!(
+        profiles.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&profiles.stderr)
+    );
+    let parsed_profiles: serde_json::Value = serde_json::from_slice(&profiles.stdout).unwrap();
+    let ids: Vec<&str> = parsed_profiles["profiles"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|p| p["id"].as_str())
+        .collect();
+    assert!(ids.contains(&"explore"));
+    assert!(ids.contains(&"scene-writer"));
+
+    let run = Command::new(env!("CARGO_BIN_EXE_vesicle-rust-dev"))
+        .current_dir(repo_root)
+        .args([
+            "agents",
+            "run",
+            project.path().to_str().unwrap(),
+            "--profile",
+            "plan",
+            "--prompt",
+            "Outline the arc.",
+            "--mode",
+            "foreground",
+            "--script",
+            script_path.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run agents run");
+    assert!(
+        run.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    let parsed_run: serde_json::Value = serde_json::from_slice(&run.stdout).unwrap();
+    assert_eq!(parsed_run["result"]["toolResult"]["ok"], true);
+    let inner: serde_json::Value = serde_json::from_str(
+        parsed_run["result"]["toolResult"]["content"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(inner["agent_id"], "plan-1");
+    assert_eq!(inner["content"], "scripted cli answer");
+}
