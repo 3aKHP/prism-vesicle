@@ -24,10 +24,12 @@ use tokio_tungstenite::{
         handshake::server::{Request as WsRequest, Response as WsResponse},
     },
 };
-use vesicle_agent_loop::provider::{MessageRole, ModelRef, ProviderStreamEvent, VesicleMessage};
+use vesicle_agent_loop::provider::{
+    MessageRole, ModelRef, ProviderAdapter, ProviderStreamEvent, VesicleMessage, VesicleRequest,
+};
 use vesicle_providers::{
     CancelToken, ProviderAdapterConfig, ProviderErrorKind, ProviderProtocol, ProviderRequest,
-    ResponsesProfile, ResponsesTransport, close_provider_session,
+    ResponsesProfile, ResponsesTransport, close_provider_session, create_core_provider_adapter,
     openai_responses::{
         OpenAiResponsesAdapter,
         websocket::{DEFAULT_WS_ROTATE_AFTER, SessionSocketOptions, responses_websocket_session},
@@ -694,4 +696,351 @@ async fn ws_cancellation_one_in_flight_owner_change_and_secret_redaction() {
 
     close_provider_session(session_cancel);
     close_provider_session(session_inflight);
+}
+
+#[tokio::test]
+async fn sync_bridge_reuses_one_ws_across_turns_without_discards_and_rotates_cleanly() {
+    let session_sync = "ws-sync-bridge-reuse-test";
+    let seq = Arc::new(AtomicUsize::new(0));
+    let seq_c = seq.clone();
+    let server = DualServer::start(
+        Arc::new(move |conn_id, payload| {
+            let n = seq_c.fetch_add(1, Ordering::SeqCst) + 1;
+            if payload.get("generate").and_then(Value::as_bool) == Some(false) {
+                return WsReply::Frames(vec![completed_event(
+                    &format!("warm_{conn_id}_{n}"),
+                    "",
+                    5,
+                    0,
+                )]);
+            }
+            let id = format!("resp_{conn_id}_{n}");
+            WsReply::Frames(vec![completed_event(&id, &format!("ok {id}"), 2, 2)])
+        }),
+        None,
+    )
+    .await;
+
+    // 1. Synchronous ProviderAdapter::stream across 2 turns on the same session_id
+    // must reuse 1 WebSocket connection via the shared Tokio runtime with 0 discards.
+    let base_url = server.base_url.clone();
+    let (r1, r2, discards) = tokio::task::spawn_blocking(move || {
+        let mut cfg = ProviderAdapterConfig::new(
+            "openai",
+            ProviderProtocol::OpenAiResponses,
+            base_url,
+            "sk-sync",
+            "gpt-5.6",
+        );
+        cfg.responses_profile = Some(ResponsesProfile::OpenAiPublic);
+        cfg.responses_transport = Some(ResponsesTransport::WebSocket);
+        cfg.session_id = Some(session_sync.to_owned());
+        let mut adapter = create_core_provider_adapter(cfg).unwrap();
+        let model = ModelRef {
+            provider: "openai".into(),
+            model: "gpt-5.6".into(),
+        };
+
+        let mut discards = 0usize;
+        let run_turn = |adapter: &mut vesicle_providers::CoreProviderAdapter,
+                        id: &str,
+                        msgs: &[VesicleMessage],
+                        discards: &mut usize| {
+            let req = VesicleRequest {
+                id,
+                model: &model,
+                system: &[],
+                messages: msgs,
+                tools: &[],
+                generation: None,
+            };
+            let mut completed = None;
+            for item in adapter.stream(&req).expect("streaming enabled") {
+                match item.expect("turn event succeeds") {
+                    ProviderStreamEvent::AttemptDiscarded { .. } => *discards += 1,
+                    ProviderStreamEvent::Complete { response, .. } => completed = Some(*response),
+                    _ => {}
+                }
+            }
+            completed.expect("completed response")
+        };
+
+        let turn1_msgs = vec![user_msg("turn 1")];
+        let r1 = run_turn(&mut adapter, "sync_1", &turn1_msgs, &mut discards);
+        let mut asst1 = user_msg(&r1.content);
+        asst1.role = MessageRole::Assistant;
+        asst1.provider_state = r1.provider_state.clone();
+        let turn2_msgs = vec![user_msg("turn 1"), asst1, user_msg("turn 2")];
+        let r2 = run_turn(&mut adapter, "sync_2", &turn2_msgs, &mut discards);
+        (r1, r2, discards)
+    })
+    .await
+    .unwrap();
+
+    assert_eq!(r1.content, "ok resp_1_2");
+    assert_eq!(r2.content, "ok resp_1_3");
+    assert_eq!(discards, 0);
+    assert_eq!(server.ws_connections.load(Ordering::SeqCst), 1);
+    close_provider_session(session_sync);
+
+    // 2. Socket rotation closes expired socket, clears continuation, opens socket #2, and prewarms full context.
+    let session_rot = "ws-rotation-test";
+    let rot_adapter = ws_adapter(
+        &server.base_url,
+        "sk-rot",
+        ResponsesProfile::OpenAiPublic,
+        session_rot,
+    )
+    .with_ws_rotate_after(Duration::from_millis(40));
+    let model = ModelRef {
+        provider: "openai".into(),
+        model: "gpt-5.6".into(),
+    };
+    let turn1_msgs = vec![user_msg("before rotation")];
+    let req1 = ProviderRequest {
+        id: "rot_1",
+        model: &model,
+        system: &[],
+        messages: &turn1_msgs,
+        tools: &[],
+        generation: None,
+        reasoning_tier: None,
+        web_search: false,
+        project_root: None,
+        cancel: None,
+        on_retry: None,
+    };
+    let rot_r1 = rot_adapter.stream_async(&req1, |_| {}).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(60)).await;
+
+    let mut rot_asst1 = user_msg(&rot_r1.content);
+    rot_asst1.role = MessageRole::Assistant;
+    rot_asst1.provider_state = rot_r1.provider_state.clone();
+    let turn2_msgs = vec![
+        user_msg("before rotation"),
+        rot_asst1,
+        user_msg("after rotation"),
+    ];
+    let req2 = ProviderRequest {
+        id: "rot_2",
+        messages: &turn2_msgs,
+        ..req1
+    };
+    let mut rot_events = Vec::new();
+    let rot_r2 = rot_adapter
+        .stream_async(&req2, |ev| rot_events.push(ev))
+        .await
+        .unwrap();
+    assert!(rot_r2.content.starts_with("ok resp_3_"));
+    assert!(
+        !rot_events
+            .iter()
+            .any(|ev| matches!(ev, ProviderStreamEvent::AttemptDiscarded { .. }))
+    );
+    // Socket #1 was sync_bridge, #2 was rot turn 1, #3 was rotated rot turn 2.
+    assert_eq!(server.ws_connections.load(Ordering::SeqCst), 3);
+    let sent = server.ws_requests.lock().unwrap().clone();
+    let prewarm_after_rot = &sent[sent.len() - 2];
+    assert_eq!(prewarm_after_rot["generate"], false);
+    assert!(prewarm_after_rot.get("previous_response_id").is_none());
+    assert!(prewarm_after_rot["input"].as_array().unwrap().len() >= 3);
+    close_provider_session(session_rot);
+}
+
+#[tokio::test]
+async fn ws_proxy_fails_closed_without_direct_bypass_or_credential_leak_and_handles_idle_lifecycle()
+{
+    // 1. Proxied WebSocket must fail closed with proxy_connect_failed, 0 direct connections,
+    // redacted Debug output, and distinct proxy_fingerprint per proxy URL.
+    let direct_server = DualServer::start(
+        Arc::new(|_, _| WsReply::Frames(vec![completed_event("direct", "should not run", 1, 1)])),
+        None,
+    )
+    .await;
+    let proxy_url = "http://proxyuser:proxypass@127.0.0.1:9999";
+    let session_proxy = "ws-proxy-fail-closed-test";
+    let mut proxy_cfg = ProviderAdapterConfig::new(
+        "openai",
+        ProviderProtocol::OpenAiResponses,
+        &direct_server.base_url,
+        "sk-proxy-secret",
+        "gpt-5.6",
+    );
+    proxy_cfg.responses_profile = Some(ResponsesProfile::OpenAiPublic);
+    proxy_cfg.responses_transport = Some(ResponsesTransport::WebSocket);
+    proxy_cfg.session_id = Some(session_proxy.to_owned());
+    proxy_cfg.proxy_url = Some(proxy_url.to_owned());
+
+    let opts_debug = format!(
+        "{:?}",
+        SessionSocketOptions {
+            session_id: session_proxy.into(),
+            owner: "o".into(),
+            base_url: direct_server.base_url.clone(),
+            provider_id: "openai".into(),
+            headers: vec![("authorization".into(), "Bearer sk-proxy-secret".into())],
+            request_timeout: Duration::from_secs(5),
+            rotate_after: DEFAULT_WS_ROTATE_AFTER,
+            proxy_url: Some(proxy_url.into()),
+            proxy_fingerprint: Some("sha256:abc".into()),
+        }
+    );
+    assert!(!opts_debug.contains("sk-proxy-secret"));
+    assert!(!opts_debug.contains("proxyuser"));
+    assert!(!opts_debug.contains("proxypass"));
+    assert!(!opts_debug.contains("127.0.0.1:9999"));
+    assert!(opts_debug.contains("proxy_configured: true"));
+
+    let session_a = responses_websocket_session(SessionSocketOptions {
+        session_id: session_proxy.into(),
+        owner: "o".into(),
+        base_url: direct_server.base_url.clone(),
+        provider_id: "openai".into(),
+        headers: vec![],
+        request_timeout: Duration::from_secs(5),
+        rotate_after: DEFAULT_WS_ROTATE_AFTER,
+        proxy_url: Some(proxy_url.into()),
+        proxy_fingerprint: Some("sha256:proxy-a".into()),
+    });
+    let proxy_err = session_a
+        .request(
+            &json!({ "type": "response.create" }),
+            None,
+            None,
+            &["sk-proxy-secret"],
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(proxy_err.code.as_deref(), Some("proxy_connect_failed"));
+    assert!(!proxy_err.message.contains("proxyuser"));
+    assert!(!proxy_err.message.contains("proxypass"));
+    assert!(!proxy_err.message.contains("127.0.0.1:9999"));
+    assert_eq!(direct_server.ws_connections.load(Ordering::SeqCst), 0);
+
+    // Distinct proxy fingerprint replaces the session instance.
+    let session_b = responses_websocket_session(SessionSocketOptions {
+        session_id: session_proxy.into(),
+        owner: "o".into(),
+        base_url: direct_server.base_url.clone(),
+        provider_id: "openai".into(),
+        headers: vec![],
+        request_timeout: Duration::from_secs(5),
+        rotate_after: DEFAULT_WS_ROTATE_AFTER,
+        proxy_url: Some("http://other:secret@127.0.0.1:9998".into()),
+        proxy_fingerprint: Some("sha256:proxy-b".into()),
+    });
+    assert!(!Arc::ptr_eq(&session_a, &session_b));
+    close_provider_session(session_proxy);
+
+    // 2. Idle keepalive Ping + server-initiated idle Close between turns (S2):
+    // Custom loopback WS server answers Turn 1, sends an idle Ping (verifying Pong!),
+    // then closes idle socket before Turn 2; Turn 2 must detect the dead socket cleanly
+    // in prepare_for_request and prewarm on socket #2 with ZERO AttemptDiscarded!
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let pong_received = Arc::new(AtomicUsize::new(0));
+    let pong_c = pong_received.clone();
+    let idle_conns = Arc::new(AtomicUsize::new(0));
+    let idle_conns_c = idle_conns.clone();
+    let idle_task = tokio::spawn(async move {
+        // Connection 1: prewarm + Turn 1, then send Ping -> await Pong -> send Close!
+        if let Ok((stream, _)) = listener.accept().await {
+            idle_conns_c.fetch_add(1, Ordering::SeqCst);
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            for step in 0..2 {
+                let Some(Ok(Message::Text(_))) = ws.next().await else {
+                    return;
+                };
+                let ev = if step == 0 {
+                    completed_event("warm_idle_1", "", 1, 0)
+                } else {
+                    completed_event("resp_idle_1", "idle turn 1", 1, 1)
+                };
+                ws.send(Message::Text(ev.to_string().into())).await.unwrap();
+            }
+            // Idle phase: send Ping, expect Pong from idle watcher, then close socket.
+            ws.send(Message::Ping(b"keepalive".to_vec().into()))
+                .await
+                .unwrap();
+            if let Some(Ok(Message::Pong(data))) = ws.next().await
+                && data.as_ref() == b"keepalive"
+            {
+                pong_c.fetch_add(1, Ordering::SeqCst);
+            }
+            let _ = ws.close(None).await;
+        }
+        // Connection 2: Turn 2 after idle close -> full prewarm + generate.
+        if let Ok((stream, _)) = listener.accept().await {
+            idle_conns_c.fetch_add(1, Ordering::SeqCst);
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            for step in 0..2 {
+                let Some(Ok(Message::Text(_))) = ws.next().await else {
+                    return;
+                };
+                let ev = if step == 0 {
+                    completed_event("warm_idle_2", "", 1, 0)
+                } else {
+                    completed_event("resp_idle_2", "idle turn 2", 1, 1)
+                };
+                ws.send(Message::Text(ev.to_string().into())).await.unwrap();
+            }
+        }
+    });
+
+    let session_idle = "ws-idle-ping-close-test";
+    let idle_adapter = ws_adapter(
+        &format!("http://127.0.0.1:{port}/v1"),
+        "sk-idle",
+        ResponsesProfile::OpenAiPublic,
+        session_idle,
+    );
+    let model = ModelRef {
+        provider: "openai".into(),
+        model: "gpt-5.6".into(),
+    };
+    let t1_msgs = vec![user_msg("one")];
+    let req1 = ProviderRequest {
+        id: "idle_1",
+        model: &model,
+        system: &[],
+        messages: &t1_msgs,
+        tools: &[],
+        generation: None,
+        reasoning_tier: None,
+        web_search: false,
+        project_root: None,
+        cancel: None,
+        on_retry: None,
+    };
+    let r1 = idle_adapter.stream_async(&req1, |_| {}).await.unwrap();
+    assert_eq!(r1.content, "idle turn 1");
+
+    // Wait briefly for the idle watcher to answer Ping and process the server Close.
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert_eq!(pong_received.load(Ordering::SeqCst), 1);
+
+    let mut asst1 = user_msg(&r1.content);
+    asst1.role = MessageRole::Assistant;
+    asst1.provider_state = r1.provider_state.clone();
+    let t2_msgs = vec![user_msg("one"), asst1, user_msg("two")];
+    let req2 = ProviderRequest {
+        id: "idle_2",
+        messages: &t2_msgs,
+        ..req1
+    };
+    let mut t2_events = Vec::new();
+    let r2 = idle_adapter
+        .stream_async(&req2, |ev| t2_events.push(ev))
+        .await
+        .unwrap();
+    assert_eq!(r2.content, "idle turn 2");
+    assert_eq!(idle_conns.load(Ordering::SeqCst), 2);
+    assert!(
+        !t2_events
+            .iter()
+            .any(|ev| matches!(ev, ProviderStreamEvent::AttemptDiscarded { .. }))
+    );
+
+    close_provider_session(session_idle);
+    let _ = idle_task.await;
 }

@@ -493,13 +493,23 @@ fn reconcile_relay_terminal(
     let Some(obj) = terminal.as_object_mut() else {
         return Ok(terminal);
     };
-    let terminal_output = obj.get("output").and_then(Value::as_array);
-    let empty_or_missing = terminal_output.is_none_or(Vec::is_empty);
-    if empty_or_missing {
-        obj.insert("output".into(), Value::Array(completed_items.to_vec()));
-        return Ok(terminal);
-    }
-    let existing = terminal_output.expect("checked non-empty");
+    let existing = match obj.get("output") {
+        None | Some(Value::Null) => {
+            obj.insert("output".into(), Value::Array(completed_items.to_vec()));
+            return Ok(terminal);
+        }
+        Some(Value::Array(existing)) if existing.is_empty() => {
+            obj.insert("output".into(), Value::Array(completed_items.to_vec()));
+            return Ok(terminal);
+        }
+        Some(Value::Array(existing)) => existing,
+        Some(_) => {
+            return Err(malformed(
+                "Provider response did not include ordered output Items.",
+                context.provider_id,
+            ));
+        }
+    };
     if existing.as_slice() == completed_items {
         return Ok(terminal);
     }
@@ -522,7 +532,13 @@ fn is_relay_subset(partial: &Value, full: &Value) -> bool {
     match (partial, full) {
         (Value::Null, Value::Null) => true,
         (Value::Bool(a), Value::Bool(b)) => a == b,
-        (Value::Number(a), Value::Number(b)) => a == b,
+        (Value::Number(a), Value::Number(b)) => {
+            a == b
+                || match (a.as_f64(), b.as_f64()) {
+                    (Some(x), Some(y)) if x.is_finite() && y.is_finite() => x == y,
+                    _ => false,
+                }
+        }
         (Value::String(a), Value::String(b)) => a == b,
         (Value::Array(a), Value::Array(b)) => {
             a.len() == b.len() && a.iter().zip(b.iter()).all(|(p, f)| is_relay_subset(p, f))

@@ -145,18 +145,23 @@ fn require_bounded_string(
 }
 
 fn validate_json_depth(value: &Value, depth: usize) -> Result<(), String> {
-    if depth >= MAX_PROVIDER_STATE_JSON_DEPTH {
-        return Err(format!(
-            "exceeds the maximum depth of {MAX_PROVIDER_STATE_JSON_DEPTH}"
-        ));
-    }
     match value {
         Value::Array(items) => {
+            if depth >= MAX_PROVIDER_STATE_JSON_DEPTH {
+                return Err(format!(
+                    "exceeds the maximum depth of {MAX_PROVIDER_STATE_JSON_DEPTH}"
+                ));
+            }
             for item in items {
                 validate_json_depth(item, depth + 1)?;
             }
         }
         Value::Object(map) => {
+            if depth >= MAX_PROVIDER_STATE_JSON_DEPTH {
+                return Err(format!(
+                    "exceeds the maximum depth of {MAX_PROVIDER_STATE_JSON_DEPTH}"
+                ));
+            }
             for child in map.values() {
                 validate_json_depth(child, depth + 1)?;
             }
@@ -164,4 +169,65 @@ fn validate_json_depth(value: &Value, depth: usize) -> Result<(), String> {
         _ => {}
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    fn valid_envelope(payload: Value) -> Value {
+        json!({
+            "version": 1,
+            "protocol": "openai-responses",
+            "providerId": "openai",
+            "model": "gpt-5.6",
+            "endpointFingerprint": "sha256:0000",
+            "payload": payload,
+        })
+    }
+
+    #[test]
+    fn enforces_durable_envelope_size_depth_version_and_unknown_field_boundaries() {
+        // Depth-64 scalar leaf is accepted (64 nested arrays around a primitive string).
+        let mut depth_64_leaf = Value::String("leaf".into());
+        for _ in 0..MAX_PROVIDER_STATE_JSON_DEPTH {
+            depth_64_leaf = Value::Array(vec![depth_64_leaf]);
+        }
+        assert!(parse_provider_state_envelope(&valid_envelope(depth_64_leaf), "state").is_ok());
+
+        // Depth-64 container (65 nested levels) is rejected.
+        let mut depth_65 = Value::String("leaf".into());
+        for _ in 0..=MAX_PROVIDER_STATE_JSON_DEPTH {
+            depth_65 = Value::Array(vec![depth_65]);
+        }
+        let depth_err =
+            parse_provider_state_envelope(&valid_envelope(depth_65), "state").unwrap_err();
+        assert!(depth_err.contains("maximum depth"));
+
+        // Over 256 KiB payload is rejected.
+        let oversized = Value::String("x".repeat(MAX_PROVIDER_STATE_ENVELOPE_BYTES + 1));
+        let size_err =
+            parse_provider_state_envelope(&valid_envelope(oversized), "state").unwrap_err();
+        assert!(size_err.contains("durable-state limit"));
+
+        // Unknown top-level field is rejected.
+        let mut with_unknown = valid_envelope(json!({}));
+        with_unknown
+            .as_object_mut()
+            .unwrap()
+            .insert("extra".into(), json!(true));
+        let unknown_err = parse_provider_state_envelope(&with_unknown, "state").unwrap_err();
+        assert!(unknown_err.contains("unknown field extra"));
+
+        // Unsupported version is rejected.
+        let mut bad_version = valid_envelope(json!({}));
+        bad_version
+            .as_object_mut()
+            .unwrap()
+            .insert("version".into(), json!(2));
+        let ver_err = parse_provider_state_envelope(&bad_version, "state").unwrap_err();
+        assert!(ver_err.contains("not supported"));
+    }
 }

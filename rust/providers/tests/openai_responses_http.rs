@@ -1155,3 +1155,285 @@ async fn native_compact_checkpoint_replays_window_and_falls_back_to_portable_on_
         ])
     );
 }
+
+#[tokio::test]
+async fn pre_network_call_id_guards_and_stream_protocol_boundaries_fail_closed() {
+    // 1. Pre-network call_id pairing errors must fail BEFORE any HTTP request is sent.
+    let zero_io_server = MockServer::start(vec![]).await;
+    let adapter_zero = OpenAiResponsesAdapter::new(base_config(
+        &format!("{}/v1", zero_io_server.base_url),
+        "sk-guard",
+        "gpt-5.6",
+        ResponsesProfile::OpenAiPublic,
+    ))
+    .unwrap();
+    let model = ModelRef {
+        provider: "openai".into(),
+        model: "gpt-5.6".into(),
+    };
+
+    let make_asst_calls = |calls: Vec<ToolCall>| -> VesicleMessage {
+        let mut m = msg(MessageRole::Assistant, "");
+        m.tool_calls = calls;
+        m
+    };
+    let make_tool = |id: Option<&str>, out: &str| -> VesicleMessage {
+        let mut m = msg(MessageRole::Tool, out);
+        m.tool_call_id = id.map(str::to_owned);
+        m
+    };
+
+    let call_id_cases: Vec<(&str, Vec<VesicleMessage>, &str)> = vec![
+        (
+            "missing call_id on tool output",
+            vec![make_tool(None, "res")],
+            "missing its call_id",
+        ),
+        (
+            "orphan function_call_output",
+            vec![make_tool(Some("call_orphan"), "res")],
+            "no preceding call_id call_orphan",
+        ),
+        (
+            "duplicate tool answer",
+            vec![
+                make_asst_calls(vec![ToolCall {
+                    id: "call_dup".into(),
+                    name: "read_file".into(),
+                    arguments: "{}".into(),
+                }]),
+                make_tool(Some("call_dup"), "first"),
+                make_tool(Some("call_dup"), "second"),
+            ],
+            "answered more than once",
+        ),
+        (
+            "unanswered function_call",
+            vec![make_asst_calls(vec![ToolCall {
+                id: "call_unanswered".into(),
+                name: "read_file".into(),
+                arguments: "{}".into(),
+            }])],
+            "has no result",
+        ),
+        (
+            "duplicate function_call declaration",
+            vec![
+                make_asst_calls(vec![
+                    ToolCall {
+                        id: "call_twice".into(),
+                        name: "read_file".into(),
+                        arguments: "{}".into(),
+                    },
+                    ToolCall {
+                        id: "call_twice".into(),
+                        name: "read_file".into(),
+                        arguments: "{}".into(),
+                    },
+                ]),
+                make_tool(Some("call_twice"), "res"),
+            ],
+            "declared more than once",
+        ),
+    ];
+
+    for (label, msgs, expected_substr) in call_id_cases {
+        let req = ProviderRequest {
+            id: "req_guard",
+            model: &model,
+            system: &[],
+            messages: &msgs,
+            tools: &[],
+            generation: None,
+            reasoning_tier: None,
+            web_search: false,
+            project_root: None,
+            cancel: None,
+            on_retry: None,
+        };
+        let err = adapter_zero.complete_async(&req).await.unwrap_err();
+        assert!(
+            err.message.contains(expected_substr),
+            "{label}: unexpected error '{}'",
+            err.message
+        );
+    }
+    assert!(zero_io_server.captured().is_empty());
+
+    // 2. Stream protocol boundary violations: non-array relay output (B2),
+    // sequence jump, post-terminal event, streamed-vs-terminal text mismatch,
+    // and cancellation on native checkpoint must NOT trigger portable fallback (B3).
+    let relay_non_array_output = [
+        sse_event(
+            0,
+            json!({
+                "type": "response.output_item.done",
+                "output_index": 0,
+                "item": {
+                    "type": "message",
+                    "role": "assistant",
+                    "content": [{ "type": "output_text", "text": "ok" }]
+                }
+            }),
+        ),
+        sse_event(
+            1,
+            json!({
+                "type": "response.completed",
+                "response": { "id": "resp_bad_type", "status": "completed", "output": "not-an-array" }
+            }),
+        ),
+    ];
+    let seq_jump = [
+        sse_event(0, json!({ "type": "response.created" })),
+        sse_event(
+            2,
+            json!({ "type": "response.output_text.delta", "delta": "x" }),
+        ),
+    ];
+    let post_terminal = [
+        sse_event(
+            0,
+            json!({
+                "type": "response.completed",
+                "response": {
+                    "id": "resp_done",
+                    "status": "completed",
+                    "output": [{
+                        "type": "message",
+                        "role": "assistant",
+                        "content": [{ "type": "output_text", "text": "ok" }]
+                    }]
+                }
+            }),
+        ),
+        sse_event(
+            1,
+            json!({ "type": "response.output_text.delta", "delta": "late" }),
+        ),
+    ];
+    let text_mismatch = [
+        sse_event(
+            0,
+            json!({ "type": "response.output_text.delta", "delta": "streamed" }),
+        ),
+        sse_event(
+            1,
+            json!({
+                "type": "response.completed",
+                "response": {
+                    "id": "resp_mis",
+                    "status": "completed",
+                    "output": [{
+                        "type": "message",
+                        "role": "assistant",
+                        "content": [{ "type": "output_text", "text": "terminal" }]
+                    }]
+                }
+            }),
+        ),
+    ];
+
+    let server = MockServer::start(vec![
+        MockResponse::sse(relay_non_array_output.iter().map(String::as_str).collect()),
+        MockResponse::sse(seq_jump.iter().map(String::as_str).collect()),
+        MockResponse::sse(post_terminal.iter().map(String::as_str).collect()),
+        MockResponse::sse(text_mismatch.iter().map(String::as_str).collect()),
+        MockResponse::Hang {
+            delay: Duration::from_secs(5),
+        },
+    ])
+    .await;
+
+    let base_url = format!("{}/v1", server.base_url);
+    let relay = OpenAiResponsesAdapter::new(base_config(
+        &base_url,
+        "sk-b2",
+        "gpt-5.6",
+        ResponsesProfile::CodexHttpRelay,
+    ))
+    .unwrap();
+    let public = OpenAiResponsesAdapter::new(base_config(
+        &base_url,
+        "sk-b2",
+        "gpt-5.6",
+        ResponsesProfile::OpenAiPublic,
+    ))
+    .unwrap();
+    let msgs = vec![msg(MessageRole::User, "hi")];
+    let req = ProviderRequest {
+        id: "req_bound",
+        model: &model,
+        system: &[],
+        messages: &msgs,
+        tools: &[],
+        generation: None,
+        reasoning_tier: None,
+        web_search: false,
+        project_root: None,
+        cancel: None,
+        on_retry: None,
+    };
+
+    let err_non_array = relay.stream_async(&req, |_| {}).await.unwrap_err();
+    assert_eq!(err_non_array.kind, ProviderErrorKind::MalformedResponse);
+    assert!(
+        err_non_array
+            .message
+            .contains("did not include ordered output Items")
+    );
+
+    let err_jump = public.stream_async(&req, |_| {}).await.unwrap_err();
+    assert!(err_jump.message.contains("sequence jumped from 1 to 2"));
+
+    let err_post = public.stream_async(&req, |_| {}).await.unwrap_err();
+    assert!(
+        err_post
+            .message
+            .contains("after its terminal response.completed")
+    );
+
+    let err_mis = public.stream_async(&req, |_| {}).await.unwrap_err();
+    assert!(
+        err_mis
+            .message
+            .contains("Streamed output text did not match")
+    );
+
+    // Cancellation on a request with a valid native checkpoint must NOT retry with portable fallback.
+    let fp = responses_endpoint_fingerprint(&base_url).unwrap();
+    let mut marker = msg(MessageRole::User, "");
+    marker.kind = Some(PROVIDER_NATIVE_CHECKPOINT_KIND.into());
+    marker.provider_state = Some(json!({
+        "version": 1,
+        "protocol": "openai-responses",
+        "providerId": "openai",
+        "model": "gpt-5.6",
+        "endpointFingerprint": fp,
+        "payload": {
+            "version": 1,
+            "profile": "openai-public",
+            "compactedInput": [{ "type": "compaction", "encrypted_content": "opaque" }]
+        }
+    }));
+    let cancel_msgs = vec![marker, msg(MessageRole::User, "hi")];
+    let cancel = CancelToken::new();
+    let trigger = cancel.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        trigger.cancel();
+    });
+    let cancel_req = ProviderRequest {
+        messages: &cancel_msgs,
+        cancel: Some(&cancel),
+        ..req
+    };
+    let mut cancel_events = Vec::new();
+    let err_cancel = public
+        .stream_async(&cancel_req, |ev| cancel_events.push(ev))
+        .await
+        .unwrap_err();
+    assert_eq!(err_cancel.kind, ProviderErrorKind::Cancelled);
+    assert!(cancel_events.is_empty());
+    assert_eq!(server.captured().len(), 5);
+}

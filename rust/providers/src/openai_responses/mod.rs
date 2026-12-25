@@ -16,6 +16,7 @@ use std::time::Duration;
 
 use reqwest::{Client, Method, Response, header::HeaderMap};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use vesicle_agent_loop::provider::{ProviderStreamEvent, ResponseUsage, VesicleResponse};
 use vesicle_compact::VesicleMessage;
 
@@ -40,7 +41,10 @@ use crate::{
             invalidate_responses_websocket_continuation, responses_websocket_session,
         },
     },
-    transport::{TransportOptions, build_http_client, read_bytes_cancellable, send_with_retry},
+    transport::{
+        TransportOptions, build_http_client, cancellable_sleep, read_bytes_cancellable,
+        send_with_retry,
+    },
     types::{
         AuthMethod, CancelToken, ProviderAdapterConfig, ProviderRequest, ProviderRetryInfo,
         ResponsesProfile, ResponsesTransport, RetryPolicy,
@@ -135,10 +139,13 @@ impl OpenAiResponsesAdapter {
             endpoint_fingerprint: &fingerprint,
             profile,
         };
+        let cancel = request.cancel.or(Some(&self.config.cancel));
         match self.complete_once(request, &messages, &req_ctx).await {
             Ok(resp) => Ok(resp),
             Err(err) => {
-                if !uses_responses_native_checkpoint(&messages, &request.model.model, &req_ctx)
+                if cancel.is_some_and(CancelToken::is_cancelled)
+                    || err.kind == ProviderErrorKind::Cancelled
+                    || !uses_responses_native_checkpoint(&messages, &request.model.model, &req_ctx)
                     || is_retryable_responses_failure(&err)
                 {
                     return Err(err);
@@ -170,9 +177,9 @@ impl OpenAiResponsesAdapter {
         };
 
         if self.config.responses_transport == Some(ResponsesTransport::WebSocket)
-            && self.config.session_id.is_some()
+            && let Some(session_id) = self.config.session_id.as_deref()
         {
-            self.stream_websocket(request, messages, &req_ctx, &mut emit)
+            self.stream_websocket(request, messages, &req_ctx, session_id, &mut emit)
                 .await
         } else {
             self.stream_http(
@@ -237,6 +244,11 @@ impl OpenAiResponsesAdapter {
                     return Ok(completed);
                 }
                 Err(err) => {
+                    if cancel.is_some_and(CancelToken::is_cancelled)
+                        || err.kind == ProviderErrorKind::Cancelled
+                    {
+                        return Err(err);
+                    }
                     if allow_native_fallback
                         && uses_responses_native_checkpoint(
                             &messages,
@@ -254,11 +266,7 @@ impl OpenAiResponsesAdapter {
                         retry = 0;
                         continue;
                     }
-                    if cancel.is_some_and(CancelToken::is_cancelled)
-                        || err.kind == ProviderErrorKind::Cancelled
-                        || !is_retryable_responses_failure(&err)
-                        || retry >= max_retries
-                    {
+                    if !is_retryable_responses_failure(&err) || retry >= max_retries {
                         return Err(err);
                     }
                     emit(ProviderStreamEvent::AttemptStarted { attempt });
@@ -298,7 +306,7 @@ impl OpenAiResponsesAdapter {
         let status = response.status();
         if !status.is_success() {
             let status_text = status.canonical_reason().unwrap_or("").to_owned();
-            let bytes = read_bytes_cancellable(
+            let bytes = match read_bytes_cancellable(
                 response,
                 cancel,
                 &self.config.provider_id,
@@ -306,7 +314,11 @@ impl OpenAiResponsesAdapter {
                 proxy_active,
             )
             .await
-            .unwrap_or_default();
+            {
+                Ok(bytes) => bytes,
+                Err(err) if err.kind == ProviderErrorKind::Cancelled => return Err(err),
+                Err(_) => Vec::new(),
+            };
             let detail = redact_secrets(
                 &extract_responses_error_message(&bytes, &status_text),
                 secrets,
@@ -376,17 +388,13 @@ impl OpenAiResponsesAdapter {
         request: &ProviderRequest<'_>,
         mut messages: Vec<VesicleMessage>,
         req_ctx: &RequestContext<'_>,
+        session_id: &str,
         emit: &mut impl FnMut(ProviderStreamEvent),
     ) -> Result<VesicleResponse, ProviderError> {
         let ws_profile = self.require_websocket_profile()?;
         let cancel = request.cancel.or(Some(&self.config.cancel));
         let on_retry = request.on_retry.or(self.config.on_retry.as_ref());
         let secrets = [self.config.api_key.as_str()];
-        let session_id = self
-            .config
-            .session_id
-            .as_deref()
-            .expect("checked session_id");
 
         let owner = responses_owner_key(
             &self.config.provider_id,
@@ -403,7 +411,7 @@ impl OpenAiResponsesAdapter {
             request_timeout: self.config.websocket_request_timeout,
             rotate_after: self.ws_rotate_after,
             proxy_url: self.config.proxy_url.clone(),
-            proxy_fingerprint: self.config.proxy_url.as_ref().map(|_| "proxy".to_owned()),
+            proxy_fingerprint: self.config.proxy_url.as_deref().map(proxy_url_fingerprint),
         });
 
         if session.is_unavailable() {
@@ -861,29 +869,13 @@ fn is_retryable_responses_failure(err: &ProviderError) -> bool {
     err.summarize().retryable
 }
 
-async fn cancellable_sleep(
-    delay_ms: u64,
-    cancel: Option<&CancelToken>,
-    provider_id: &str,
-) -> Result<(), ProviderError> {
-    if cancel.is_some_and(CancelToken::is_cancelled) {
-        return Err(ProviderError::cancelled(Some(provider_id)));
+fn proxy_url_fingerprint(proxy_url: &str) -> String {
+    let digest = Sha256::digest(proxy_url.as_bytes());
+    let mut hex = String::with_capacity(7 + 64);
+    hex.push_str("sha256:");
+    for byte in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{byte:02x}");
     }
-    if delay_ms == 0 {
-        return Ok(());
-    }
-    let sleep = tokio::time::sleep(Duration::from_millis(delay_ms));
-    match cancel {
-        Some(token) => {
-            tokio::select! {
-                biased;
-                _ = token.cancelled() => Err(ProviderError::cancelled(Some(provider_id))),
-                _ = sleep => Ok(()),
-            }
-        }
-        None => {
-            sleep.await;
-            Ok(())
-        }
-    }
+    hex
 }

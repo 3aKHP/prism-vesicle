@@ -306,7 +306,7 @@ pub fn parse_retry_after_ms(value: &str, now_ms: i64) -> Option<u64> {
     Some(delta.max(0) as u64)
 }
 
-async fn cancellable_sleep(
+pub(crate) async fn cancellable_sleep(
     delay_ms: u64,
     cancel: Option<&CancelToken>,
     provider_id: &str,

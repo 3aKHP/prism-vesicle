@@ -254,5 +254,24 @@ providers:
     let stderr = String::from_utf8_lossy(&denied.stderr);
     assert!(stderr.contains("provider.web_search_unsupported"));
 
+    // Engine without `web_search` in default_tools (e.g. `stage`) must reject `--web-search`
+    // even when protocol, profile (`openai-public`), and model (`builtinWebSearch: true`) admit it.
+    let project_dir = tempfile::TempDir::new().unwrap();
+    let denied_engine = run_isolated(&[
+        "provider",
+        "run",
+        project_dir.path().to_str().unwrap(),
+        "--engine",
+        "stage",
+        "--provider",
+        "openai-pub",
+        "--prompt",
+        "search",
+        "--web-search",
+    ]);
+    assert!(!denied_engine.status.success());
+    let engine_stderr = String::from_utf8_lossy(&denied_engine.stderr);
+    assert!(engine_stderr.contains("provider.web_search_unsupported"));
+
     server.join().expect("server thread finished cleanly");
 }

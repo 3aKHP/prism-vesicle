@@ -3,6 +3,7 @@
 
 use std::{
     collections::HashMap,
+    fmt,
     sync::{
         Arc, Mutex as StdMutex, OnceLock,
         atomic::{AtomicBool, Ordering},
@@ -12,7 +13,7 @@ use std::{
 
 use futures_util::{SinkExt, StreamExt};
 use serde_json::Value;
-use tokio::net::TcpStream;
+use tokio::{net::TcpStream, sync::oneshot, task::JoinHandle};
 use tokio_tungstenite::{
     MaybeTlsStream, WebSocketStream, connect_async_with_config,
     tungstenite::{
@@ -34,7 +35,7 @@ pub const DEFAULT_WS_ROTATE_AFTER: Duration = Duration::from_secs(55 * 60);
 pub const DEFAULT_WS_REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
 const MAX_WS_MESSAGE_BYTES: usize = 16 * 1024 * 1024;
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct SessionSocketOptions {
     pub session_id: String,
     pub owner: String,
@@ -48,10 +49,131 @@ pub struct SessionSocketOptions {
     pub proxy_fingerprint: Option<String>,
 }
 
+impl fmt::Debug for SessionSocketOptions {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let redacted_headers: Vec<(&str, &str)> = self
+            .headers
+            .iter()
+            .map(|(name, value)| {
+                if name.eq_ignore_ascii_case("authorization")
+                    || name.eq_ignore_ascii_case("x-api-key")
+                {
+                    (name.as_str(), "<redacted>")
+                } else {
+                    (name.as_str(), value.as_str())
+                }
+            })
+            .collect();
+        f.debug_struct("SessionSocketOptions")
+            .field("session_id", &self.session_id)
+            .field("owner", &self.owner)
+            .field("base_url", &self.base_url)
+            .field("provider_id", &self.provider_id)
+            .field("headers", &redacted_headers)
+            .field("request_timeout", &self.request_timeout)
+            .field("rotate_after", &self.rotate_after)
+            .field("proxy_configured", &self.proxy_url.is_some())
+            .field("proxy_fingerprint", &self.proxy_fingerprint)
+            .finish()
+    }
+}
+
 struct LiveSocket {
     stream: WebSocketStream<MaybeTlsStream<TcpStream>>,
     opened_at: Instant,
     runtime_id: tokio::runtime::Id,
+}
+
+type ReclaimReply = oneshot::Sender<Option<LiveSocket>>;
+
+/// An idle socket watched by a background task that answers keepalive Pings
+/// and detects server-initiated Closes between turns.
+struct ParkedSocket {
+    opened_at: Instant,
+    runtime_id: tokio::runtime::Id,
+    reclaim_tx: Option<oneshot::Sender<ReclaimReply>>,
+    handle: JoinHandle<()>,
+}
+
+impl ParkedSocket {
+    fn spawn(
+        mut live: LiveSocket,
+        close_token: CancelToken,
+        meta: Arc<StdMutex<SessionMeta>>,
+    ) -> Self {
+        let opened_at = live.opened_at;
+        let runtime_id = live.runtime_id;
+        let (reclaim_tx, mut reclaim_rx) = oneshot::channel::<ReclaimReply>();
+        let handle = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    biased;
+                    req = &mut reclaim_rx => {
+                        match req {
+                            Ok(reply_tx) => {
+                                let _ = reply_tx.send(Some(live));
+                            }
+                            Err(_) => {
+                                let _ = live.stream.close(None).await;
+                            }
+                        }
+                        return;
+                    }
+                    _ = close_token.cancelled() => {
+                        clear_meta_continuation(&meta);
+                        let _ = live.stream.close(None).await;
+                        return;
+                    }
+                    frame = live.stream.next() => {
+                        match frame {
+                            Some(Ok(Message::Ping(data))) => {
+                                if live.stream.send(Message::Pong(data)).await.is_err() {
+                                    clear_meta_continuation(&meta);
+                                    let _ = live.stream.close(None).await;
+                                    return;
+                                }
+                            }
+                            Some(Ok(Message::Pong(_))) => {}
+                            Some(Ok(Message::Close(_))) | None | Some(Err(_)) => {
+                                clear_meta_continuation(&meta);
+                                let _ = live.stream.close(None).await;
+                                return;
+                            }
+                            Some(Ok(_)) => {}
+                        }
+                    }
+                }
+            }
+        });
+        Self {
+            opened_at,
+            runtime_id,
+            reclaim_tx: Some(reclaim_tx),
+            handle,
+        }
+    }
+
+    fn is_alive(&self) -> bool {
+        !self.handle.is_finished()
+    }
+
+    async fn reclaim(mut self) -> Option<LiveSocket> {
+        let tx = self.reclaim_tx.take()?;
+        let (reply_tx, reply_rx) = oneshot::channel();
+        if tx.send(reply_tx).is_err() {
+            let _ = self.handle.await;
+            return None;
+        }
+        let socket = reply_rx.await.ok().flatten();
+        let _ = self.handle.await;
+        socket
+    }
+
+    async fn close(self) {
+        if let Some(mut live) = self.reclaim().await {
+            let _ = live.stream.close(None).await;
+        }
+    }
 }
 
 struct SessionMeta {
@@ -74,11 +196,17 @@ impl Default for SessionMeta {
     }
 }
 
+fn clear_meta_continuation(meta: &StdMutex<SessionMeta>) {
+    let mut guard = meta.lock().unwrap_or_else(|e| e.into_inner());
+    guard.last_response_id = None;
+    guard.prewarm_required = true;
+}
+
 pub struct ResponsesWebSocketSession {
     options: SessionSocketOptions,
-    meta: StdMutex<SessionMeta>,
+    meta: Arc<StdMutex<SessionMeta>>,
     in_flight: AtomicBool,
-    conn: tokio::sync::Mutex<Option<LiveSocket>>,
+    conn: tokio::sync::Mutex<Option<ParkedSocket>>,
 }
 
 struct InFlightGuard<'a>(&'a AtomicBool);
@@ -93,7 +221,7 @@ impl ResponsesWebSocketSession {
     fn new(options: SessionSocketOptions) -> Self {
         Self {
             options,
-            meta: StdMutex::new(SessionMeta::default()),
+            meta: Arc::new(StdMutex::new(SessionMeta::default())),
             in_flight: AtomicBool::new(false),
             conn: tokio::sync::Mutex::new(None),
         }
@@ -131,16 +259,14 @@ impl ResponsesWebSocketSession {
     }
 
     pub fn clear_continuation(&self) {
-        let mut meta = self.meta.lock().unwrap_or_else(|e| e.into_inner());
-        meta.last_response_id = None;
-        meta.prewarm_required = true;
+        clear_meta_continuation(&self.meta);
     }
 
     pub fn mark_completed(&self, response_id: Option<&str>) {
         let has_live_socket = self
             .conn
             .try_lock()
-            .map(|guard| guard.is_some())
+            .map(|guard| guard.as_ref().is_some_and(ParkedSocket::is_alive))
             .unwrap_or(false);
         let Some(id) = response_id.filter(|v| !v.is_empty()) else {
             self.clear_continuation();
@@ -177,24 +303,26 @@ impl ResponsesWebSocketSession {
             meta.close_token = CancelToken::new();
         }
         if let Ok(mut guard) = self.conn.try_lock() {
+            // Dropping `ParkedSocket` drops `reclaim_tx`, waking the idle task to close the stream.
             *guard = None;
         }
     }
 
-    /// Rotate an idle socket if it has reached the pre-60-minute lifetime bound.
+    /// Inspect any idle socket before continuation lookup: drop dead, expired,
+    /// or cross-runtime sockets and clear continuation proactively.
     pub async fn prepare_for_request(&self) {
-        let expired = {
-            let guard = self.conn.lock().await;
-            guard
-                .as_ref()
-                .is_some_and(|live| live.opened_at.elapsed() >= self.options.rotate_after)
-        };
-        if expired {
+        let current_runtime = tokio::runtime::Handle::current().id();
+        let stale = {
             let mut guard = self.conn.lock().await;
-            if let Some(mut live) = guard.take() {
-                let _ = live.stream.close(None).await;
-            }
-            drop(guard);
+            let should_drop = guard.as_ref().is_some_and(|parked| {
+                !parked.is_alive()
+                    || parked.opened_at.elapsed() >= self.options.rotate_after
+                    || parked.runtime_id != current_runtime
+            });
+            if should_drop { guard.take() } else { None }
+        };
+        if let Some(parked) = stale {
+            parked.close().await;
             self.clear_continuation();
         }
     }
@@ -240,30 +368,16 @@ impl ResponsesWebSocketSession {
             meta.close_token.clone()
         };
 
-        let current_runtime = tokio::runtime::Handle::current().id();
         let mut conn_guard = self.conn.lock().await;
-        if conn_guard
-            .as_ref()
-            .is_some_and(|live| live.runtime_id != current_runtime)
-        {
-            *conn_guard = None;
-            self.clear_continuation();
-        }
-        if conn_guard.is_none() {
-            let stream = self
-                .connect_websocket_stream(cancel, &close_token, secrets)
-                .await?;
-            *conn_guard = Some(LiveSocket {
-                stream,
-                opened_at: Instant::now(),
-                runtime_id: current_runtime,
-            });
-        }
 
+        // Validate continuation BEFORE reclaiming/connecting so a cleared chain
+        // never opens and immediately discards a fresh socket.
         if let Some(expected) = expected_response_id
             && self.last_response_id().as_deref() != Some(expected)
         {
-            *conn_guard = None;
+            if let Some(parked) = conn_guard.take() {
+                parked.close().await;
+            }
             self.clear_continuation();
             return Err(ProviderError::new(
                 ProviderErrorKind::StreamError,
@@ -273,6 +387,60 @@ impl ResponsesWebSocketSession {
             .with_retryable(true));
         }
 
+        let current_runtime = tokio::runtime::Handle::current().id();
+        let reclaimed = match conn_guard.take() {
+            Some(parked) => parked.reclaim().await,
+            None => None,
+        };
+
+        let mut live = match reclaimed {
+            Some(socket)
+                if socket.runtime_id == current_runtime
+                    && socket.opened_at.elapsed() < self.options.rotate_after =>
+            {
+                socket
+            }
+            Some(mut stale) => {
+                let _ = stale.stream.close(None).await;
+                self.clear_continuation();
+                if expected_response_id.is_some() {
+                    return Err(ProviderError::new(
+                        ProviderErrorKind::StreamError,
+                        "Responses WebSocket continuation changed before request dispatch.",
+                    )
+                    .with_provider(&self.options.provider_id)
+                    .with_retryable(true));
+                }
+                let stream = self
+                    .connect_websocket_stream(cancel, &close_token, secrets)
+                    .await?;
+                LiveSocket {
+                    stream,
+                    opened_at: Instant::now(),
+                    runtime_id: current_runtime,
+                }
+            }
+            None => {
+                if expected_response_id.is_some() {
+                    self.clear_continuation();
+                    return Err(ProviderError::new(
+                        ProviderErrorKind::StreamError,
+                        "Responses WebSocket continuation changed before request dispatch.",
+                    )
+                    .with_provider(&self.options.provider_id)
+                    .with_retryable(true));
+                }
+                let stream = self
+                    .connect_websocket_stream(cancel, &close_token, secrets)
+                    .await?;
+                LiveSocket {
+                    stream,
+                    opened_at: Instant::now(),
+                    runtime_id: current_runtime,
+                }
+            }
+        };
+
         let payload = serde_json::to_string(message).map_err(|err| {
             ProviderError::new(
                 ProviderErrorKind::InvalidRequest,
@@ -281,7 +449,6 @@ impl ResponsesWebSocketSession {
             .with_provider(&self.options.provider_id)
         })?;
 
-        let live = conn_guard.as_mut().expect("connected above");
         let result = receive_terminal(
             &mut live.stream,
             payload,
@@ -294,11 +461,22 @@ impl ResponsesWebSocketSession {
         .await;
 
         match result {
-            Ok(frames) => Ok(frames),
-            Err(err) => {
-                if let Some(mut dropped) = conn_guard.take() {
-                    let _ = dropped.stream.close(None).await;
+            Ok(frames) => {
+                if close_token.is_cancelled() {
+                    let _ = live.stream.close(None).await;
+                    self.clear_continuation();
+                    return Err(ProviderError::new(
+                        ProviderErrorKind::StreamError,
+                        "Responses WebSocket closed before a terminal event.",
+                    )
+                    .with_provider(&self.options.provider_id)
+                    .with_retryable(true));
                 }
+                *conn_guard = Some(ParkedSocket::spawn(live, close_token, self.meta.clone()));
+                Ok(frames)
+            }
+            Err(err) => {
+                let _ = live.stream.close(None).await;
                 self.clear_continuation();
                 Err(err)
             }
