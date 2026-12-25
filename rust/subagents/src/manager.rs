@@ -90,14 +90,14 @@ impl ActiveCleanupGuard {
             forwarder.abort();
         }
         self.manager.path_ownership.release(&self.run_id);
-        if let Some(tx) = self.tx.take() {
-            let _ = tx.send(Some(result));
-        }
         self.manager
             .active
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(&self.run_id);
+        if let Some(tx) = self.tx.take() {
+            let _ = tx.send(Some(result));
+        }
     }
 }
 

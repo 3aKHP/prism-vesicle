@@ -488,6 +488,7 @@ impl AgentStore {
         let path = self.inbox_path(parent_session_id);
         let existed = path.exists();
         let mut file = OpenOptions::new()
+            .read(true)
             .create(true)
             .append(true)
             .open(&path)
