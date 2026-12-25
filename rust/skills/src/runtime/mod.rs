@@ -41,8 +41,10 @@ pub use sources::{
     ResolvedSkillCatalog, catalog_names, resolve_filesystem_skills, resolve_skill_catalog,
 };
 pub use tools::{
-    ActivationBlockStatus, SkillToolResult, SkillToolRuntimeOptions,
-    create_activate_skill_tool_definition, execute_activate_skill, execute_read_skill_resource,
+    ActivationBlockStatus, ENV_HOST_CONFIG_DIR, ENV_SELF_ENTRYPOINT, ENV_SELF_EXECUTABLE,
+    SkillToolResult, SkillToolRuntimeOptions, create_activate_skill_tool_definition,
+    default_self_invocation_env, execute_activate_skill, execute_read_skill_resource,
     execute_run_skill_script, format_skill_activation_block, read_skill_resource_tool_definition,
     resolve_active_skill, resolve_skill_file, run_skill_script_tool_definition,
+    rust_self_invocation_env,
 };

@@ -28,6 +28,42 @@ use crate::{
 
 const POWERSHELL_FLAGS: [&str; 4] = ["-NoLogo", "-NoProfile", "-NonInteractive", "-File"];
 
+pub const ENV_SELF_EXECUTABLE: &str = "VESICLE_SELF_EXECUTABLE";
+pub const ENV_SELF_ENTRYPOINT: &str = "VESICLE_SELF_ENTRYPOINT";
+pub const ENV_HOST_CONFIG_DIR: &str = "VESICLE_HOST_CONFIG_DIR";
+
+/// Build Host-owned self-invocation environment variables for the Rust binary.
+/// `VESICLE_SELF_ENTRYPOINT` is deliberately omitted so bundled wrappers invoke
+/// `executable` directly with zero TypeScript / Bun fallback.
+pub fn rust_self_invocation_env(
+    executable: &Path,
+    config_dir: Option<&Path>,
+) -> Vec<(OsString, OsString)> {
+    let mut vars = vec![(
+        OsString::from(ENV_SELF_EXECUTABLE),
+        executable.as_os_str().to_os_string(),
+    )];
+    if let Some(dir) = config_dir {
+        vars.push((
+            OsString::from(ENV_HOST_CONFIG_DIR),
+            dir.as_os_str().to_os_string(),
+        ));
+    }
+    vars
+}
+
+/// Build the default self-invocation environment for the running Rust host
+/// (`env::current_exe()` and `vesicle_config::user_directory()`).
+pub fn default_self_invocation_env() -> Vec<(OsString, OsString)> {
+    let config_dir = user_directory().ok().map(PathBuf::from);
+    if let Ok(exe) = env::current_exe() {
+        return rust_self_invocation_env(&exe, config_dir.as_deref());
+    }
+    config_dir
+        .map(|dir| vec![(OsString::from(ENV_HOST_CONFIG_DIR), dir.into_os_string())])
+        .unwrap_or_default()
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ActivationBlockStatus {
     Activated,
@@ -75,8 +111,8 @@ pub struct SkillToolRuntimeOptions<'a> {
     pub session_id: Option<&'a str>,
     pub cancellation: ProcessCancellation,
     /// Host-owned additional env vars injected into `run_skill_script` child
-    /// processes (e.g. `VESICLE_SELF_EXECUTABLE`, `VESICLE_SELF_ENTRYPOINT`,
-    /// `VESICLE_HOST_CONFIG_DIR`).
+    /// processes (e.g. `VESICLE_SELF_EXECUTABLE`, `VESICLE_HOST_CONFIG_DIR`;
+    /// `VESICLE_SELF_ENTRYPOINT` is omitted for Rust hosts).
     pub self_invocation_env: Vec<(OsString, OsString)>,
     /// Optional explicit base env override (defaults to filtered `env::vars_os()`).
     pub base_env: Option<Vec<(OsString, OsString)>>,
@@ -694,7 +730,7 @@ pub async fn execute_run_skill_script(
     };
 
     let mut full_argv = interpreter.argv_prefix;
-    full_argv.push(absolute_path.to_string_lossy().into_owned());
+    full_argv.push(script_argv_path(&absolute_path));
     full_argv.extend(script_args);
 
     let call_cancellation = ProcessCancellation::default();
@@ -813,6 +849,23 @@ pub async fn execute_run_skill_script(
     }
 }
 
+#[cfg(windows)]
+fn script_argv_path(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{unc}")
+    } else if let Some(stripped) = raw.strip_prefix(r"\\?\") {
+        stripped.to_owned()
+    } else {
+        raw.into_owned()
+    }
+}
+
+#[cfg(not(windows))]
+fn script_argv_path(path: &Path) -> String {
+    path.to_string_lossy().into_owned()
+}
+
 struct ResolvedInterpreter {
     identity: String,
     argv_prefix: Vec<String>,
@@ -877,23 +930,6 @@ fn resolve_script_interpreter(
     Err(format!(
         "No interpreter is known for \"{shown}\"; supported script extensions: .ps1, .sh, .py, .js, .mjs, .cjs, .ts."
     ))
-}
-
-fn default_self_invocation_env() -> Vec<(OsString, OsString)> {
-    let mut vars = Vec::new();
-    if let Ok(exe) = env::current_exe() {
-        vars.push((
-            OsString::from("VESICLE_SELF_EXECUTABLE"),
-            exe.into_os_string(),
-        ));
-    }
-    if let Ok(config_dir) = user_directory() {
-        vars.push((
-            OsString::from("VESICLE_HOST_CONFIG_DIR"),
-            OsString::from(config_dir),
-        ));
-    }
-    vars
 }
 
 fn resolve_windows_powershell(
