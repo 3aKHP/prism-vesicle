@@ -10,6 +10,8 @@ use std::path::{Path, PathBuf};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
+use buffer::is_altgr_char;
+
 pub use buffer::{
     BufferPool, EDITOR_LRU_CAP, EditorBuffer, FindBarState, GotoBarState, OpenBufferOutcome,
     SaveAsBarState, SaveAsOutcome, SaveOutcome, atomic_write_file, compute_find_matches,
@@ -26,8 +28,8 @@ pub use tree::{
 };
 pub use types::{
     EditorStatusTone, ExternalEditOutcome, FileInodeIdentity, FileStamp, ShellPage, ViewMode,
-    ViewerScrollEdge, WorkspaceDialog, WorkspaceEntryKind, WorkspaceError, WorkspaceFileKind,
-    WorkspaceFocusRegion, WorkspaceMutation,
+    WorkspaceDialog, WorkspaceEntryKind, WorkspaceError, WorkspaceFileKind, WorkspaceFocusRegion,
+    WorkspaceMutation,
 };
 pub use view::{
     WorkspaceRenderOptions, WorkspaceRenderResult, compose_dialog_status, compose_editor_status,
@@ -538,12 +540,7 @@ impl WorkspaceController {
                 }
             }
             KeyCode::Backspace => self.tree.quick_open.backspace(),
-            KeyCode::Char(ch)
-                if !ch.is_control()
-                    && !key
-                        .modifiers
-                        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
-            {
+            KeyCode::Char(ch) if is_printable_bar_char(key, ch) => {
                 let mut buf = [0u8; 4];
                 self.tree.quick_open.append_str(ch.encode_utf8(&mut buf));
             }
@@ -574,12 +571,7 @@ impl WorkspaceController {
             KeyCode::Backspace => self
                 .buffers
                 .find_backspace(self.editor_wrap_width, self.editor_viewport_height),
-            KeyCode::Char(ch)
-                if !ch.is_control()
-                    && !key
-                        .modifiers
-                        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
-            {
+            KeyCode::Char(ch) if is_printable_bar_char(key, ch) => {
                 let mut buf = [0u8; 4];
                 self.buffers.find_append(
                     ch.encode_utf8(&mut buf),
@@ -623,12 +615,7 @@ impl WorkspaceController {
                 self.execute_save_as(&target, false);
             }
             KeyCode::Backspace => self.buffers.save_as_backspace(),
-            KeyCode::Char(ch)
-                if !ch.is_control()
-                    && !key
-                        .modifiers
-                        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
-            {
+            KeyCode::Char(ch) if is_printable_bar_char(key, ch) => {
                 let mut buf = [0u8; 4];
                 self.buffers.save_as_append(ch.encode_utf8(&mut buf));
             }
@@ -678,9 +665,8 @@ impl WorkspaceController {
             WorkspaceDialog::OverwriteConfirm { .. } => match lower_char {
                 Some('o') => {
                     self.dialog = None;
-                    let saved = self.execute_save(true);
-                    if saved && self.close_after_save {
-                        self.close_after_save = false;
+                    let close_after = std::mem::take(&mut self.close_after_save);
+                    if self.execute_save(true) && close_after {
                         self.after_dirty_confirm();
                     }
                 }
@@ -841,24 +827,21 @@ impl WorkspaceController {
                 self.viewer_scroll = self.viewer_scroll.saturating_sub(1);
             }
             KeyCode::Down if no_ctrl_alt => {
-                self.viewer_scroll = self.viewer_scroll.saturating_add(1);
+                let max = self.viewer_max_scroll();
+                self.viewer_scroll = self.viewer_scroll.saturating_add(1).min(max);
             }
             KeyCode::PageUp if no_ctrl_alt => {
                 self.viewer_scroll = self.viewer_scroll.saturating_sub(10);
             }
             KeyCode::PageDown if no_ctrl_alt => {
-                self.viewer_scroll = self.viewer_scroll.saturating_add(10);
+                let max = self.viewer_max_scroll();
+                self.viewer_scroll = self.viewer_scroll.saturating_add(10).min(max);
             }
             KeyCode::Home if no_ctrl_alt => {
                 self.viewer_scroll = 0;
             }
             KeyCode::End if no_ctrl_alt => {
-                let max = self
-                    .open_file
-                    .as_ref()
-                    .and_then(WorkspaceFilePreview::lines)
-                    .map_or(0, |lines| lines.len().saturating_sub(1));
-                self.viewer_scroll = max;
+                self.viewer_scroll = self.viewer_max_scroll();
             }
             _ => {}
         }
@@ -904,15 +887,22 @@ impl WorkspaceController {
         }
 
         if let Some(buf) = self.buffers.active_buffer_mut() {
-            let before_dirty = buf.is_dirty();
+            let before_rev = buf.revision();
             let handled = buf.apply_key(key, self.editor_wrap_width, self.editor_viewport_height);
-            let after_dirty = buf.is_dirty();
-            if handled && after_dirty && (!before_dirty || !self.status_text.is_empty()) {
+            let mutated = buf.revision() != before_rev;
+            if handled && mutated && buf.is_dirty() {
                 self.set_status("", EditorStatusTone::Info);
             }
             return handled;
         }
         true
+    }
+
+    fn viewer_max_scroll(&self) -> usize {
+        self.open_file
+            .as_ref()
+            .and_then(WorkspaceFilePreview::lines)
+            .map_or(0, |lines| lines.len().saturating_sub(1))
     }
 
     fn execute_save(&mut self, force: bool) -> bool {
@@ -1030,6 +1020,14 @@ fn is_save_key(key: KeyEvent) -> bool {
     let shift = key.modifiers.contains(KeyModifiers::SHIFT);
     (ctrl && !alt && !shift && matches!(key.code, KeyCode::Char('s' | 'S')))
         || matches!(key.code, KeyCode::Char('\x13'))
+}
+
+fn is_printable_bar_char(key: KeyEvent, ch: char) -> bool {
+    !ch.is_control()
+        && (!key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+            || is_altgr_char(key, ch))
 }
 
 fn single_line_paste(input: &str) -> String {

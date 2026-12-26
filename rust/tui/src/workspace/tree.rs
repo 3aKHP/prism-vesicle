@@ -86,8 +86,8 @@ pub fn scan_directory(
     rel_dir: &str,
     show_hidden: bool,
 ) -> io::Result<Vec<WorkspaceTreeNode>> {
-    let abs_dir = if rel_dir.is_empty() {
-        root_dir.to_path_buf()
+    let (abs_dir, normalized_rel_dir) = if rel_dir.is_empty() {
+        (root_dir.to_path_buf(), String::new())
     } else {
         let Ok(normalized) = assert_project_relative_path(root_dir, rel_dir) else {
             return Ok(Vec::new());
@@ -97,7 +97,7 @@ pub fn scan_directory(
         {
             return Ok(Vec::new());
         }
-        normalized.abs_path
+        (normalized.abs_path, normalized.rel_path)
     };
 
     let read_dir = match fs::read_dir(&abs_dir) {
@@ -119,10 +119,10 @@ pub fn scan_directory(
         let Ok(meta) = fs::symlink_metadata(&abs_path) else {
             continue;
         };
-        let rel_path = if rel_dir.is_empty() {
+        let rel_path = if normalized_rel_dir.is_empty() {
             name.clone()
         } else {
-            format!("{rel_dir}/{name}")
+            format!("{normalized_rel_dir}/{name}")
         };
         let symlink = is_symlink_or_reparse_meta(&meta);
         let readonly = symlink || meta.permissions().readonly();

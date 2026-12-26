@@ -27,13 +27,6 @@ pub enum ViewMode {
     Preview,
 }
 
-/// Edge-jump targets for the read-only viewer scroller.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum ViewerScrollEdge {
-    Home,
-    End,
-}
-
 /// Semantic severity tone for the Workspace status line.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum EditorStatusTone {

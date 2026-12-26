@@ -7,12 +7,13 @@ use ratatui::backend::TestBackend;
 use tempfile::TempDir;
 use vesicle_tui::theme::{DARK_PALETTE, LIGHT_PALETTE};
 use vesicle_tui::workspace::{
-    BufferPool, EDITOR_LRU_CAP, EditorBuffer, EditorStatusTone, ExternalEditOutcome, FileStamp,
+    BufferPool, EDITOR_LRU_CAP, EditorBuffer, EditorStatusTone, ExternalEditOutcome,
     ImageDimensions, ImageFormat, OVERSIZED_BYTES, OpenBufferOutcome, PREVIEW_LINE_CAP,
     SaveOutcome, ShellPage, ViewMode, WorkspaceController, WorkspaceDialog, WorkspaceEntryKind,
     WorkspaceError, WorkspaceFilePreview, WorkspaceFocusRegion, WorkspaceMutation,
     WorkspaceRenderOptions, assert_project_relative_path, atomic_write_file, build_file_index,
-    compute_find_matches, match_files, read_file_preview, read_file_stamp, render_workspace_page,
+    compute_find_matches, match_files, parse_image_metadata, read_file_preview, read_file_stamp,
+    render_workspace_page, scan_directory,
 };
 
 fn key(code: KeyCode) -> KeyEvent {
@@ -106,6 +107,8 @@ fn path_guard_rejects_escapes_absolute_windows_and_nul_and_normalizes_separators
         r"C:\Windows\win.ini",
         "C:/Windows/win.ini",
         "C:drive-relative.txt",
+        "sub/D:secret.txt",
+        "sub/C:/Windows/win.ini",
         "../outside.txt",
         "workspace/../../outside.txt",
     ] {
@@ -114,6 +117,21 @@ fn path_guard_rejects_escapes_absolute_windows_and_nul_and_normalizes_separators
             "expected path guard to reject {bad:?}"
         );
     }
+
+    // Cross-platform atomic_write_file path guard & build_file_index cap checks.
+    assert!(matches!(
+        atomic_write_file(root, "sub/D:secret.txt", "blocked"),
+        Err(WorkspaceError::AbsolutePath(_))
+    ));
+    fs::create_dir_all(root.join("a")).unwrap();
+    fs::write(root.join("a/one.txt"), "1").unwrap();
+    fs::write(root.join("a/two.txt"), "2").unwrap();
+    assert_eq!(build_file_index(root, false, 1).len(), 1);
+
+    // scan_directory with a trailing slash normalizes child rel_path without double slashes.
+    let scanned = scan_directory(root, "a/", false).unwrap();
+    assert!(scanned.iter().any(|n| n.rel_path == "a/one.txt"));
+    assert!(!scanned.iter().any(|n| n.rel_path.contains("//")));
 }
 
 #[test]
@@ -929,6 +947,7 @@ fn test_backend_renders_80x24_and_140x40_split_editor_quick_open_and_pending_str
     let _ = render_to_string(&ctrl, 12, 4, WorkspaceRenderOptions::new(&DARK_PALETTE));
 }
 
+#[cfg(unix)]
 #[test]
 fn file_stamp_changes_on_atomic_replace_even_when_size_is_identical() {
     let dir = TempDir::new().unwrap();
@@ -941,13 +960,289 @@ fn file_stamp_changes_on_atomic_replace_even_when_size_is_identical() {
     fs::rename(&tmp, &target).unwrap();
     let stamp2 = read_file_stamp(dir.path(), "same_size.txt").unwrap();
 
-    // Verify FileStamp detects atomic replacement (on Unix, inode changes even at same size/mtime).
-    #[cfg(unix)]
     assert_ne!(
         stamp1.inode_identity, stamp2.inode_identity,
         "Unix inode identity must detect atomic rename replacement"
     );
-    let _ = (stamp1, stamp2, FileStamp::from_metadata);
+}
+
+#[test]
+fn altgr_symbols_insert_in_editor_and_bars_while_ctrl_alt_letters_pass_through() {
+    let dir = setup_project();
+    let mut ctrl = WorkspaceController::new(dir.path());
+    ctrl.open_workspace_target(Some("notes.txt")).unwrap();
+    assert!(ctrl.is_editing());
+
+    let altgr = KeyModifiers::CONTROL | KeyModifiers::ALT;
+    for sym in ['\\', '@', '{', '}'] {
+        assert!(
+            ctrl.handle_key(key_mod(KeyCode::Char(sym), altgr)),
+            "AltGr symbol {sym:?} must be accepted by B3 editor"
+        );
+    }
+    assert!(
+        ctrl.buffers
+            .active_buffer()
+            .unwrap()
+            .content()
+            .starts_with(r"\@{}line one")
+    );
+
+    // Ctrl+Alt+S (Stage toggle shortcut) must NOT be swallowed by B3 editor.
+    assert!(
+        !ctrl.handle_key(key_mod(KeyCode::Char('s'), altgr)),
+        "Ctrl+Alt+S must pass through so App can route Stage toggle"
+    );
+
+    // AltGr also works in Find, Save As, and Quick Open bars.
+    ctrl.handle_key(key_mod(KeyCode::Char('f'), KeyModifiers::CONTROL));
+    assert!(ctrl.handle_key(key_mod(KeyCode::Char('@'), altgr)));
+    assert_eq!(ctrl.buffers.find.query, "@");
+    ctrl.handle_key(key(KeyCode::Esc));
+
+    ctrl.handle_key(key_mod(
+        KeyCode::Char('S'),
+        KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+    ));
+    assert!(ctrl.handle_key(key_mod(KeyCode::Char('{'), altgr)));
+    assert_eq!(ctrl.buffers.save_as.draft, "{");
+    ctrl.handle_key(key(KeyCode::Esc));
+
+    ctrl.handle_key(key_mod(KeyCode::Char('p'), KeyModifiers::CONTROL));
+    assert!(ctrl.handle_key(key_mod(KeyCode::Char('@'), altgr)));
+    assert_eq!(ctrl.tree.quick_open.query, "@");
+    ctrl.handle_key(key(KeyCode::Esc));
+}
+
+#[test]
+fn crlf_file_normalizes_for_editing_and_preserves_crlf_on_save() {
+    let dir = TempDir::new().unwrap();
+    fs::write(dir.path().join("win.txt"), "first\r\nsecond\r\n").unwrap();
+
+    let mut ctrl = WorkspaceController::new(dir.path());
+    ctrl.open_workspace_target(Some("win.txt")).unwrap();
+    assert!(ctrl.is_editing());
+    assert!(!ctrl.buffers.is_dirty("win.txt"));
+    assert!(
+        !ctrl
+            .buffers
+            .active_buffer()
+            .unwrap()
+            .content()
+            .contains('\r'),
+        "in-memory editor content must never contain raw CR"
+    );
+
+    // Home/End work cleanly without splitting CRLF; rendered cells contain no CR.
+    ctrl.handle_key(key(KeyCode::End));
+    type_str(&mut ctrl, "!");
+    let (frame, _) = render_to_string(&ctrl, 80, 24, WorkspaceRenderOptions::new(&DARK_PALETTE));
+    assert!(!frame.contains('\r'));
+    assert!(frame.contains("first!"));
+
+    // Atomic save preserves CRLF on disk.
+    ctrl.handle_key(key_mod(KeyCode::Char('s'), KeyModifiers::CONTROL));
+    assert!(!ctrl.buffers.is_dirty("win.txt"));
+    assert_eq!(
+        fs::read_to_string(dir.path().join("win.txt")).unwrap(),
+        "first!\r\nsecond\r\n"
+    );
+}
+
+#[test]
+fn cursor_movement_preserves_status_and_viewer_scroll_clamps_at_eof() {
+    let dir = setup_project();
+    let mut ctrl = WorkspaceController::new(dir.path());
+    ctrl.open_workspace_target(Some("notes.txt")).unwrap();
+
+    // Dirty buffer + visible status error/notice: pure cursor moves MUST NOT erase it.
+    type_str(&mut ctrl, "X");
+    ctrl.set_status("disk warning", EditorStatusTone::Warning);
+    ctrl.handle_key(key(KeyCode::Right));
+    ctrl.handle_key(key(KeyCode::Down));
+    ctrl.handle_key(key(KeyCode::Home));
+    ctrl.handle_key(key(KeyCode::End));
+    assert_eq!(ctrl.status_text(), "disk warning");
+    assert_eq!(ctrl.status_tone(), EditorStatusTone::Warning);
+
+    // An actual content mutation clears the stale status note.
+    type_str(&mut ctrl, "Y");
+    assert_eq!(ctrl.status_text(), "");
+
+    // Read-only viewer scroll clamps cleanly at EOF (never grows unbounded).
+    assert!(ctrl.open_path("workspace/cards/mira.md"));
+    assert_eq!(ctrl.view_mode(), ViewMode::Preview);
+    for _ in 0..50 {
+        ctrl.handle_key(key(KeyCode::PageDown));
+        ctrl.handle_key(key(KeyCode::Down));
+    }
+    let line_count = ctrl
+        .open_file()
+        .and_then(WorkspaceFilePreview::lines)
+        .unwrap()
+        .len();
+    assert!(
+        ctrl.viewer_scroll() < line_count,
+        "viewer_scroll {} must clamp within line_count {line_count}",
+        ctrl.viewer_scroll()
+    );
+}
+
+#[test]
+fn dirty_confirm_chains_overwrite_close_and_save_as_rejects_existing_directory() {
+    let dir = setup_project();
+    let mut ctrl = WorkspaceController::new(dir.path());
+    ctrl.open_workspace_target(Some("notes.txt")).unwrap();
+    type_str(&mut ctrl, "EDITED ");
+
+    // Save As onto an existing directory must fail immediately (never SaveAsOverwrite).
+    ctrl.handle_key(key_mod(
+        KeyCode::Char('S'),
+        KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+    ));
+    type_str(&mut ctrl, "novels");
+    ctrl.handle_key(key(KeyCode::Enter));
+    assert!(ctrl.dialog().is_none());
+    assert_eq!(ctrl.status_tone(), EditorStatusTone::Error);
+    assert!(ctrl.status_text().contains("directory"));
+
+    // DirtyConfirm 'y' hitting an external conflict chains through OverwriteConfirm 'o' to close!
+    let tmp = dir.path().join("notes.ext");
+    fs::write(&tmp, "EXT CHANGE\n").unwrap();
+    fs::rename(&tmp, dir.path().join("notes.txt")).unwrap();
+
+    ctrl.handle_key(key(KeyCode::Esc));
+    assert!(matches!(
+        ctrl.dialog(),
+        Some(WorkspaceDialog::DirtyConfirm { .. })
+    ));
+    ctrl.handle_key(key(KeyCode::Char('y')));
+    assert!(matches!(
+        ctrl.dialog(),
+        Some(WorkspaceDialog::OverwriteConfirm { .. })
+    ));
+    assert!(
+        ctrl.open_file().is_some(),
+        "must not close before overwrite"
+    );
+    ctrl.handle_key(key(KeyCode::Char('o')));
+    assert!(ctrl.dialog().is_none());
+    assert!(ctrl.open_file().is_none(), "close_after_save must complete");
+    assert_eq!(ctrl.focus_region(), WorkspaceFocusRegion::Tree);
+    assert!(
+        fs::read_to_string(dir.path().join("notes.txt"))
+            .unwrap()
+            .starts_with("EDITED ")
+    );
+}
+
+#[test]
+fn image_metadata_handles_valid_and_malformed_headers_without_panicking() {
+    // Valid JPEG with SOF0 (width=320, height=240).
+    let jpeg = vec![
+        0xff, 0xd8, // SOI
+        0xff, 0xe0, 0x00, 0x04, 0x00, 0x00, // APP0 dummy
+        0xff, 0xc0, 0x00, 0x0b, 0x08, // SOF0, len=11, precision=8
+        0x00, 0xf0, // height = 240
+        0x01, 0x40, // width = 320
+        0x03, 0x01, 0x11, 0x00,
+    ];
+    assert_eq!(
+        parse_image_metadata(&jpeg, "photo.jpg"),
+        (
+            ImageFormat::Jpeg,
+            Some(ImageDimensions {
+                width: 320,
+                height: 240
+            })
+        )
+    );
+
+    // Valid WebP VP8X (100x50 -> stored as width-1=99, height-1=49 in 24-bit LE).
+    let mut webp_vp8x = Vec::new();
+    webp_vp8x.extend_from_slice(b"RIFF\x24\x00\x00\x00WEBPVP8X\x0a\x00\x00\x00\x00\x00\x00\x00");
+    webp_vp8x.extend_from_slice(&[99, 0, 0, 49, 0, 0]);
+    assert_eq!(
+        parse_image_metadata(&webp_vp8x, "x.webp"),
+        (
+            ImageFormat::Webp,
+            Some(ImageDimensions {
+                width: 100,
+                height: 50
+            })
+        )
+    );
+
+    // Valid BMP (top-down negative height = -20, width = 40).
+    let mut bmp = vec![0u8; 26];
+    bmp[0] = b'B';
+    bmp[1] = b'M';
+    bmp[18..22].copy_from_slice(&40i32.to_le_bytes());
+    bmp[22..26].copy_from_slice(&(-20i32).to_le_bytes());
+    assert_eq!(
+        parse_image_metadata(&bmp, "pic.bmp"),
+        (
+            ImageFormat::Bmp,
+            Some(ImageDimensions {
+                width: 40,
+                height: 20
+            })
+        )
+    );
+
+    // Malformed / truncated headers & BMP i32::MIN & JPEG seg_len=0/OOB must never panic.
+    let mut bmp_min = vec![0u8; 26];
+    bmp_min[0] = b'B';
+    bmp_min[1] = b'M';
+    bmp_min[18..22].copy_from_slice(&10i32.to_le_bytes());
+    bmp_min[22..26].copy_from_slice(&i32::MIN.to_le_bytes());
+    let (fmt, dims) = parse_image_metadata(&bmp_min, "min.bmp");
+    assert_eq!(fmt, ImageFormat::Bmp);
+    assert_eq!(
+        dims,
+        Some(ImageDimensions {
+            width: 10,
+            height: 1u32 << 31
+        })
+    );
+
+    for (bytes, name) in [
+        (&b"\x89PNG\r\n\x1a\n\x00"[..], "short.png"),
+        (&b"GIF89a\x01"[..], "short.gif"),
+        (&b"RIFF\x00\x00\x00\x00WEBPVP8L\x00"[..], "short.webp"),
+        (&[0xff, 0xd8, 0xff, 0xc0, 0x00, 0x00][..], "zero_len.jpg"),
+        (&[0xff, 0xd8, 0xff, 0xc0, 0xff, 0xff, 0x08][..], "oob.jpg"),
+        (&b"BM\x00\x00"[..], "short.bmp"),
+    ] {
+        let _ = parse_image_metadata(bytes, name);
+    }
+}
+
+#[test]
+fn unicode_case_folding_find_matches_keep_exact_utf8_boundaries_and_render_selection() {
+    let dir = TempDir::new().unwrap();
+    let text = "İ alpha ß ALPHA 中文\n";
+    fs::write(dir.path().join("i18n.txt"), text).unwrap();
+
+    // Preceding `İ` expands in byte length under `.to_lowercase()`, yet offsets stay exact.
+    let matches = compute_find_matches(text, "alpha");
+    assert_eq!(matches.len(), 2);
+    assert_eq!(&text[matches[0].0..matches[0].1], "alpha");
+    assert_eq!(&text[matches[1].0..matches[1].1], "ALPHA");
+
+    let eszett = compute_find_matches(text, "ß");
+    assert_eq!(eszett.len(), 1);
+    assert_eq!(&text[eszett[0].0..eszett[0].1], "ß");
+
+    let mut ctrl = WorkspaceController::new(dir.path());
+    ctrl.open_workspace_target(Some("i18n.txt")).unwrap();
+    ctrl.handle_key(key_mod(KeyCode::Char('f'), KeyModifiers::CONTROL));
+    type_str(&mut ctrl, "alpha");
+    assert_eq!(ctrl.buffers.find.matches.len(), 2);
+    let (frame, _) = render_to_string(&ctrl, 80, 24, WorkspaceRenderOptions::new(&DARK_PALETTE));
+    assert!(frame.contains("find:"));
+    assert!(frame.contains("1/2"));
+    assert!(frame.contains("ALPHA"));
 }
 
 #[test]

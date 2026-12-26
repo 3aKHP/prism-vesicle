@@ -38,6 +38,8 @@ pub struct EditorBuffer {
     path: String,
     content: String,
     saved_snapshot: String,
+    eol_crlf: bool,
+    revision: u64,
     stamp: FileStamp,
     cursor: usize,
     selection: Option<(usize, usize)>,
@@ -47,11 +49,15 @@ pub struct EditorBuffer {
 }
 
 impl EditorBuffer {
-    pub fn new(path: String, content: String, stamp: FileStamp) -> Self {
+    pub fn new(path: String, raw_content: String, stamp: FileStamp) -> Self {
+        let eol_crlf = raw_content.contains("\r\n");
+        let content = normalize_line_endings(&raw_content);
         Self {
             path,
             saved_snapshot: content.clone(),
             content,
+            eol_crlf,
+            revision: 0,
             stamp,
             cursor: 0,
             selection: None,
@@ -67,6 +73,21 @@ impl EditorBuffer {
 
     pub fn content(&self) -> &str {
         &self.content
+    }
+
+    /// Serialized file content preserving original CRLF line endings when present.
+    pub fn content_for_disk(&self) -> String {
+        if self.eol_crlf {
+            self.content.replace('\n', "\r\n")
+        } else {
+            self.content.clone()
+        }
+    }
+
+    /// Monotonic revision counter incremented only when buffer text mutates
+    /// (never on pure cursor movement).
+    pub fn revision(&self) -> u64 {
+        self.revision
     }
 
     pub fn saved_snapshot(&self) -> &str {
@@ -118,17 +139,19 @@ impl EditorBuffer {
         if text.is_empty() {
             return;
         }
+        let normalized = normalize_line_endings(text);
         self.cursor = normalize_grapheme_cursor(&self.content, self.cursor);
         self.push_undo();
-        self.content.insert_str(self.cursor, text);
-        self.cursor += text.len();
+        self.content.insert_str(self.cursor, &normalized);
+        self.cursor += normalized.len();
         self.selection = None;
+        self.revision = self.revision.wrapping_add(1);
     }
 
     /// Bracketed paste: normalizes CRLF/CR to LF, strips non-whitespace
     /// control characters, and inserts as a single atomic undo step.
     pub fn paste_text(&mut self, input: &str) {
-        let normalized = input.replace("\r\n", "\n").replace('\r', "\n");
+        let normalized = normalize_line_endings(input);
         let clean: String = normalized
             .chars()
             .filter(|&ch| !ch.is_control() || matches!(ch, '\n' | '\t'))
@@ -150,6 +173,7 @@ impl EditorBuffer {
         self.content.drain(prev..self.cursor);
         self.cursor = prev;
         self.selection = None;
+        self.revision = self.revision.wrapping_add(1);
     }
 
     /// Delete one whole grapheme cluster after the cursor.
@@ -162,6 +186,7 @@ impl EditorBuffer {
         self.push_undo();
         self.content.drain(self.cursor..next);
         self.selection = None;
+        self.revision = self.revision.wrapping_add(1);
     }
 
     pub fn move_left(&mut self) {
@@ -259,6 +284,7 @@ impl EditorBuffer {
         self.content = prev.content;
         self.cursor = normalize_grapheme_cursor(&self.content, prev.cursor);
         self.selection = None;
+        self.revision = self.revision.wrapping_add(1);
         true
     }
 
@@ -270,14 +296,19 @@ impl EditorBuffer {
         self.content = next.content;
         self.cursor = normalize_grapheme_cursor(&self.content, next.cursor);
         self.selection = None;
+        self.revision = self.revision.wrapping_add(1);
         true
     }
 
     /// Replace buffer contents from disk (preserving one undo step back to the local text).
-    pub fn replace_from_disk(&mut self, new_content: String, new_stamp: FileStamp) {
+    pub fn replace_from_disk(&mut self, new_raw_content: String, new_stamp: FileStamp) {
+        let eol_crlf = new_raw_content.contains("\r\n");
+        let new_content = normalize_line_endings(&new_raw_content);
         if self.content != new_content {
             self.push_undo();
+            self.revision = self.revision.wrapping_add(1);
         }
+        self.eol_crlf = eol_crlf;
         self.saved_snapshot = new_content.clone();
         self.content = new_content;
         self.stamp = new_stamp;
@@ -319,7 +350,14 @@ impl EditorBuffer {
         let alt = key.modifiers.contains(KeyModifiers::ALT);
         let shift = key.modifiers.contains(KeyModifiers::SHIFT);
 
-        let handled = if ctrl && !alt {
+        // Windows AltGr arrives as CONTROL | ALT with a non-letter symbol (e.g. `\`, `@`, `{`, `}`).
+        // Ctrl+Alt+<ASCII letter> (such as Ctrl+Alt+S Stage toggle) still returns false.
+        let handled = if let KeyCode::Char(ch) = key.code
+            && is_altgr_char(key, ch)
+        {
+            self.insert_char(ch);
+            true
+        } else if ctrl && !alt {
             match key.code {
                 KeyCode::Char('z' | 'Z') => {
                     if shift || matches!(key.code, KeyCode::Char('Z')) {
@@ -561,6 +599,7 @@ pub fn atomic_write_file(
         .ok_or_else(|| WorkspaceError::Io("target has no parent directory".to_owned()))?;
     fs::create_dir_all(parent).map_err(|err| WorkspaceError::Io(err.to_string()))?;
 
+    #[cfg(unix)]
     let existing_perms = fs::symlink_metadata(&normalized.abs_path)
         .ok()
         .filter(|meta| !is_symlink_or_reparse_meta(meta) && meta.is_file())
@@ -573,6 +612,7 @@ pub fn atomic_write_file(
     tmp.as_file()
         .sync_all()
         .map_err(|err| WorkspaceError::Io(err.to_string()))?;
+    #[cfg(unix)]
     if let Some(perms) = existing_perms {
         let _ = fs::set_permissions(tmp.path(), perms);
     }
@@ -824,10 +864,10 @@ impl BufferPool {
     }
 
     pub fn save_path(&mut self, rel_path: &str, force: bool) -> SaveOutcome {
-        let Some((content, loaded_stamp)) = self
+        let Some((disk_content, loaded_stamp)) = self
             .buffers
             .get(rel_path)
-            .map(|buf| (buf.content().to_owned(), buf.stamp()))
+            .map(|buf| (buf.content_for_disk(), buf.stamp()))
         else {
             return SaveOutcome::NoActiveBuffer;
         };
@@ -842,7 +882,7 @@ impl BufferPool {
             };
         }
 
-        match atomic_write_file(&self.root_dir, rel_path, &content) {
+        match atomic_write_file(&self.root_dir, rel_path, &disk_content) {
             Ok(new_stamp) => {
                 if let Some(buf) = self.buffers.get_mut(rel_path) {
                     buf.mark_saved(new_stamp);
@@ -857,16 +897,17 @@ impl BufferPool {
         }
     }
 
-    /// Save the active buffer to `target`, rejecting invalid/symlink targets and
-    /// refusing to overwrite an existing different file unless `force_overwrite`.
+    /// Save the active buffer to `target`, rejecting invalid/symlink/directory
+    /// targets and refusing to overwrite an existing different file unless
+    /// `force_overwrite`.
     pub fn commit_save_as(&mut self, target: &str, force_overwrite: bool) -> SaveAsOutcome {
         let Some(old_path) = self.active_path.clone() else {
             return SaveAsOutcome::NoActiveBuffer;
         };
-        let Some(content) = self
+        let Some(disk_content) = self
             .buffers
             .get(&old_path)
-            .map(|buf| buf.content().to_owned())
+            .map(EditorBuffer::content_for_disk)
         else {
             return SaveAsOutcome::NoActiveBuffer;
         };
@@ -877,16 +918,21 @@ impl BufferPool {
             Err(err) => return SaveAsOutcome::InvalidPath(err.to_string()),
         };
 
-        if !force_overwrite
-            && normalized.rel_path != old_path
-            && fs::symlink_metadata(&normalized.abs_path).is_ok()
-        {
-            return SaveAsOutcome::TargetExists {
-                target: normalized.rel_path,
-            };
+        if let Ok(meta) = fs::symlink_metadata(&normalized.abs_path) {
+            if meta.is_dir() {
+                return SaveAsOutcome::InvalidPath(format!(
+                    "target is a directory: {}",
+                    normalized.rel_path
+                ));
+            }
+            if !force_overwrite && normalized.rel_path != old_path {
+                return SaveAsOutcome::TargetExists {
+                    target: normalized.rel_path,
+                };
+            }
         }
 
-        let stamp = match atomic_write_file(&self.root_dir, &normalized.rel_path, &content) {
+        let stamp = match atomic_write_file(&self.root_dir, &normalized.rel_path, &disk_content) {
             Ok(stamp) => stamp,
             Err(err) => return SaveAsOutcome::Error(err.to_string()),
         };
@@ -904,7 +950,7 @@ impl BufferPool {
             }
             self.buffers.insert(
                 new_path.clone(),
-                EditorBuffer::new(new_path.clone(), content, stamp),
+                EditorBuffer::new(new_path.clone(), disk_content, stamp),
             );
             self.promote_mru(&new_path);
             self.active_path = Some(new_path.clone());
@@ -1164,7 +1210,25 @@ impl BufferPool {
     }
 }
 
-// —— grapheme & cursor helpers ——
+// —— grapheme, EOL & keyboard helpers ——
+
+/// Returns `true` when `key` represents a Windows `AltGr` (`CONTROL | ALT`)
+/// non-letter symbol (such as `\`, `@`, `{`, `}`, `[`, `]`, `€`) so international
+/// keyboards work in B3 editor and text input bars without stealing `Ctrl+Alt+<letter>`
+/// shortcuts such as `Ctrl+Alt+S`.
+pub(crate) fn is_altgr_char(key: KeyEvent, ch: char) -> bool {
+    key.modifiers
+        .contains(KeyModifiers::CONTROL | KeyModifiers::ALT)
+        && !ch.is_control()
+        && !ch.is_ascii_alphabetic()
+}
+
+fn normalize_line_endings(input: &str) -> String {
+    if !input.contains('\r') {
+        return input.to_owned();
+    }
+    input.replace("\r\n", "\n").replace('\r', "\n")
+}
 
 pub(crate) fn normalize_grapheme_cursor(value: &str, cursor: usize) -> usize {
     let clamped = cursor.min(value.len());

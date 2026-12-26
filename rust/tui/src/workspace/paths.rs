@@ -42,7 +42,12 @@ pub fn assert_project_relative_path(
                     return Err(WorkspaceError::EscapesProjectRoot(rel_path.to_owned()));
                 }
             }
-            segment => segments.push(segment),
+            segment => {
+                if has_windows_drive_prefix(segment) {
+                    return Err(WorkspaceError::AbsolutePath(rel_path.to_owned()));
+                }
+                segments.push(segment);
+            }
         }
     }
 
