@@ -496,8 +496,8 @@ def sample_cli_peak_memory(
         "wallMs": round(wall_ms, 3),
         "stdoutBytes": len(stdout_bytes),
         "samples": samples,
-        "maxTreeRssKiB": peak_rss if samples > 0 else None,
-        "maxTreeHwmKiB": peak_hwm if samples > 0 else None,
+        "maxTreeRssKiB": peak_rss if peak_rss > 0 else None,
+        "maxTreeHwmKiB": peak_hwm if peak_hwm > 0 else None,
     }
 
 
