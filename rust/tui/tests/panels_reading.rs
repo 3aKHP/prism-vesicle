@@ -28,13 +28,15 @@ use vesicle_tui::{
         SessionPendingGate, SessionPendingPermission, SessionPickerOutcome, SessionPickerState,
         SessionSummary, ShellPage, SkillCatalogItem, SkillPickerOutcome, SkillPickerState,
         TwoStageConfirmOutcome, YoloPromptState, composer_enter_blocked_by_pending_decision,
-        dispatch_bottom_surface_key, live_reading_kinds, pending_decision_kind,
-        pending_decision_strip, render_bottom_surface, render_pending_decision_strip,
+        dispatch_bottom_surface_key, is_altgr_printable, live_reading_kinds, pending_decision_kind,
+        pending_decision_strip, render_bottom_surface, render_gate_prompt,
+        render_pending_decision_strip, render_question_prompt, render_rewind_picker,
         resolve_bottom_surface_mode, sync_reader_for_surface,
     },
     reading::{
         ReadingBlock, ReadingController, ReadingDocument, ReadingProjectionOptions,
-        build_reading_rows, expanded_reading_area, project_reading_document, render_reading_view,
+        build_reading_rows, expanded_reading_area, project_reading_document, reading_text,
+        render_reading_view,
     },
     theme::{ThemeMode, ThemePalette},
 };
@@ -1183,18 +1185,12 @@ fn pickers_enforce_read_only_branch_confirm_rewind_current_row_and_quality_chang
         other => panic!("expected Selected, got {other:?}"),
     }
 
-    // 4. Skill picker with optional task input.
+    // 4. Skill picker selects and activates catalog item matching TS OptionPicker.
     let mut skill = SkillPickerState::new(sample_skills());
-    let _ = skill.handle_key(press(KeyCode::Down), Some(60));
-    let _ = skill.handle_key(press(KeyCode::Char('c')), Some(60));
-    let _ = skill.handle_key(press(KeyCode::Char('h')), Some(60));
-    let _ = skill.handle_key(press(KeyCode::Char('1')), Some(60));
+    let _ = skill.handle_key(press(KeyCode::Down));
     assert_eq!(
-        skill.handle_key(press(KeyCode::Enter), Some(60)),
-        SkillPickerOutcome::Activate {
-            name: "scene-linter".to_owned(),
-            task: Some("ch1".to_owned()),
-        }
+        skill.handle_key(press(KeyCode::Enter)),
+        SkillPickerOutcome::Activate("scene-linter".to_owned())
     );
 
     // 5. Model picker 2-stage provider -> model -> Selected, Esc steps back.
@@ -1477,4 +1473,470 @@ fn all_13_surfaces_project_reading_and_render_cleanly_at_80x24() {
         .expect("draw pending strip");
     let strip_frame = buffer_text(&terminal);
     assert!(strip_frame.contains("◆ Pending Permission decision on Chat (Ctrl+O to answer)"));
+}
+
+#[test]
+fn cjk_multibyte_editing_invalid_cursor_boundary_and_resize_anchor_preservation() {
+    let palette = ThemePalette::for_mode(ThemeMode::Dark);
+
+    // 1. Mid-UTF-8-char cursor in Gate inline feedback & Rewind summarize never panics,
+    //    and long CJK input keeps the cursor glyph visible inside the 1-line window.
+    let mut gate = GatePromptState::new(sample_gate(false));
+    assert!(gate.handle_paste("中文长说明继续推进并且同时检查第三章与第四章人物动机的一致性问题"));
+    // Deliberately point cursor into the middle of a 3-byte UTF-8 character.
+    gate.feedback.cursor = 2;
+    let mut terminal = Terminal::new(TestBackend::new(80, 12)).expect("backend");
+    terminal
+        .draw(|frame| {
+            render_gate_prompt(
+                frame.area(),
+                frame.buffer_mut(),
+                &gate,
+                PromptZone::Options,
+                palette,
+            );
+        })
+        .expect("draw gate mid-char cursor");
+
+    // Cursor at end of a long CJK string stays visible in the compact feedback line.
+    gate.feedback.cursor = gate.feedback.value.len();
+    terminal
+        .draw(|frame| {
+            render_gate_prompt(
+                frame.area(),
+                frame.buffer_mut(),
+                &gate,
+                PromptZone::Options,
+                palette,
+            );
+        })
+        .expect("draw gate end cursor");
+    let frame = buffer_text(&terminal);
+    assert!(
+        frame.contains('▏'),
+        "cursor glyph must stay visible on long CJK feedback: {frame}"
+    );
+
+    // Rewind summarize with mid-char cursor + relative timestamp + restore_description.
+    let mut rewind = RewindPickerState::new(sample_rewind_points(), true);
+    // Uppercase 'K' without SHIFT jumps to index 0; uppercase 'J' jumps to (current).
+    let _ = rewind.handle_key(press(KeyCode::Char('K')), Some(60));
+    assert_eq!(rewind.selected, 0);
+    let _ = rewind.handle_key(press(KeyCode::Char('J')), Some(60));
+    assert_eq!(rewind.selected, 2);
+    let _ = rewind.handle_key(press(KeyCode::Char('K')), Some(60));
+    let _ = rewind.handle_key(press(KeyCode::Enter), Some(60));
+    // Move to Summarize (index 3) and set CJK feedback with mid-char cursor.
+    for _ in 0..3 {
+        let _ = rewind.handle_key(press(KeyCode::Down), Some(60));
+    }
+    rewind
+        .summary_feedback
+        .paste_text("保留前两章中文主线设定并总结后续内容");
+    rewind.summary_feedback.cursor = 4; // mid-char byte offset
+    terminal
+        .draw(|frame| {
+            render_rewind_picker(frame.area(), frame.buffer_mut(), &rewind, palette);
+        })
+        .expect("draw rewind summarize");
+    let rewind_frame = buffer_text(&terminal);
+    assert!(rewind_frame.contains("Messages after this point will be summarized."));
+    assert!(rewind_frame.contains("ago") || rewind_frame.contains("just now"));
+
+    // 2. CJK multi-byte resize anchor preservation 80 -> 120 -> 80.
+    let cjk_doc = ReadingDocument::new(
+        BottomSurfaceKind::Gate,
+        "cjk-resize",
+        "gate",
+        "中文阅读锚点测试",
+        vec![
+            ReadingBlock::Markdown(
+                "第一段包含足够长的中文叙事文本，用来验证在八十列宽度下换行到多行、而在一百二十列宽度下合并后的逻辑锚点稳定性与精确回退。".to_owned(),
+            ),
+            ReadingBlock::Literal(
+                "第二段字面内容：角色档案与章节大纲在宽度变化前后必须保持精确块与字符偏移锚定，避免阅读器跳回顶部或错位到其他段落。".to_owned(),
+            ),
+            ReadingBlock::Literal(
+                (1..=16)
+                    .map(|i| format!("尾部第 {i} 行内容"))
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            ),
+        ],
+        true,
+        true,
+    );
+    let mut reader = ReadingController::new();
+    reader.sync(Some(cjk_doc), &[BottomSurfaceKind::Gate], 80, 8, palette);
+    assert!(reader.handle_key(press(KeyCode::Tab)));
+    assert!(reader.scroll_wheel(3));
+    let start_80 = reader.start();
+    let anchor_80 = reader.anchor().cloned().expect("cjk anchor");
+    reader.relayout(120, 8, palette);
+    assert_eq!(reader.anchor(), Some(&anchor_80));
+    reader.relayout(80, 8, palette);
+    assert_eq!(reader.start(), start_80);
+    assert_eq!(reader.anchor(), Some(&anchor_80));
+}
+
+#[test]
+fn windows_altgr_printable_works_while_ctrl_alt_s_remains_shortcut() {
+    let altgr =
+        |ch: char| KeyEvent::new(KeyCode::Char(ch), KeyModifiers::CONTROL | KeyModifiers::ALT);
+
+    assert!(is_altgr_printable(altgr('@')));
+    assert!(is_altgr_printable(altgr('\\')));
+    assert!(is_altgr_printable(altgr('{')));
+    assert!(!is_altgr_printable(altgr('s')));
+    assert!(!is_altgr_printable(altgr('S')));
+
+    // 1. Gate: AltGr '@' auto-arms Confirm note; Ctrl+Alt+S does NOT arm or insert.
+    let mut gate = GatePromptState::new(sample_gate(false));
+    assert_eq!(
+        gate.handle_key(altgr('s'), Some(60)),
+        GatePromptOutcome::Ignored
+    );
+    assert!(!gate.composer_is_active());
+    assert!(gate.feedback.value.is_empty());
+
+    assert_eq!(
+        gate.handle_key(altgr('@'), Some(60)),
+        GatePromptOutcome::Handled
+    );
+    assert_eq!(
+        gate.handle_key(altgr('{'), Some(60)),
+        GatePromptOutcome::Handled
+    );
+    assert_eq!(gate.feedback_mode, Some(GateFocusTarget::Confirm));
+    assert_eq!(gate.feedback.value, "@{");
+
+    // 2. Permission: Allow swallows AltGr '@'; Reject inserts AltGr '\\' and '@'.
+    let mut perm = PermissionPromptState::new(sample_permission_shell());
+    assert_eq!(
+        perm.handle_key(altgr('@'), Some(60)),
+        PermissionPromptOutcome::Handled
+    );
+    assert!(perm.feedback.value.is_empty());
+    let _ = perm.handle_key(press(KeyCode::Down), Some(60));
+    assert_eq!(perm.focused, GateFocusTarget::Reject);
+    assert_eq!(
+        perm.handle_key(altgr('\\'), Some(60)),
+        PermissionPromptOutcome::Handled
+    );
+    assert_eq!(
+        perm.handle_key(altgr('@'), Some(60)),
+        PermissionPromptOutcome::Handled
+    );
+    assert_eq!(perm.feedback.value, "\\@");
+    // Ctrl+Alt+S is ignored rather than typed.
+    assert_eq!(
+        perm.handle_key(altgr('s'), Some(60)),
+        PermissionPromptOutcome::Ignored
+    );
+    assert_eq!(perm.feedback.value, "\\@");
+
+    // 3. Question freeform: AltGr '@' inserts; Ctrl+Alt+S ignored.
+    let mut q = QuestionPromptState::new(sample_question());
+    let _ = q.handle_key(press(KeyCode::Down), Some(60));
+    let _ = q.handle_key(press(KeyCode::Down), Some(60));
+    assert_eq!(
+        q.handle_key(altgr('@'), Some(60)),
+        QuestionPromptOutcome::Handled
+    );
+    assert_eq!(
+        q.handle_key(altgr('s'), Some(60)),
+        QuestionPromptOutcome::Ignored
+    );
+    assert_eq!(q.freeform.value, "@");
+}
+
+#[test]
+fn reading_obscured_temporary_cover_and_unterminated_csi_boundaries() {
+    let palette = ThemePalette::for_mode(ThemeMode::Dark);
+    let registry = sample_registry();
+    let ctx = DispatchContext {
+        width: 80,
+        bottom_height: 11,
+        reading_height: 20,
+        registry: Some(&registry),
+        palette,
+    };
+
+    // Unterminated CSI sequence must NOT swallow across `\n`.
+    assert_eq!(reading_text("\x1b[31mred\x1b[0m"), "red");
+    assert_eq!(reading_text("\x1b[123\nnext line"), "\nnext line");
+
+    let mut page = ShellPage::Chat;
+    let mut state = BottomSurfaceState {
+        gate: Some(GatePromptState::new(sample_gate(true))),
+        ..Default::default()
+    };
+    let mut reader = ReadingController::new();
+
+    // Enter reading and scroll to line 4.
+    assert_eq!(
+        dispatch_bottom_surface_key(
+            press(KeyCode::Tab),
+            &mut page,
+            &mut state,
+            &mut reader,
+            &ctx
+        ),
+        BottomSurfaceDispatch::ReadingHandled
+    );
+    assert!(reader.scroll_wheel(4));
+    assert_eq!(reader.start(), 4);
+
+    // Obscuring (e.g. BTW overlay) hides reader and blocks Tab/scroll without losing anchor.
+    reader.set_obscured(true);
+    assert!(!reader.is_available());
+    assert!(!reader.is_active());
+    assert!(!reader.is_expanded());
+    assert!(!reader.scroll_wheel(2));
+    assert!(!reader.handle_key(press(KeyCode::Tab)));
+
+    reader.set_obscured(false);
+    assert!(reader.is_active());
+    assert!(reader.is_expanded());
+    assert_eq!(reader.start(), 4);
+
+    // Temporary cover by a higher-priority live modal (YOLO) preserves underlying Gate reader.
+    state.yolo = Some(YoloPromptState::new());
+    sync_reader_for_surface(&state, page, &mut reader, &ctx);
+    assert_eq!(reader.document().unwrap().kind, BottomSurfaceKind::Yolo);
+    assert!(!reader.is_active());
+
+    // Closing YOLO restores Gate reader at its exact scrolled row!
+    state.yolo = None;
+    sync_reader_for_surface(&state, page, &mut reader, &ctx);
+    assert_eq!(reader.document().unwrap().kind, BottomSurfaceKind::Gate);
+    assert!(reader.is_active());
+    assert!(reader.is_expanded());
+    assert_eq!(reader.start(), 4);
+}
+
+#[test]
+fn question_folding_parity_hint_height_post_mutation_sync_quality_strip_and_shift_enter() {
+    let palette = ThemePalette::for_mode(ThemeMode::Dark);
+    let registry = sample_registry();
+
+    // 1. QuestionPrompt 4-line question at min_panel_height folds in renderer AND sets doc.hidden = true.
+    let q_state = QuestionPromptState::new(sample_question());
+    let min_h = q_state.min_panel_height();
+    let doc = project_reading_document(
+        &vesicle_tui::panels::BottomSurfaceMode::Question(&q_state),
+        &ReadingProjectionOptions {
+            width: 80,
+            height: min_h,
+            registry: Some(&registry),
+        },
+    )
+    .expect("question doc");
+    assert!(
+        doc.hidden,
+        "4-line question folded at min_panel_height={min_h} must set doc.hidden=true"
+    );
+
+    let mut terminal = Terminal::new(TestBackend::new(80, min_h)).expect("backend");
+    terminal
+        .draw(|frame| {
+            render_question_prompt(
+                frame.area(),
+                frame.buffer_mut(),
+                &q_state,
+                PromptZone::Options,
+                palette,
+            );
+        })
+        .expect("draw question at min height");
+    let q_frame = buffer_text(&terminal);
+    assert!(
+        q_frame.contains("Tab to read"),
+        "4-line question must render folded indicator at min_panel_height={min_h}: {q_frame}"
+    );
+
+    // 2. Post-mutation reader sync & bottom_height - 1 hint reservation:
+    //    Moving selection in ModelPicker immediately updates reader.document() on the same dispatch!
+    let mut page = ShellPage::Chat;
+    let mut state = BottomSurfaceState {
+        model: Some(ModelPickerState::new()),
+        ..Default::default()
+    };
+    let mut reader = ReadingController::new();
+    let ctx = DispatchContext {
+        width: 80,
+        bottom_height: 8,
+        reading_height: 20,
+        registry: Some(&registry),
+        palette,
+    };
+    sync_reader_for_surface(&state, page, &mut reader, &ctx);
+    assert_eq!(reader.document().unwrap().key, "Provider:openai");
+
+    assert_eq!(
+        dispatch_bottom_surface_key(
+            press(KeyCode::Down),
+            &mut page,
+            &mut state,
+            &mut reader,
+            &ctx,
+        ),
+        BottomSurfaceDispatch::Model(ModelPickerOutcome::Handled)
+    );
+    assert_eq!(
+        reader.document().unwrap().key,
+        "Provider:anthropic",
+        "reader must sync immediately after modal mutation (never 1 frame stale)"
+    );
+
+    // 3. Quality pending strip English text does not duplicate "decision",
+    //    and Shift+Enter passes through on Workspace while plain Enter is blocked.
+    let mut ws_state = BottomSurfaceState {
+        quality: Some(QualityDecisionPromptState::new(sample_quality_decision(
+            true,
+        ))),
+        suppress_decision_panels: true,
+        ..Default::default()
+    };
+    let strip = pending_decision_strip(&ws_state, ShellPage::Workspace, 80, Locale::En)
+        .expect("quality strip");
+    assert_eq!(
+        strip,
+        "◆ Pending Quality decision on Chat (Ctrl+O to answer)"
+    );
+    let mut ws_page = ShellPage::Workspace;
+    let mut ws_reader = ReadingController::new();
+    assert_eq!(
+        dispatch_bottom_surface_key(
+            press(KeyCode::Enter),
+            &mut ws_page,
+            &mut ws_state,
+            &mut ws_reader,
+            &ctx,
+        ),
+        BottomSurfaceDispatch::ComposerEnterBlocked
+    );
+    assert_eq!(
+        dispatch_bottom_surface_key(
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT),
+            &mut ws_page,
+            &mut ws_state,
+            &mut ws_reader,
+            &ctx,
+        ),
+        BottomSurfaceDispatch::PassToComposer
+    );
+}
+
+#[test]
+fn degenerate_and_tiny_rects_never_panic_across_all_panels_and_reader() {
+    let palette = ThemePalette::for_mode(ThemeMode::Dark);
+    let registry = sample_registry();
+    let all_states: Vec<BottomSurfaceState> = vec![
+        BottomSurfaceState {
+            yolo: Some(YoloPromptState::new()),
+            ..Default::default()
+        },
+        BottomSurfaceState {
+            migration_review: Some(MigrationPromptState::new(sample_migration_report(
+                MigrationVerdict::Warning,
+            ))),
+            ..Default::default()
+        },
+        BottomSurfaceState {
+            permission: Some(PermissionPromptState::new(sample_permission_shell())),
+            ..Default::default()
+        },
+        BottomSurfaceState {
+            quality: Some(QualityDecisionPromptState::new(sample_quality_decision(
+                true,
+            ))),
+            ..Default::default()
+        },
+        BottomSurfaceState {
+            question: Some(QuestionPromptState::new(sample_question())),
+            ..Default::default()
+        },
+        BottomSurfaceState {
+            gate: Some(GatePromptState::new(sample_gate(true))),
+            ..Default::default()
+        },
+        BottomSurfaceState {
+            rewind: Some(RewindPickerState::new(sample_rewind_points(), true)),
+            ..Default::default()
+        },
+        BottomSurfaceState {
+            branch: Some(BranchPickerState::new(sample_branch_tree())),
+            ..Default::default()
+        },
+        BottomSurfaceState {
+            session: Some(SessionPickerState::new(sample_sessions())),
+            ..Default::default()
+        },
+        BottomSurfaceState {
+            skill_picker: Some(SkillPickerState::new(sample_skills())),
+            ..Default::default()
+        },
+        BottomSurfaceState {
+            quality_rewrite_confirm: Some(QualityRewriteConfirmState::new(QualityJudgeCandidate {
+                provider_alias: "openai".to_owned(),
+                model_id: "gpt-5".to_owned(),
+                judge_timeout_ms: 45_000,
+            })),
+            ..Default::default()
+        },
+        BottomSurfaceState {
+            quality_picker: Some(QualityPickerState::from_active_fallback(
+                ExperimentalQualityMode::Observe,
+                "openai",
+                "gpt-5",
+            )),
+            ..Default::default()
+        },
+        BottomSurfaceState {
+            model: Some(ModelPickerState::new()),
+            ..Default::default()
+        },
+    ];
+
+    let mut reader = ReadingController::new();
+    let doc = project_reading_document(
+        &resolve_bottom_surface_mode(&all_states[5]),
+        &ReadingProjectionOptions {
+            width: 80,
+            height: 10,
+            registry: Some(&registry),
+        },
+    )
+    .expect("gate doc");
+    reader.sync(Some(doc), &[BottomSurfaceKind::Gate], 80, 10, palette);
+    assert!(reader.handle_key(press(KeyCode::Tab)));
+
+    for (w, h) in [(0u16, 0u16), (1, 1), (4, 3)] {
+        let mut terminal = Terminal::new(TestBackend::new(w.max(1), h.max(1))).expect("backend");
+        let rect = Rect::new(0, 0, w, h);
+        terminal
+            .draw(|frame| {
+                for state in &all_states {
+                    let render_ctx = BottomSurfaceRenderContext {
+                        page: ShellPage::Chat,
+                        zone: PromptZone::Options,
+                        reading_available: true,
+                        registry: Some(&registry),
+                        palette,
+                    };
+                    let _ = render_bottom_surface(rect, frame.buffer_mut(), state, &render_ctx);
+                }
+                render_reading_view(rect, frame.buffer_mut(), &reader, palette, Locale::En);
+                render_pending_decision_strip(
+                    rect,
+                    frame.buffer_mut(),
+                    &all_states[2],
+                    ShellPage::Workspace,
+                    palette,
+                    Locale::En,
+                );
+            })
+            .expect("draw tiny rect");
+    }
 }

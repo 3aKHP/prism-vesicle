@@ -128,9 +128,25 @@ pub fn is_down_key(key: KeyEvent) -> bool {
             && matches!(key.code, KeyCode::Char('n' | 'N')))
 }
 
+/// Windows reports AltGr-produced characters (such as `@`, `\`, `{`, `}`, `|`,
+/// `~`) with `CONTROL | ALT` modifiers. Treat non-control, non-ASCII-alphabetic
+/// characters under `CONTROL | ALT` as printable text so shortcuts like
+/// `Ctrl+Alt+S` remain shortcuts while AltGr typing works in prompt notes.
+pub fn is_altgr_printable(key: KeyEvent) -> bool {
+    if matches!(key.kind, KeyEventKind::Release) {
+        return false;
+    }
+    key.modifiers
+        .contains(KeyModifiers::CONTROL | KeyModifiers::ALT)
+        && matches!(key.code, KeyCode::Char(ch) if !ch.is_control() && !ch.is_ascii_alphabetic())
+}
+
 pub fn is_plain_printable_key(key: KeyEvent) -> bool {
     if matches!(key.kind, KeyEventKind::Release) {
         return false;
+    }
+    if is_altgr_printable(key) {
+        return true;
     }
     if key
         .modifiers
@@ -139,6 +155,14 @@ pub fn is_plain_printable_key(key: KeyEvent) -> bool {
         return false;
     }
     matches!(key.code, KeyCode::Char(ch) if !ch.is_control())
+}
+
+pub(crate) fn normalize_composer_key(mut key: KeyEvent) -> KeyEvent {
+    if is_altgr_printable(key) {
+        key.modifiers
+            .remove(KeyModifiers::CONTROL | KeyModifiers::ALT);
+    }
+    key
 }
 
 pub fn is_tab_key(key: KeyEvent) -> bool {
@@ -211,7 +235,6 @@ pub enum PermissionPromptOutcome {
 #[derive(Clone, Debug, PartialEq)]
 pub struct PermissionPromptState {
     pub request: PermissionRequest,
-    pub is_child_agent: bool,
     pub focused: GateFocusTarget,
     pub feedback: ComposerState,
     pub busy: bool,
@@ -219,14 +242,16 @@ pub struct PermissionPromptState {
 
 impl PermissionPromptState {
     pub fn new(request: PermissionRequest) -> Self {
-        let is_child_agent = request.agent.is_some();
         Self {
             request,
-            is_child_agent,
             focused: GateFocusTarget::Confirm,
             feedback: ComposerState::new(),
             busy: false,
         }
+    }
+
+    pub fn is_child_agent(&self) -> bool {
+        self.request.agent.is_some()
     }
 
     pub fn kind(&self) -> PermissionPromptKind {
@@ -234,7 +259,7 @@ impl PermissionPromptState {
             PermissionPromptKind::HostCommand
         } else if self.request.permission_class == PermissionClass::SkillExec {
             PermissionPromptKind::SkillScript
-        } else if self.request.agent.is_some() || self.is_child_agent {
+        } else if self.is_child_agent() {
             PermissionPromptKind::ChildAgent
         } else if self.request.tool_name.starts_with("mcp__")
             || self.request.tool_name.contains(':')
@@ -286,14 +311,14 @@ impl PermissionPromptState {
     }
 
     pub fn is_reading_enabled(&self) -> bool {
-        !self.busy || self.is_child_agent
+        !self.busy || self.is_child_agent()
     }
 
     pub fn handle_key(&mut self, key: KeyEvent, columns: Option<usize>) -> PermissionPromptOutcome {
         if matches!(key.kind, KeyEventKind::Release) {
             return PermissionPromptOutcome::Ignored;
         }
-        if self.busy && !self.is_child_agent {
+        if self.busy && !self.is_child_agent() {
             return PermissionPromptOutcome::Ignored;
         }
         if is_tab_key(key) {
@@ -306,7 +331,9 @@ impl PermissionPromptState {
         }
 
         if self.focused == GateFocusTarget::Reject {
-            let outcome = self.feedback.apply_key(key, columns);
+            let outcome = self
+                .feedback
+                .apply_key(normalize_composer_key(key), columns);
             if outcome.handled {
                 if let Some(action) = outcome.action {
                     match action {
@@ -346,7 +373,7 @@ impl PermissionPromptState {
     }
 
     pub fn handle_paste(&mut self, text: &str) -> bool {
-        if self.busy && !self.is_child_agent {
+        if self.busy && !self.is_child_agent() {
             return false;
         }
         if self.focused == GateFocusTarget::Reject {
@@ -429,7 +456,7 @@ pub fn render_permission_prompt(
         .as_ref()
         .is_some_and(|plan| !plan.executable_path.is_empty());
     let reject_composer_rows: usize = if state.focused == GateFocusTarget::Reject {
-        1
+        2
     } else {
         0
     };
@@ -811,7 +838,9 @@ impl GatePromptState {
             if type_to_note {
                 self.feedback_mode = Some(GateFocusTarget::Confirm);
             }
-            let outcome = self.feedback.apply_key(key, columns);
+            let outcome = self
+                .feedback
+                .apply_key(normalize_composer_key(key), columns);
             if outcome.handled {
                 if let Some(action) = outcome.action {
                     match action {
@@ -1128,7 +1157,9 @@ impl QuestionPromptState {
                     self.request.header
                 ));
             }
-            let outcome = self.freeform.apply_key(key, columns);
+            let outcome = self
+                .freeform
+                .apply_key(normalize_composer_key(key), columns);
             if !outcome.handled {
                 return QuestionPromptOutcome::Ignored;
             }
@@ -1181,6 +1212,35 @@ impl QuestionPromptState {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct QuestionLayoutBudget {
+    pub composer_rows: usize,
+    pub option_capacity: usize,
+    pub question_budget: usize,
+}
+
+/// Shared row budget for `render_question_prompt` and `project_reading_document`
+/// matching `src/tui/QuestionPrompt.tsx` (`panel_height` is the bordered height).
+pub fn question_layout_budget(
+    panel_height: usize,
+    option_count: usize,
+    composer_active: bool,
+) -> QuestionLayoutBudget {
+    let composer_rows = if composer_active { 2 } else { 0 };
+    let option_capacity = panel_height
+        .saturating_sub(4 + composer_rows)
+        .min(option_count)
+        .max(1);
+    let question_budget = panel_height
+        .saturating_sub(3 + option_capacity + composer_rows)
+        .max(1);
+    QuestionLayoutBudget {
+        composer_rows,
+        option_capacity,
+        question_budget,
+    }
+}
+
 pub fn render_question_prompt(
     area: Rect,
     buf: &mut Buffer,
@@ -1202,15 +1262,13 @@ pub fn render_question_prompt(
     }
 
     let content_width = usize::from(inner.width).saturating_sub(2).max(8);
-    let inner_height = usize::from(inner.height);
-    let composer_rows = if state.composer_is_active() { 1 } else { 0 };
-    let option_capacity = inner_height
-        .saturating_sub(2 + composer_rows)
-        .min(state.request.options.len())
-        .max(1);
-    let question_budget = inner_height
-        .saturating_sub(1 + option_capacity + composer_rows)
-        .clamp(1, QUESTION_TEXT_LINE_BUDGET);
+    let budget = question_layout_budget(
+        usize::from(area.height),
+        state.request.options.len(),
+        state.composer_is_active(),
+    );
+    let option_capacity = budget.option_capacity;
+    let question_budget = budget.question_budget;
 
     let question_window = prompt_body_window(
         wrap_display_lines(
@@ -2032,6 +2090,81 @@ fn confirm_choice_line(
     Line::from(Span::styled(format!("{prefix} {label}"), style))
 }
 
+pub(crate) fn floor_char_boundary(s: &str, index: usize) -> usize {
+    let mut idx = index.min(s.len());
+    while idx > 0 && !s.is_char_boundary(idx) {
+        idx -= 1;
+    }
+    idx
+}
+
+/// Format a single-line inline input window with UTF-8 char-boundary safety,
+/// ensuring the cursor glyph remains visible even when the text exceeds `max_width`.
+pub(crate) fn format_cursor_window(
+    value: &str,
+    cursor: usize,
+    max_width: usize,
+    show_cursor: bool,
+) -> String {
+    let limit = max_width.max(4);
+    let safe_cursor = floor_char_boundary(value, cursor);
+    let before = value[..safe_cursor].replace(['\r', '\n'], " ");
+    let after = value[safe_cursor..].replace(['\r', '\n'], " ");
+
+    let mut tokens: Vec<(String, usize)> = Vec::new();
+    for g in unicode_segmentation::UnicodeSegmentation::graphemes(before.as_str(), true) {
+        tokens.push((g.to_owned(), display_width(g)));
+    }
+    let cursor_idx = tokens.len();
+    if show_cursor {
+        tokens.push(("▏".to_owned(), display_width("▏")));
+    }
+    for g in unicode_segmentation::UnicodeSegmentation::graphemes(after.as_str(), true) {
+        tokens.push((g.to_owned(), display_width(g)));
+    }
+
+    let total_width: usize = tokens.iter().map(|(_, w)| *w).sum();
+    if total_width <= limit {
+        return tokens.into_iter().map(|(s, _)| s).collect();
+    }
+
+    // Keep the cursor token inside the visible display-width slice.
+    let anchor_end = if show_cursor {
+        (cursor_idx + 1).min(tokens.len())
+    } else {
+        cursor_idx.min(tokens.len())
+    };
+    let mut start = 0usize;
+    let mut prefix_width: usize = tokens[..anchor_end].iter().map(|(_, w)| *w).sum();
+    while start < cursor_idx && prefix_width > limit.saturating_sub(1) {
+        prefix_width = prefix_width.saturating_sub(tokens[start].1);
+        start += 1;
+    }
+
+    let mut out = String::new();
+    let mut used = 0usize;
+    if start > 0 {
+        out.push('…');
+        used += 1;
+    }
+    let mut end = start;
+    while end < tokens.len() {
+        let w = tokens[end].1;
+        let has_more = end + 1 < tokens.len();
+        let reserve = usize::from(has_more && end >= anchor_end);
+        if used + w + reserve > limit {
+            break;
+        }
+        out.push_str(&tokens[end].0);
+        used += w;
+        end += 1;
+    }
+    if end < tokens.len() && used < limit {
+        out.push('…');
+    }
+    out
+}
+
 fn render_inline_feedback_line(
     composer: &ComposerState,
     placeholder: &str,
@@ -2057,23 +2190,12 @@ fn render_inline_feedback_line(
             ),
         ])
     } else {
-        let safe_cursor = composer.cursor.min(composer.value.len());
-        let with_cursor = if focused {
-            format!(
-                "{}▏{}",
-                &composer.value[..safe_cursor],
-                &composer.value[safe_cursor..]
-            )
-        } else {
-            composer.value.clone()
-        };
+        let windowed =
+            format_cursor_window(&composer.value, composer.cursor, inner_budget, focused);
         Line::from(vec![
             Span::raw("    "),
             Span::styled("✎ ", Style::default().fg(palette.warn)),
-            Span::styled(
-                truncate_line(&with_cursor, inner_budget),
-                Style::default().fg(palette.text_primary),
-            ),
+            Span::styled(windowed, Style::default().fg(palette.text_primary)),
         ])
     }
 }

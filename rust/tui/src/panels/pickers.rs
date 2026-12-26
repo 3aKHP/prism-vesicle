@@ -7,13 +7,13 @@
 //!   active path expanded by default, read-only navigation until confirm accepted)
 //! - `SessionPickerState` (title primary line, first-user preview supporting
 //!   text, pending interaction badges)
-//! - `SkillPickerState` (activatable catalog with scope/script badge + optional
-//!   task input)
+//! - `SkillPickerState` (activatable catalog with scope/script provenance badge)
 //! - `ModelPickerState` (2-stage provider -> model)
 //! - `QualityPickerState` (mode -> provider -> model with `require_change_judge`)
 
 use std::collections::HashSet;
 
+use chrono::{DateTime, Utc};
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::{
     buffer::Buffer,
@@ -29,14 +29,14 @@ use vesicle_config::{
 use crate::{
     commands::{OptionItem, model_option_items, provider_option_items},
     composer::ComposerState,
-    format::{display_width, truncate_line},
+    format::truncate_line,
     theme::ThemePalette,
 };
 
 use super::{
     decision_prompts::{
-        QualityJudgeCandidate, is_down_key, is_plain_printable_key, is_tab_key, is_up_key,
-        render_padded_lines,
+        QualityJudgeCandidate, format_cursor_window, is_down_key, is_tab_key, is_up_key,
+        normalize_composer_key, render_padded_lines,
     },
     render_option_picker_rows,
 };
@@ -234,7 +234,9 @@ impl RewindPickerState {
                 return RewindPickerOutcome::Handled;
             }
             if on_summarize {
-                let _ = self.summary_feedback.apply_key(key, columns);
+                let _ = self
+                    .summary_feedback
+                    .apply_key(normalize_composer_key(key), columns);
             }
             return RewindPickerOutcome::Handled;
         }
@@ -244,13 +246,17 @@ impl RewindPickerState {
             .modifiers
             .intersects(KeyModifiers::CONTROL | KeyModifiers::SHIFT | KeyModifiers::ALT)
             && matches!(key.code, KeyCode::Up))
-            || (key.modifiers.contains(KeyModifiers::SHIFT)
+            || (!key
+                .modifiers
+                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
                 && matches!(key.code, KeyCode::Char('K')));
         let jump_bottom = (key
             .modifiers
             .intersects(KeyModifiers::CONTROL | KeyModifiers::SHIFT | KeyModifiers::ALT)
             && matches!(key.code, KeyCode::Down))
-            || (key.modifiers.contains(KeyModifiers::SHIFT)
+            || (!key
+                .modifiers
+                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
                 && matches!(key.code, KeyCode::Char('J')));
 
         if jump_top {
@@ -368,25 +374,54 @@ pub fn render_rewind_picker(
 
     if let Some(point) = &state.target {
         let options = rewind_restore_options(point);
+        let panel_height = usize::from(area.height);
+        let show_intro = panel_height >= 7 + options.len();
+        let warning_capacity =
+            panel_height.saturating_sub(6 + usize::from(show_intro) + options.len());
+
+        if show_intro {
+            lines.push(Line::from(Span::styled(
+                truncate_line(
+                    "Confirm you want to restore to the point before you sent this message:",
+                    content_width,
+                ),
+                Style::default().fg(palette.text_secondary),
+            )));
+        }
         lines.push(Line::from(Span::styled(
             truncate_line(
-                &format!("  {} · {}", clean_excerpt(&point.content), point.timestamp),
+                &format!(
+                    "  {} · {}",
+                    clean_excerpt(&point.content),
+                    format_relative_time(&point.timestamp)
+                ),
                 content_width,
             ),
             Style::default().fg(palette.text_primary),
         )));
+        lines.push(Line::from(Span::styled(
+            truncate_line(
+                &rewind_restore_description(options.get(state.restore_selected).copied(), point),
+                content_width,
+            ),
+            Style::default().fg(palette.text_dim),
+        )));
         for (idx, opt) in options.iter().enumerate() {
             let selected = idx == state.restore_selected;
             let marker = if selected { ">" } else { " " };
+            let label_width = content_width.saturating_sub(1).max(8);
             let label = if *opt == RewindRestoreOption::Summarize && selected {
-                let val = &state.summary_feedback.value;
-                let cur = state.summary_feedback.cursor.min(val.len());
-                truncate_line(
-                    &format!("{}: {}▏{}", opt.label(), &val[..cur], &val[cur..]),
-                    content_width.saturating_sub(1).max(8),
-                )
+                let prefix = format!("{}: ", opt.label());
+                let input_budget = label_width.saturating_sub(prefix.len()).max(4);
+                let windowed = format_cursor_window(
+                    &state.summary_feedback.value,
+                    state.summary_feedback.cursor,
+                    input_budget,
+                    true,
+                );
+                format!("{prefix}{windowed}")
             } else {
-                truncate_line(opt.label(), content_width.saturating_sub(1).max(8))
+                truncate_line(opt.label(), label_width)
             };
             lines.push(Line::from(vec![
                 Span::styled(marker, Style::default().fg(palette.brand)),
@@ -402,10 +437,12 @@ pub fn render_rewind_picker(
                 ),
             ]));
         }
+        let mut shown_warnings = 0usize;
         if point
             .diff_stats
             .as_ref()
             .is_some_and(|s| !s.files_changed.is_empty())
+            && shown_warnings < warning_capacity
         {
             lines.push(Line::from(Span::styled(
                 truncate_line(
@@ -414,8 +451,9 @@ pub fn render_rewind_picker(
                 ),
                 Style::default().fg(palette.warn),
             )));
+            shown_warnings += 1;
         }
-        if point.checkpoint_tainted {
+        if point.checkpoint_tainted && shown_warnings < warning_capacity {
             lines.push(Line::from(Span::styled(
                 truncate_line(
                     "⚠ This turn ran a host process; its file changes may not be restored.",
@@ -423,8 +461,9 @@ pub fn render_rewind_picker(
                 ),
                 Style::default().fg(palette.error),
             )));
+            shown_warnings += 1;
         }
-        if point.failed_turn {
+        if point.failed_turn && shown_warnings < warning_capacity {
             lines.push(Line::from(Span::styled(
                 truncate_line(
                     "⚠ This turn failed before a reply; its prompt was not delivered to the provider.",
@@ -1416,14 +1455,13 @@ pub enum SkillPickerOutcome {
     Ignored,
     Handled,
     Closed,
-    Activate { name: String, task: Option<String> },
+    Activate(String),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SkillPickerState {
     pub items: Vec<SkillCatalogItem>,
     pub selected: usize,
-    pub task: ComposerState,
     pub busy: bool,
 }
 
@@ -1432,7 +1470,6 @@ impl SkillPickerState {
         Self {
             items,
             selected: 0,
-            task: ComposerState::new(),
             busy: false,
         }
     }
@@ -1456,7 +1493,7 @@ impl SkillPickerState {
         self.items.get(self.selected)
     }
 
-    pub fn handle_key(&mut self, key: KeyEvent, columns: Option<usize>) -> SkillPickerOutcome {
+    pub fn handle_key(&mut self, key: KeyEvent) -> SkillPickerOutcome {
         if matches!(key.kind, KeyEventKind::Release) {
             return SkillPickerOutcome::Ignored;
         }
@@ -1483,38 +1520,9 @@ impl SkillPickerState {
         if matches!(key.code, KeyCode::Enter)
             && let Some(item) = self.items.get(self.selected)
         {
-            let trimmed = self.task.value.trim();
-            let task = (!trimmed.is_empty()).then(|| trimmed.to_owned());
-            return SkillPickerOutcome::Activate {
-                name: item.name.clone(),
-                task,
-            };
-        }
-        if is_plain_printable_key(key)
-            || matches!(
-                key.code,
-                KeyCode::Backspace
-                    | KeyCode::Delete
-                    | KeyCode::Left
-                    | KeyCode::Right
-                    | KeyCode::Home
-                    | KeyCode::End
-            )
-        {
-            let outcome = self.task.apply_key(key, columns);
-            if outcome.handled {
-                return SkillPickerOutcome::Handled;
-            }
+            return SkillPickerOutcome::Activate(item.name.clone());
         }
         SkillPickerOutcome::Ignored
-    }
-
-    pub fn handle_paste(&mut self, text: &str) -> bool {
-        if self.busy || self.items.is_empty() {
-            return false;
-        }
-        self.task.paste_text(text);
-        true
     }
 }
 
@@ -1525,83 +1533,15 @@ pub fn render_skill_picker(
     palette: &ThemePalette,
 ) {
     let options = state.option_items();
-    let title = state.title();
-    let show_task = !state.task.is_empty() || area.height >= 6;
-    if !show_task {
-        render_option_picker_rows(
-            area,
-            buf,
-            &title,
-            &options,
-            state.selected,
-            Some("↑/↓ choose · Enter activate · Esc close"),
-            palette,
-        );
-        return;
-    }
-    if area.width < 4 || area.height < 4 {
-        return;
-    }
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(palette.panel_border))
-        .style(Style::default().bg(palette.bg));
-    let inner = block.inner(area);
-    block.render(area, buf);
-    if inner.width == 0 || inner.height == 0 {
-        return;
-    }
-    let content_width = usize::from(inner.width).saturating_sub(2).max(8);
-    let hint = "↑/↓ choose · Enter activate · Esc close";
-    let title_budget = content_width.saturating_sub(display_width(hint) + 2).max(8);
-
-    let mut lines: Vec<Line<'static>> = Vec::new();
-    lines.push(Line::from(vec![
-        Span::styled(
-            truncate_line(&title, title_budget),
-            Style::default()
-                .fg(palette.brand)
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::styled(format!("  {hint}"), Style::default().fg(palette.text_dim)),
-    ]));
-
-    let list_rows = usize::from(inner.height).saturating_sub(2).max(1);
-    let start = visible_window_start(options.len(), state.selected, list_rows);
-    for (offset, item) in options.iter().skip(start).take(list_rows).enumerate() {
-        let idx = start + offset;
-        lines.push(super::format_option_picker_row(
-            item,
-            idx == state.selected,
-            content_width,
-            palette,
-        ));
-    }
-
-    let task_line = if state.task.value.is_empty() {
-        Line::from(vec![
-            Span::styled("Task: ", Style::default().fg(palette.text_dim)),
-            Span::styled(
-                truncate_line(
-                    "optional task note…",
-                    content_width.saturating_sub(6).max(8),
-                ),
-                Style::default().fg(palette.text_dim),
-            ),
-        ])
-    } else {
-        let cur = state.task.cursor.min(state.task.value.len());
-        let with_cursor = format!("{}▏{}", &state.task.value[..cur], &state.task.value[cur..]);
-        Line::from(vec![
-            Span::styled("Task: ", Style::default().fg(palette.brand)),
-            Span::styled(
-                truncate_line(&with_cursor, content_width.saturating_sub(6).max(8)),
-                Style::default().fg(palette.text_primary),
-            ),
-        ])
-    };
-    lines.push(task_line);
-    render_padded_lines(inner, buf, lines, palette);
+    render_option_picker_rows(
+        area,
+        buf,
+        &state.title(),
+        &options,
+        state.selected,
+        Some("↑/↓ choose · Enter activate · Esc close"),
+        palette,
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -2038,6 +1978,49 @@ fn provider_index(registry: Option<&ProviderRegistry>, provider_id: &str) -> usi
         .iter()
         .position(|p| p.id == provider_id)
         .unwrap_or(0)
+}
+
+fn rewind_restore_description(option: Option<RewindRestoreOption>, point: &RewindPoint) -> String {
+    match option {
+        Some(RewindRestoreOption::Summarize) => {
+            "Messages after this point will be summarized.".to_owned()
+        }
+        Some(RewindRestoreOption::Code | RewindRestoreOption::Nevermind) => {
+            "The conversation will be unchanged.".to_owned()
+        }
+        Some(RewindRestoreOption::Both) => {
+            let files = point
+                .diff_stats
+                .as_ref()
+                .map_or(0, |stats| stats.files_changed.len());
+            let plural = if files == 1 { "" } else { "s" };
+            format!("The conversation will be forked. Code will restore {files} file{plural}.")
+        }
+        Some(RewindRestoreOption::Conversation) | None => {
+            "The conversation will be forked. Code will be unchanged.".to_owned()
+        }
+    }
+}
+
+fn format_relative_time(timestamp: &str) -> String {
+    let Ok(parsed) = DateTime::parse_from_rfc3339(timestamp) else {
+        return timestamp.to_owned();
+    };
+    let elapsed_secs = (Utc::now() - parsed.with_timezone(&Utc))
+        .num_seconds()
+        .max(0);
+    if elapsed_secs < 60 {
+        return "just now".to_owned();
+    }
+    let minutes = elapsed_secs / 60;
+    if minutes < 60 {
+        return format!("{minutes}m ago");
+    }
+    let hours = minutes / 60;
+    if hours < 24 {
+        return format!("{hours}h ago");
+    }
+    format!("{}d ago", hours / 24)
 }
 
 fn clean_excerpt(content: &str) -> String {

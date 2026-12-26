@@ -17,19 +17,17 @@ use crate::{
         BottomSurfaceKind, BottomSurfaceMode, BranchBundleStatus, BranchConfirmKind, BranchRow,
         GateFocusTarget, MigrationFindingSeverity, branch_confirm_options,
         gate_summary_line_budget, process_shell_display, quality_decision_items,
-        render_gate_summary_text, rewind_restore_options, wrap_gate_summary,
+        question_layout_budget, render_gate_summary_text, rewind_restore_options,
+        wrap_gate_summary,
     },
     theme::ThemePalette,
 };
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum ReadingTone {
-    #[default]
-    Normal,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReadingTone {
     Muted,
     Warning,
     Danger,
-    Title,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -122,8 +120,15 @@ pub fn reading_text(text: &str) -> String {
     while let Some(ch) = chars.next() {
         if ch == '\x1b' && chars.peek() == Some(&'[') {
             let _ = chars.next();
-            for seq_ch in chars.by_ref() {
-                if ('@'..='~').contains(&seq_ch) {
+            // CSI parameter/intermediate bytes are `0x20..=0x3f`; final byte is
+            // `0x40..=0x7e`. Stop before control chars like `\n` if unterminated.
+            while let Some(&next) = chars.peek() {
+                if (' '..='?').contains(&next) {
+                    let _ = chars.next();
+                } else {
+                    if ('@'..='~').contains(&next) {
+                        let _ = chars.next();
+                    }
                     break;
                 }
             }
@@ -251,14 +256,8 @@ fn tone_style(tone: ReadingTone, palette: &ThemePalette) -> Style {
         ReadingTone::Danger => palette.error,
         ReadingTone::Warning => palette.warn,
         ReadingTone::Muted => palette.text_dim,
-        ReadingTone::Title => palette.brand,
-        ReadingTone::Normal => palette.text_primary,
     };
-    let mut style = Style::default().fg(fg);
-    if tone == ReadingTone::Title {
-        style = style.add_modifier(Modifier::BOLD);
-    }
-    style
+    Style::default().fg(fg)
 }
 
 fn push_wrapped_plain_block(
@@ -725,17 +724,11 @@ pub fn project_reading_document(
                 4,
                 !state.busy,
             );
-            let composer = if state.composer_is_active() { 2 } else { 0 };
-            let shown_options = total_height
-                .saturating_sub(4 + composer)
-                .min(q.options.len())
-                .max(1);
-            let question_budget = total_height
-                .saturating_sub(3 + shown_options + composer)
-                .max(1);
-            doc.hidden = shown_options < q.options.len()
+            let budget =
+                question_layout_budget(total_height, q.options.len(), state.composer_is_active());
+            doc.hidden = budget.option_capacity < q.options.len()
                 || wrap_display_lines(&q.question, inner_width.saturating_sub(1).max(1)).len()
-                    > question_budget
+                    > budget.question_budget
                 || q.options.iter().enumerate().any(|(i, opt)| {
                     opt.label.contains(['\r', '\n'])
                         || opt.description.contains(['\r', '\n'])
@@ -1033,21 +1026,14 @@ pub fn project_reading_document(
             let key = selected
                 .map(|i| i.id.clone())
                 .unwrap_or_else(|| "empty".to_owned());
-            let mut doc = item_doc(
+            item_doc(
                 BottomSurfaceKind::SkillPicker,
                 "skill",
                 state.title(),
                 selected,
                 key,
                 state.busy,
-            )?;
-            if !state.task.value.trim().is_empty() {
-                doc.blocks.push(ReadingBlock::KeyValue {
-                    label: "Task".to_owned(),
-                    value: state.task.value.clone(),
-                });
-            }
-            Some(doc)
+            )
         }
 
         BottomSurfaceMode::QualityRewriteConfirm(state) => {

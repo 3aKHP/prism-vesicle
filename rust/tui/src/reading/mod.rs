@@ -8,6 +8,6 @@ pub mod view;
 pub use controller::ReadingController;
 pub use document::{
     ReadingAnchor, ReadingBlock, ReadingDocument, ReadingProjectionOptions, ReadingRow,
-    ReadingTone, build_reading_rows, project_reading_document, reading_anchor_index, reading_text,
+    build_reading_rows, project_reading_document, reading_anchor_index, reading_text,
 };
 pub use view::{expanded_reading_area, reading_footer_line, render_reading_view};

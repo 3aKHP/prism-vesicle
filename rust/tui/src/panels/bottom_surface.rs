@@ -122,7 +122,7 @@ impl PendingDecisionKind {
     pub const fn label(self, locale: Locale) -> &'static str {
         match (self, locale) {
             (Self::Permission, Locale::En) => "Permission",
-            (Self::Quality, Locale::En) => "Quality decision",
+            (Self::Quality, Locale::En) => "Quality",
             (Self::Question, Locale::En) => "Question",
             (Self::Gate, Locale::En) => "Stop gate",
             (Self::Permission, Locale::ZhCn) => "权限",
@@ -174,11 +174,11 @@ impl BottomSurfaceMode<'_> {
 
 /// Complete state of every possible bottom-surface modal or picker.
 ///
-/// While `suppress_decision_panels` is true (active `ShellPage::Workspace`),
-/// the four mid-turn decision prompts (`permission`, `quality`, `question`,
-/// `gate`) collapse to a one-line pending strip paid from the body budget
-/// rather than owning the bottom area. User-opened pickers and confirms stay
-/// full-panel on both pages.
+/// Prefer [`BottomSurfaceState::resolve_for_page`] whenever a [`ShellPage`] is
+/// known: it derives decision-panel suppression directly from
+/// `page == ShellPage::Workspace` (kept in sync with
+/// `suppress_decision_panels` during dispatch). [`resolve_bottom_surface_mode`]
+/// reads `suppress_decision_panels` for standalone snapshots without a page.
 #[derive(Clone, Debug, Default)]
 pub struct BottomSurfaceState {
     pub yolo: Option<YoloPromptState>,
@@ -461,7 +461,7 @@ pub fn dispatch_bottom_surface_key(
     // 3. Active bottom-surface panel or Workspace pending-decision Enter guard.
     let kind = state.resolve_for_page(*page).kind();
     let cols = Some(usize::from(ctx.width.saturating_sub(8).max(8)));
-    match kind {
+    let dispatch = match kind {
         BottomSurfaceKind::Yolo => {
             let outcome = state
                 .yolo
@@ -531,7 +531,7 @@ pub fn dispatch_bottom_surface_key(
             let outcome = state
                 .skill_picker
                 .as_mut()
-                .map_or(SkillPickerOutcome::Ignored, |s| s.handle_key(key, cols));
+                .map_or(SkillPickerOutcome::Ignored, |s| s.handle_key(key));
             BottomSurfaceDispatch::Skill(outcome)
         }
         BottomSurfaceKind::QualityRewriteConfirm => {
@@ -562,14 +562,19 @@ pub fn dispatch_bottom_surface_key(
                 && matches!(key.code, KeyCode::Enter)
                 && !key
                     .modifiers
-                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SHIFT)
             {
                 BottomSurfaceDispatch::ComposerEnterBlocked
             } else {
                 BottomSurfaceDispatch::PassToComposer
             }
         }
-    }
+    };
+
+    // Re-sync after modal mutation so `reader` reflects selection, stage, or
+    // focus transitions immediately instead of lagging by one frame.
+    sync_reader_for_surface(state, *page, reader, ctx);
+    dispatch
 }
 
 /// Synchronize `ReadingController` with the current `BottomSurfaceState` and
@@ -582,11 +587,14 @@ pub fn sync_reader_for_surface(
     ctx: &DispatchContext<'_>,
 ) {
     let mode = state.resolve_for_page(page);
+    // Reserve 1 row for the shared `"Tab read details"` hint when projecting
+    // compact visibility, matching `src/tui/app.tsx` (`bottomHeight - 1`).
+    let compact_panel_height = ctx.bottom_height.saturating_sub(1).max(1);
     let doc = project_reading_document(
         &mode,
         &ReadingProjectionOptions {
             width: ctx.width,
-            height: ctx.bottom_height,
+            height: compact_panel_height,
             registry: ctx.registry,
         },
     );
