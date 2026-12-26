@@ -1,11 +1,12 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import {
   assertRustInstallerPayload,
   numericFileVersion,
   parseBuildRustInstallerArgs,
+  resolveCargoBinaryPath,
   RUST_INSTALLER_STAGE_DIR,
   rustInstallerFilename,
   stageRustWindowsInstaller,
@@ -127,17 +128,53 @@ describe("Rust RC Windows installer contract", () => {
       }),
     ).rejects.toThrow(/must be a JSON object/);
 
+    const malformedManifest = await createMinimalSourceTree({ manifestContent: "{not-json" });
+    await expect(
+      stageRustWindowsInstaller({
+        rootDir: malformedManifest.root,
+        binaryPath: malformedManifest.binaryPath,
+        stageDir: malformedManifest.stageDir,
+      }),
+    ).rejects.toThrow(/not valid JSON/);
+
     const valid = await createMinimalSourceTree();
     await stageRustWindowsInstaller({
       rootDir: valid.root,
       binaryPath: valid.binaryPath,
       stageDir: valid.stageDir,
     });
+    await writeFile(join(valid.stageDir, "brand", "extra.txt"), "unexpected");
+    await expect(assertRustInstallerPayload(valid.stageDir)).rejects.toThrow(/brand directory contains unexpected entries/);
+    await rm(join(valid.stageDir, "brand", "extra.txt"));
+
+    await writeFile(join(valid.stageDir, "brand", "windows", "extra.png"), "unexpected");
+    await expect(assertRustInstallerPayload(valid.stageDir)).rejects.toThrow(/brand\/windows directory does not match/);
+    await rm(join(valid.stageDir, "brand", "windows", "extra.png"));
+
     await rm(join(valid.stageDir, "prism-vesicle.exe"));
     await expect(assertRustInstallerPayload(valid.stageDir)).rejects.toThrow(/prism-vesicle\.exe/);
   });
 
-  test("writes a standard SHA-256 checksum file for the built installer", async () => {
+  test("rejects staging when binaryPath resides inside stageDir and resolves relative stageDir against rootDir", async () => {
+    const { root, binaryPath, stageDir } = await createMinimalSourceTree();
+
+    await mkdir(stageDir, { recursive: true });
+    const insideBinary = join(stageDir, "prism-vesicle.exe");
+    await writeFile(insideBinary, "MZ-inside");
+    await expect(
+      stageRustWindowsInstaller({ rootDir: root, binaryPath: insideBinary, stageDir }),
+    ).rejects.toThrow(/cannot reside inside stage directory/);
+
+    const stagedRelative = await stageRustWindowsInstaller({
+      rootDir: root,
+      binaryPath,
+      stageDir: "custom/stage-dir",
+    });
+    expect(stagedRelative).toBe(resolve(root, "custom/stage-dir"));
+    await expect(assertRustInstallerPayload(stagedRelative)).resolves.toBeUndefined();
+  });
+
+  test("writes a standard SHA-256 checksum file with exact digest for the built installer", async () => {
     const outDir = await mkdtemp(join(tmpdir(), "vesicle-rust-sha-"));
     roots.push(outDir);
     const installerPath = join(outDir, rustInstallerFilename("2.0.0-rc.1"));
@@ -145,10 +182,12 @@ describe("Rust RC Windows installer contract", () => {
 
     const checksumPath = await writeInstallerChecksum(installerPath, outDir);
     const content = await readFile(checksumPath, "utf8");
-    expect(content).toMatch(/^[0-9a-f]{64}  PrismVesicleSetup-2\.0\.0-rc\.1-windows-x64\.exe\n$/);
+    expect(content).toBe(
+      "fbc5fd97006521785cd1aa58917a4e2999e66d835748400dcb47e1df5e5a8226  PrismVesicleSetup-2.0.0-rc.1-windows-x64.exe\n",
+    );
   });
 
-  test("parses CLI flags with 2.0.0-rc.1 defaults and rejects invalid profiles", () => {
+  test("parses CLI flags with 2.0.0-rc.1 defaults and rejects invalid profiles, versions, and missing values", () => {
     expect(parseBuildRustInstallerArgs([])).toEqual({
       version: "2.0.0-rc.1",
       profile: "release",
@@ -179,26 +218,34 @@ describe("Rust RC Windows installer contract", () => {
     });
 
     expect(() => parseBuildRustInstallerArgs(["--profile", "nightly"])).toThrow(/Invalid --profile/);
+    expect(() => parseBuildRustInstallerArgs(["--version", "../2.0.0-rc.1"])).toThrow(/Invalid Rust RC semver/);
+    expect(() => parseBuildRustInstallerArgs(["--version"])).toThrow(/--version requires a value/);
+    expect(() => parseBuildRustInstallerArgs(["--version="])).toThrow(/--version requires a value/);
+    expect(() => parseBuildRustInstallerArgs(["--profile", "--smoke"])).toThrow(/--profile requires a value/);
+    expect(() => parseBuildRustInstallerArgs(["--binary"])).toThrow(/--binary requires a value/);
+    expect(() => parseBuildRustInstallerArgs(["--out-dir"])).toThrow(/--out-dir requires a value/);
     expect(() => parseBuildRustInstallerArgs(["--unknown"])).toThrow(/Unknown option/);
   });
 
-  test("parameterizes check-windows-brand.ps1 and smoke-windows-installer.ps1 while preserving package.json fallback", async () => {
-    const brandScript = await readFile(join(REPO_ROOT, "scripts", "check", "check-windows-brand.ps1"), "utf8");
-    expect(brandScript).toContain('[string]$ExpectedVersion = ""');
-    expect(brandScript).toContain("package.json");
-    expect(brandScript).toContain("($RawVersion -split '-', 2)[0]");
-    expect(brandScript).toContain("^\\d+\\.\\d+\\.\\d+$");
-
-    const smokeScript = await readFile(join(REPO_ROOT, "scripts", "smoke", "smoke-windows-installer.ps1"), "utf8");
-    expect(smokeScript).toContain('[string]$ExpectedVersion = ""');
-    expect(smokeScript).toContain("package.json");
-    expect(smokeScript).toContain("ExpectedVersion = $TargetVersion");
-    expect(smokeScript).toContain('$ExpectedDisplayName = "Prism Vesicle $TargetVersion"');
-    expect(smokeScript).toContain("docs\\examples\\providers.yaml");
-    expect(smokeScript).toContain("--version");
-    expect(smokeScript).toContain("& $Executable doctor");
-    expect(smokeScript).toContain("& $Executable skills list");
-    expect(smokeScript).toContain("vesicle-docs");
+  test("resolves cargo binary output path across default, relative/absolute CARGO_TARGET_DIR, and CARGO_BUILD_TARGET", () => {
+    const rootDir = resolve("/repo-root");
+    expect(resolveCargoBinaryPath(rootDir, "release", {})).toBe(join(rootDir, "target", "release", "prism-vesicle.exe"));
+    expect(resolveCargoBinaryPath(rootDir, "debug", { CARGO_TARGET_DIR: "  build/target  " })).toBe(
+      join(resolve(rootDir, "build/target"), "debug", "prism-vesicle.exe"),
+    );
+    const absTarget = resolve("/shared-cargo-target");
+    expect(
+      resolveCargoBinaryPath(rootDir, "release", {
+        CARGO_TARGET_DIR: ` ${absTarget} `,
+        CARGO_BUILD_TARGET: " x86_64-pc-windows-msvc ",
+      }),
+    ).toBe(join(absTarget, "x86_64-pc-windows-msvc", "release", "prism-vesicle.exe"));
+    expect(
+      resolveCargoBinaryPath(rootDir, "release", {
+        CARGO_TARGET_DIR: "   ",
+        CARGO_BUILD_TARGET: "   ",
+      }),
+    ).toBe(join(rootDir, "target", "release", "prism-vesicle.exe"));
   });
 
   test("keeps installer/PrismVesicle.iss compatible with the Rust prism-vesicle.exe runtime", async () => {

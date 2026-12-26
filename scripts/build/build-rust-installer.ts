@@ -32,6 +32,8 @@ const ALLOWED_BRAND_WINDOWS_ENTRIES = [
 
 const SEMVER_PATTERN = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.]+)?$/;
 
+export type RustInstallerProfile = "release" | "debug";
+
 export interface StageRustWindowsInstallerOptions {
   rootDir?: string;
   binaryPath: string;
@@ -40,7 +42,7 @@ export interface StageRustWindowsInstallerOptions {
 
 export interface BuildRustInstallerOptions {
   version: string;
-  profile: "release" | "debug";
+  profile: RustInstallerProfile;
   binary?: string;
   outDir: string;
   smoke: boolean;
@@ -125,13 +127,24 @@ export async function assertRustInstallerPayload(stageDir: string): Promise<void
   }
 }
 
+function isPathInsideDirectory(candidate: string, directory: string): boolean {
+  const normalize = (value: string): string =>
+    process.platform === "win32" ? value.toLowerCase() : value;
+  const normalizedCandidate = normalize(candidate);
+  const normalizedDirectory = normalize(directory);
+  const prefix = normalizedDirectory.endsWith(sep) ? normalizedDirectory : `${normalizedDirectory}${sep}`;
+  return normalizedCandidate === normalizedDirectory || normalizedCandidate.startsWith(prefix);
+}
+
 export async function stageRustWindowsInstaller(options: StageRustWindowsInstallerOptions): Promise<string> {
   const rootDir = resolve(options.rootDir ?? process.cwd());
   const sourceBinary = resolve(rootDir, options.binaryPath);
-  const stageDir = options.stageDir ? resolve(options.stageDir) : resolve(rootDir, RUST_INSTALLER_STAGE_DIR);
+  const stageDir = options.stageDir
+    ? resolve(rootDir, options.stageDir)
+    : resolve(rootDir, RUST_INSTALLER_STAGE_DIR);
 
   await assertPathKind(sourceBinary, "file", "Rust Windows executable");
-  if (sourceBinary === stageDir || sourceBinary.startsWith(`${stageDir}${sep}`)) {
+  if (isPathInsideDirectory(sourceBinary, stageDir)) {
     throw new Error(`Source binary cannot reside inside stage directory: ${sourceBinary}`);
   }
 
@@ -261,6 +274,19 @@ async function findInnoCompiler(): Promise<string> {
   throw new Error("Inno Setup 6 compiler not found. Install it or set INNO_SETUP_COMPILER to ISCC.exe.");
 }
 
+export function resolveCargoBinaryPath(
+  rootDir: string,
+  profile: RustInstallerProfile,
+  env: NodeJS.ProcessEnv = process.env,
+): string {
+  const trimmedTargetDir = env.CARGO_TARGET_DIR?.trim();
+  const targetDir = trimmedTargetDir ? resolve(rootDir, trimmedTargetDir) : resolve(rootDir, "target");
+  const targetTriple = env.CARGO_BUILD_TARGET?.trim();
+  return targetTriple
+    ? join(targetDir, targetTriple, profile, RUST_INSTALLER_EXE_NAME)
+    : join(targetDir, profile, RUST_INSTALLER_EXE_NAME);
+}
+
 async function buildOrResolveBinary(rootDir: string, options: BuildRustInstallerOptions): Promise<string> {
   if (options.binary) {
     const resolved = resolve(options.binary);
@@ -279,10 +305,7 @@ async function buildOrResolveBinary(rootDir: string, options: BuildRustInstaller
     env: { ...process.env, VESICLE_PRODUCT_VERSION: options.version },
   });
 
-  const targetDir = process.env.CARGO_TARGET_DIR?.trim()
-    ? resolve(process.env.CARGO_TARGET_DIR)
-    : resolve(rootDir, "target");
-  const builtBinary = join(targetDir, options.profile, RUST_INSTALLER_EXE_NAME);
+  const builtBinary = resolveCargoBinaryPath(rootDir, options.profile);
   await assertPathKind(builtBinary, "file", "built Rust Windows executable");
   return builtBinary;
 }
@@ -301,6 +324,7 @@ async function main(): Promise<void> {
   }
 
   const rootDir = process.cwd();
+  const powershell = Bun.which("pwsh") ?? "powershell.exe";
   const binaryPath = await buildOrResolveBinary(rootDir, options);
   const stageDir = await stageRustWindowsInstaller({ rootDir, binaryPath });
   const stagedExe = join(stageDir, RUST_INSTALLER_EXE_NAME);
@@ -308,7 +332,7 @@ async function main(): Promise<void> {
   const brandVerifier = resolve(rootDir, "scripts/check/check-windows-brand.ps1");
 
   await run([
-    "pwsh",
+    powershell,
     "-NoLogo",
     "-NoProfile",
     "-File",
@@ -323,6 +347,10 @@ async function main(): Promise<void> {
 
   const outDir = resolve(rootDir, options.outDir);
   await mkdir(outDir, { recursive: true });
+  const installerPath = join(outDir, rustInstallerFilename(options.version));
+  const checksumPath = join(outDir, "installer-checksum.sha256");
+  await Promise.all([rm(installerPath, { force: true }), rm(checksumPath, { force: true })]);
+
   const compiler = await findInnoCompiler();
   await run([
     compiler,
@@ -334,11 +362,10 @@ async function main(): Promise<void> {
     resolve(rootDir, "installer/PrismVesicle.iss"),
   ]);
 
-  const installerPath = join(outDir, rustInstallerFilename(options.version));
   await assertPathKind(installerPath, "file", "compiled Windows installer");
 
   await run([
-    "pwsh",
+    powershell,
     "-NoLogo",
     "-NoProfile",
     "-File",
@@ -353,13 +380,13 @@ async function main(): Promise<void> {
     options.version,
   ]);
 
-  const checksumPath = await writeInstallerChecksum(installerPath, outDir);
+  await writeInstallerChecksum(installerPath, outDir);
   console.log(`Built Windows Rust RC installer: ${installerPath}`);
   console.log(`Wrote SHA-256 checksum: ${checksumPath}`);
 
   if (options.smoke) {
     await run([
-      "pwsh",
+      powershell,
       "-NoLogo",
       "-NoProfile",
       "-File",

@@ -161,9 +161,12 @@ try {
     }
     Copy-Item -LiteralPath $ExampleProviders -Destination (Join-Path $ConfigDir "providers.yaml") -Force
 
+    $OriginalVesicleConfigDir = $env:VESICLE_CONFIG_DIR
+    $OriginalVesicleProvidersFile = $env:VESICLE_PROVIDERS_FILE
     Push-Location $ProjectDir
     try {
         $env:VESICLE_CONFIG_DIR = $ConfigDir
+        Remove-Item Env:VESICLE_PROVIDERS_FILE -ErrorAction SilentlyContinue
         $VersionOutput = (& $Executable --version | Out-String).Trim()
         if ($LASTEXITCODE -ne 0) { throw "Installed --version failed." }
         if ($VersionOutput -ne $TargetVersion) {
@@ -185,7 +188,18 @@ try {
     }
     finally {
         Pop-Location
-        Remove-Item Env:VESICLE_CONFIG_DIR -ErrorAction SilentlyContinue
+        if ($null -ne $OriginalVesicleConfigDir) {
+            $env:VESICLE_CONFIG_DIR = $OriginalVesicleConfigDir
+        }
+        else {
+            Remove-Item Env:VESICLE_CONFIG_DIR -ErrorAction SilentlyContinue
+        }
+        if ($null -ne $OriginalVesicleProvidersFile) {
+            $env:VESICLE_PROVIDERS_FILE = $OriginalVesicleProvidersFile
+        }
+        else {
+            Remove-Item Env:VESICLE_PROVIDERS_FILE -ErrorAction SilentlyContinue
+        }
     }
 
     $Uninstaller = Join-Path $InstallDir "unins000.exe"
