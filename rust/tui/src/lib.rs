@@ -12,6 +12,7 @@ pub mod terminal_title;
 pub mod theme;
 pub mod transcript;
 pub mod turn_focus;
+pub mod workspace;
 pub mod workspace_ops;
 
 pub use brand::{
