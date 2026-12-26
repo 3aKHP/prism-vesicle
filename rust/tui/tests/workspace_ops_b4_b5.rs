@@ -1,6 +1,7 @@
 use std::{
     collections::BTreeMap,
     fs,
+    panic::{AssertUnwindSafe, catch_unwind},
     path::{Path, PathBuf},
 };
 
@@ -16,15 +17,16 @@ use vesicle_tui::{
         EditorSource, EditorStatusInput, ExternalDiskState, ExternalEditorHandoffOutcome,
         ExternalEditorHooks, ExternalEditorKeyOutcome, ExternalEditorOwner,
         ExternalEditorRequestOutcome, FileIdentity, FileOpDialog, FileOpError, FileOpKeyOutcome,
-        FileOpOutcome, FileOperationOwner, FindingsStatusInput, InputBarStatusInput, OpsBarKind,
-        OverwriteOp, ResolvedEditor, StatusTone, TreeStatusInput, ValidationKeyOutcome,
-        ValidationPanelState, ValidationSeverity, ValidationVerdict, ViewerStatusInput, copy_entry,
-        create_directory, create_file, dialog_status, editor_status, entry_exists,
-        find_finding_line, findings_status, format_dirty_gate_bar, input_bar_status,
-        is_validation_eligible_path, locate_finding, move_entry, parse_settings_editor,
-        render_dirty_gate_bar, render_file_op_bar, render_validation_panel, resolve_editor_command,
-        resolve_editor_command_with_probe, run_validation, split_command_line, trash_entry,
-        trash_entry_with_timestamp, tree_status, validate_project_relative_path, viewer_status,
+        FileOpOutcome, FileOperationOwner, FindingsStatusInput, InputBarStatusInput,
+        MAX_EXTERNAL_RELOAD_BYTES, OpsBarKind, OverwriteOp, ResolvedEditor, StatusTone,
+        TreeStatusInput, ValidationKeyOutcome, ValidationPanelState, ValidationSeverity,
+        ValidationVerdict, ViewerStatusInput, copy_entry, create_directory, create_file,
+        dialog_status, editor_status, entry_exists, find_finding_line, findings_status,
+        format_dirty_gate_bar, input_bar_status, is_validation_eligible_path, locate_finding,
+        move_entry, parse_settings_editor, render_dirty_gate_bar, render_file_op_bar,
+        render_validation_panel, resolve_editor_command, resolve_editor_command_with_probe,
+        run_validation, split_command_line, trash_entry, trash_entry_with_timestamp, tree_status,
+        validate_project_relative_path, viewer_status,
     },
 };
 
@@ -336,6 +338,24 @@ fn b4_rejects_symlinks_on_target_mutation_and_recursive_copy() {
         create_file(root, "link_dir/pwn.txt"),
         Err(FileOpError::SymlinkRejected(_))
     ));
+    // Symlinked-ancestor probe leak guard (S1): entry_exists, exec_move, exec_copy must reject
+    // symlinked ancestors directly without probing outside root or raising OpsOverwrite.
+    assert!(matches!(
+        entry_exists(root, "link_dir/secret.txt"),
+        Err(FileOpError::SymlinkRejected(_))
+    ));
+    let mut owner = FileOperationOwner::new(root);
+    assert!(matches!(
+        owner.exec_move("notes.txt", "link_dir/secret.txt", false),
+        FileOpKeyOutcome::Error(_)
+    ));
+    assert!(owner.dialog().is_none());
+    assert!(matches!(
+        owner.exec_copy("notes.txt", "link_dir/secret.txt", false),
+        FileOpKeyOutcome::Error(_)
+    ));
+    assert!(owner.dialog().is_none());
+
     assert!(matches!(
         trash_entry(root, "link_file"),
         Err(FileOpError::SymlinkRejected(_))
@@ -346,6 +366,44 @@ fn b4_rejects_symlinks_on_target_mutation_and_recursive_copy() {
     ));
     // Pre-flight rejection guarantees no partial copied directory was created.
     assert!(!root.join("workspace/copied").exists());
+}
+
+#[test]
+fn b4_same_entry_rename_preserves_data_and_copy_rejects_same_entry() {
+    let dir = setup_project();
+    let root = dir.path();
+
+    #[cfg(unix)]
+    let alias = {
+        fs::hard_link(root.join("notes.txt"), root.join("notes_alias.txt")).unwrap();
+        "notes_alias.txt"
+    };
+    #[cfg(windows)]
+    let alias = "NOTES.txt";
+
+    // Copying onto the same underlying entry is refused (prevents self-truncation).
+    assert!(matches!(
+        copy_entry(root, "notes.txt", alias, true),
+        Err(FileOpError::SameSourceAndTarget(_))
+    ));
+    assert_eq!(
+        fs::read_to_string(root.join("notes.txt")).unwrap(),
+        "hello\n"
+    );
+
+    // Moving onto the same underlying entry (hard link on Unix, case-only rename on Windows)
+    // skips OpsOverwrite in FileOperationOwner and preserves file contents without remove_file loss.
+    let mut owner = FileOperationOwner::new(root);
+    let outcome = owner.exec_move("notes.txt", alias, false);
+    assert_eq!(
+        outcome,
+        FileOpKeyOutcome::Committed(FileOpOutcome::Moved {
+            from: "notes.txt".into(),
+            to: alias.into(),
+        })
+    );
+    assert!(owner.dialog().is_none());
+    assert_eq!(fs::read_to_string(root.join(alias)).unwrap(), "hello\n");
 }
 
 #[test]
@@ -367,7 +425,17 @@ fn b4_owner_state_machine_confirms_windows_release_safety_and_render() {
     );
     assert!(!owner.is_modal_active());
 
-    // Open move ops bar via 'm', type target.md, hit Enter -> raises overwrite confirm dialog.
+    // Open move ops bar via F2 (TS parity alongside 'm'), cancel, then open via 'm'.
+    assert_eq!(
+        owner.handle_tree_shortcut(press(KeyCode::F(2)), Some("workspace/cards/mira.md"), false),
+        FileOpKeyOutcome::Consumed
+    );
+    assert_eq!(owner.ops_bar().unwrap().kind, OpsBarKind::Move);
+    assert_eq!(
+        owner.handle_key(press(KeyCode::Esc)),
+        FileOpKeyOutcome::Cancelled
+    );
+
     assert_eq!(
         owner.handle_tree_shortcut(
             press(KeyCode::Char('m')),
@@ -407,14 +475,20 @@ fn b4_owner_state_machine_confirms_windows_release_safety_and_render() {
         })
     );
 
-    // Release 'y' must NOT trigger overwrite; Press 'y' commits Moved outcome for B3 buffer rekey.
+    // Unrecognized key keeps OpsOverwrite modal open (TS controller.ts parity);
+    // Release 'o' is ignored; Press 'o' commits Moved outcome for B3 buffer rekey.
     assert_eq!(
-        owner.handle_key(release(KeyCode::Char('y'))),
+        owner.handle_key(press(KeyCode::Char('x'))),
+        FileOpKeyOutcome::Consumed
+    );
+    assert!(owner.dialog().is_some());
+    assert_eq!(
+        owner.handle_key(release(KeyCode::Char('o'))),
         FileOpKeyOutcome::Ignored
     );
     assert!(owner.dialog().is_some());
 
-    let committed = owner.handle_key(press(KeyCode::Char('y')));
+    let committed = owner.handle_key(press(KeyCode::Char('o')));
     assert_eq!(
         committed,
         FileOpKeyOutcome::Committed(FileOpOutcome::Moved {
@@ -437,6 +511,44 @@ fn b4_owner_state_machine_confirms_windows_release_safety_and_render() {
         FileOpKeyOutcome::Cancelled
     );
     assert!(root.join("notes.txt").is_file());
+}
+
+#[test]
+fn b4_ops_bar_accepts_windows_altgr_and_filters_control_chars() {
+    let dir = setup_project();
+    let mut owner = FileOperationOwner::new(dir.path());
+    owner.open_ops_bar(OpsBarKind::CreateFile, "", "");
+
+    // Windows AltGr arrives as CONTROL | ALT with a printable character.
+    let altgr = KeyModifiers::CONTROL | KeyModifiers::ALT;
+    for ch in ['@', '~', '€'] {
+        assert_eq!(
+            owner.handle_key(KeyEvent::new_with_kind(
+                KeyCode::Char(ch),
+                altgr,
+                KeyEventKind::Press
+            )),
+            FileOpKeyOutcome::Consumed
+        );
+    }
+    // Control characters and single-modifier Ctrl/Alt combos are rejected.
+    for (ch, mods) in [
+        ('\0', KeyModifiers::NONE),
+        ('\u{0001}', altgr),
+        ('\n', KeyModifiers::NONE),
+        ('c', KeyModifiers::CONTROL),
+        ('x', KeyModifiers::ALT),
+    ] {
+        assert_eq!(
+            owner.handle_key(KeyEvent::new_with_kind(
+                KeyCode::Char(ch),
+                mods,
+                KeyEventKind::Press
+            )),
+            FileOpKeyOutcome::Consumed
+        );
+    }
+    assert_eq!(owner.ops_bar().unwrap().draft, "@~€");
 }
 
 // ===========================================================================
@@ -592,6 +704,22 @@ fn b4_validation_path_ownership_dirty_stale_undo_rekey_and_panel_navigation() {
     assert_eq!(stale_snap.status_tone(), None); // neutral: no old error colour!
     assert!(!panel.can_jump(Some("workspace/cards/mira.md"), true));
 
+    // N1: rendering a stale findings panel shows neutral "validation stale", never stale line numbers.
+    panel.open_panel();
+    let mut stale_buf = Buffer::empty(Rect::new(0, 0, 80, 6));
+    render_validation_panel(
+        Rect::new(0, 0, 80, 6),
+        &mut stale_buf,
+        &panel,
+        false,
+        &DARK_PALETTE,
+        Locale::En,
+    );
+    let stale_body = buffer_row_text(&stale_buf, 1);
+    assert!(stale_body.contains("validation stale"));
+    assert!(!stale_body.contains("[L4]"));
+    panel.close_panel();
+
     panel.mark_clean("workspace/cards/mira.md");
     let restored = panel.snapshot_for("workspace/cards/mira.md").unwrap();
     assert!(!restored.stale);
@@ -655,6 +783,21 @@ fn b4_validation_path_ownership_dirty_stale_undo_rekey_and_panel_navigation() {
         trash_path: ".vesicle/trash/20261226-120000-mira-v2.md".into(),
     });
     assert!(panel.snapshot_for("workspace/cards/mira-v2.md").is_none());
+
+    // B5: overwriting a path via Moved or Copied clears the overwritten path's stale snapshot.
+    panel.validate_and_store("workspace/cards/victim.md", &broken_card, None);
+    panel.apply_file_op(&FileOpOutcome::Moved {
+        from: "workspace/cards/other.md".into(),
+        to: "workspace/cards/victim.md".into(),
+    });
+    assert!(panel.snapshot_for("workspace/cards/victim.md").is_none());
+
+    panel.validate_and_store("workspace/cards/victim.md", &broken_card, None);
+    panel.apply_file_op(&FileOpOutcome::Copied {
+        from: "workspace/cards/source.md".into(),
+        to: "workspace/cards/victim.md".into(),
+    });
+    assert!(panel.snapshot_for("workspace/cards/victim.md").is_none());
 }
 
 // ===========================================================================
@@ -812,6 +955,10 @@ fn b5_editor_resolution_precedence_and_quoted_argv_tokenization() {
             "--wait",
             "--reuse-window"
         ]
+    );
+    assert_eq!(
+        split_command_line(r"C:\Tools\vim\vim.exe -u NONE"),
+        vec![r"C:\Tools\vim\vim.exe", "-u", "NONE"]
     );
     assert_eq!(
         split_command_line("'my editor' --flag value"),
@@ -1172,6 +1319,63 @@ fn b5_dirty_gate_target_rejection_and_full_handoff_lifecycle() {
         }
     ));
     assert_eq!(owner.last_status().unwrap().tone, StatusTone::Error);
+
+    // S3 + N2: oversized post-edit file (> 512 KiB) returns Unreadable without unbounded read,
+    // and non-zero exit code preserves the unreadable/removal notice rather than masking it.
+    fs::write(root.join("workspace/cards/big.md"), "small").unwrap();
+    let mut hooks_big = RecordingHooks::new();
+    let mut big_launcher = ClosureLauncher(|_: &ResolvedEditor, abs_path: &Path| {
+        let oversized = vec![b'a'; (MAX_EXTERNAL_RELOAD_BYTES + 1) as usize];
+        fs::write(abs_path, oversized).unwrap();
+        Ok(2)
+    });
+    let big_outcome = owner.execute_handoff(
+        "workspace/cards/big.md",
+        &editor,
+        &mut big_launcher,
+        &mut hooks_big,
+    );
+    assert!(matches!(
+        big_outcome,
+        ExternalEditorHandoffOutcome::Completed {
+            exit_code: 2,
+            disk_state: ExternalDiskState::Unreadable { .. },
+            ..
+        }
+    ));
+    let big_status = owner.last_status().unwrap();
+    assert_eq!(big_status.tone, StatusTone::Error);
+    assert!(big_status.text.contains("code 2"));
+    assert!(big_status.text.contains("reload limit"));
+}
+
+#[test]
+fn b5_handoff_resumes_and_reprojects_title_even_if_launcher_panics() {
+    let dir = setup_project();
+    let mut owner = ExternalEditorOwner::new(dir.path());
+    let editor = ResolvedEditor {
+        command: "panic-editor".into(),
+        args: Vec::new(),
+        source: EditorSource::VesicleEditor,
+    };
+    let mut hooks = RecordingHooks::new();
+    let mut panic_launcher = ClosureLauncher(
+        |_: &ResolvedEditor, _: &Path| -> Result<i32, EditorLaunchError> {
+            panic!("simulated launcher panic");
+        },
+    );
+
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        owner.execute_handoff(
+            "workspace/cards/mira.md",
+            &editor,
+            &mut panic_launcher,
+            &mut hooks,
+        )
+    }));
+    assert!(result.is_err());
+    assert_eq!(hooks.events, vec!["suspend", "resume", "reproject_title"]);
+    assert!(hooks.last_reload.is_none());
 }
 
 #[cfg(unix)]

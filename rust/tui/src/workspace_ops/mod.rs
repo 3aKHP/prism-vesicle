@@ -11,10 +11,10 @@ pub mod validation;
 pub use external_editor::{
     DirtyGateChoice, DirtyGatePrompt, EditorLaunchError, EditorLauncher, EditorPlatform,
     EditorSource, ExternalDiskState, ExternalEditorHandoffOutcome, ExternalEditorHooks,
-    ExternalEditorKeyOutcome, ExternalEditorOwner, ExternalEditorRequestOutcome, ResolvedEditor,
-    SystemEditorLauncher, format_dirty_gate_bar, parse_settings_editor, render_dirty_gate_bar,
-    resolve_editor_command, resolve_editor_command_for_host, resolve_editor_command_with_probe,
-    split_command_line,
+    ExternalEditorKeyOutcome, ExternalEditorOwner, ExternalEditorRequestOutcome,
+    MAX_EXTERNAL_RELOAD_BYTES, ResolvedEditor, SystemEditorLauncher, format_dirty_gate_bar,
+    parse_settings_editor, render_dirty_gate_bar, resolve_editor_command,
+    resolve_editor_command_for_host, resolve_editor_command_with_probe, split_command_line,
 };
 pub use file_ops::{
     FileOpDialog, FileOpError, FileOpKeyOutcome, FileOpOutcome, FileOperationOwner, OpsBarKind,

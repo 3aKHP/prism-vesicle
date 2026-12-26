@@ -15,13 +15,15 @@ use vesicle_config::{read_user_settings, user_settings};
 use crate::{
     theme::ThemePalette,
     workspace_ops::{
-        file_ops::{StatusNotice, validate_project_relative_path},
+        file_ops::{StatusNotice, is_symlink_or_reparse_point, validate_project_relative_path},
         status_bar::{DialogStatusInput, StatusTone, dialog_status, render_workspace_status_bar},
         validation::FileIdentity,
     },
 };
 
-const MAX_PRELAUNCH_SNAPSHOT_BYTES: u64 = 1024 * 1024;
+/// Maximum file size (512 KiB, aligned with the Workspace editable bound) read
+/// back into memory for pre-launch comparison or post-edit reload.
+pub const MAX_EXTERNAL_RELOAD_BYTES: u64 = 512 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EditorPlatform {
@@ -202,7 +204,25 @@ fn command_on_path(name: &str) -> bool {
     let Some(paths) = env::var_os("PATH") else {
         return false;
     };
-    env::split_paths(&paths).any(|dir| dir.join(name).is_file())
+    env::split_paths(&paths).any(|dir| is_executable_file(&dir.join(name)))
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(meta) = fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        (meta.permissions().mode() & 0o111) != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -529,7 +549,7 @@ impl ExternalEditorOwner {
 
         let pre_identity = FileIdentity::from_path(&abs_path);
         let pre_bytes = pre_identity
-            .filter(|id| id.len <= MAX_PRELAUNCH_SNAPSHOT_BYTES)
+            .filter(|id| id.len <= MAX_EXTERNAL_RELOAD_BYTES)
             .and_then(|_| fs::read(&abs_path).ok());
 
         self.set_status(
@@ -537,10 +557,12 @@ impl ExternalEditorOwner {
             StatusTone::Info,
         );
 
-        hooks.suspend_renderer();
-        let launch_result = launcher.launch(editor, &abs_path);
-        hooks.resume_renderer();
-        hooks.reproject_terminal_title();
+        let launch_result = {
+            let guard = RendererSuspendGuard::suspend(hooks);
+            let result = launcher.launch(editor, &abs_path);
+            guard.resume_now();
+            result
+        };
 
         let exit_code = match launch_result {
             Ok(code) => code,
@@ -557,10 +579,30 @@ impl ExternalEditorOwner {
         hooks.reload_and_revalidate(&normalized, disk_state.clone());
 
         if exit_code != 0 {
-            self.set_status(
-                format!("editor exited with code {exit_code}"),
-                StatusTone::Warn,
-            );
+            match &disk_state {
+                ExternalDiskState::Deleted => {
+                    self.set_status(
+                        format!(
+                            "editor exited with code {exit_code}; {normalized} was removed while external editor was open"
+                        ),
+                        StatusTone::Warn,
+                    );
+                }
+                ExternalDiskState::Unreadable { reason } => {
+                    self.set_status(
+                        format!(
+                            "editor exited with code {exit_code}; {normalized} is unreadable: {reason}"
+                        ),
+                        StatusTone::Error,
+                    );
+                }
+                ExternalDiskState::Unchanged | ExternalDiskState::Modified { .. } => {
+                    self.set_status(
+                        format!("editor exited with code {exit_code}"),
+                        StatusTone::Warn,
+                    );
+                }
+            }
         } else {
             match &disk_state {
                 ExternalDiskState::Unchanged => {
@@ -597,7 +639,7 @@ impl ExternalEditorOwner {
     fn validate_regular_file_target(&self, rel_path: &str) -> Result<(String, PathBuf), String> {
         let validated =
             validate_project_relative_path(&self.root_dir, rel_path).map_err(|e| e.to_string())?;
-        // Check no symlinked ancestors or symlink target.
+        // Check no symlink/reparse-point ancestors or target.
         let mut cursor = validated.canonical_root.clone();
         let mut walked = Vec::with_capacity(validated.segments.len());
         for seg in &validated.segments {
@@ -605,7 +647,7 @@ impl ExternalEditorOwner {
             walked.push(seg.as_str());
             match fs::symlink_metadata(&cursor) {
                 Ok(meta) => {
-                    if meta.file_type().is_symlink() {
+                    if is_symlink_or_reparse_point(&meta) {
                         return Err(format!(
                             "{} is a symbolic link and cannot be opened in an external editor",
                             walked.join("/")
@@ -621,6 +663,12 @@ impl ExternalEditorOwner {
 
         let meta = fs::symlink_metadata(&validated.absolute)
             .map_err(|err| format!("{}: {err}", validated.relative))?;
+        if is_symlink_or_reparse_point(&meta) {
+            return Err(format!(
+                "{} is a symbolic link and cannot be opened in an external editor",
+                validated.relative
+            ));
+        }
         if meta.is_dir() {
             return Err(format!("{} is a directory", validated.relative));
         }
@@ -629,6 +677,41 @@ impl ExternalEditorOwner {
         }
 
         Ok((validated.relative, validated.absolute))
+    }
+}
+
+/// RAII guard guaranteeing `resume_renderer()` and `reproject_terminal_title()`
+/// execute exactly once on normal return, launch error, and panic unwind.
+struct RendererSuspendGuard<'a> {
+    hooks: &'a mut dyn ExternalEditorHooks,
+    resumed: bool,
+}
+
+impl<'a> RendererSuspendGuard<'a> {
+    fn suspend(hooks: &'a mut dyn ExternalEditorHooks) -> Self {
+        hooks.suspend_renderer();
+        Self {
+            hooks,
+            resumed: false,
+        }
+    }
+
+    fn resume_now(mut self) {
+        self.resume_once();
+    }
+
+    fn resume_once(&mut self) {
+        if !self.resumed {
+            self.resumed = true;
+            self.hooks.resume_renderer();
+            self.hooks.reproject_terminal_title();
+        }
+    }
+}
+
+impl Drop for RendererSuspendGuard<'_> {
+    fn drop(&mut self) {
+        self.resume_once();
     }
 }
 
@@ -646,7 +729,7 @@ fn inspect_post_edit_disk(
             };
         }
     };
-    if meta.file_type().is_symlink() {
+    if is_symlink_or_reparse_point(&meta) {
         return ExternalDiskState::Unreadable {
             reason: "file was replaced by a symbolic link".into(),
         };
@@ -665,6 +748,15 @@ fn inspect_post_edit_disk(
     let post_identity = FileIdentity::from_metadata(&meta);
     if pre_bytes.is_none() && pre_identity == Some(post_identity) {
         return ExternalDiskState::Unchanged;
+    }
+    if meta.len() > MAX_EXTERNAL_RELOAD_BYTES {
+        return ExternalDiskState::Unreadable {
+            reason: format!(
+                "file exceeds {} KiB reload limit ({} bytes)",
+                MAX_EXTERNAL_RELOAD_BYTES / 1024,
+                meta.len()
+            ),
+        };
     }
     let raw_bytes = match fs::read(abs_path) {
         Ok(bytes) => bytes,

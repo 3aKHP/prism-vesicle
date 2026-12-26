@@ -20,7 +20,7 @@ use crate::{
     format::{display_width, truncate_line, truncate_middle},
     theme::ThemePalette,
     workspace_ops::{
-        file_ops::FileOpOutcome,
+        file_ops::{FileOpOutcome, is_symlink_or_reparse_point},
         status_bar::{
             FindingsStatusInput, StatusTone, findings_status, render_workspace_status_bar,
         },
@@ -40,12 +40,12 @@ pub struct FileIdentity {
 }
 
 impl FileIdentity {
-    /// Capture disk identity via `symlink_metadata` (never follows symlinks).
-    /// Returns `None` if the path does not exist, is a symlink, or cannot be
-    /// inspected.
+    /// Capture disk identity via `symlink_metadata` (never follows symlinks or
+    /// Windows NTFS reparse points). Returns `None` if the path does not exist,
+    /// is a symlink/reparse point, or cannot be inspected.
     pub fn from_path(path: &Path) -> Option<Self> {
         let meta = fs::symlink_metadata(path).ok()?;
-        if meta.file_type().is_symlink() {
+        if is_symlink_or_reparse_point(&meta) {
             return None;
         }
         Some(Self::from_metadata(&meta))
@@ -571,15 +571,41 @@ impl ValidationPanelState {
     /// Apply a frozen B4 file-operation outcome to validation state.
     pub fn apply_file_op(&mut self, outcome: &FileOpOutcome) {
         match outcome {
-            FileOpOutcome::Moved { from, to } => self.rekey(from, to),
-            FileOpOutcome::Trashed { path, .. } => {
-                if self.snapshot_for(path).is_some() {
+            FileOpOutcome::Moved { from, to } => {
+                let from_norm = normalize_rel_path(from);
+                let to_norm = normalize_rel_path(to);
+                if from_norm != to_norm
+                    && self
+                        .snapshot
+                        .as_ref()
+                        .is_some_and(|snap| path_matches_or_descendant(&to_norm, &snap.path))
+                {
+                    self.clear();
+                    return;
+                }
+                self.rekey(&from_norm, &to_norm);
+            }
+            FileOpOutcome::Copied { to, .. } => {
+                let to_norm = normalize_rel_path(to);
+                if self
+                    .snapshot
+                    .as_ref()
+                    .is_some_and(|snap| path_matches_or_descendant(&to_norm, &snap.path))
+                {
                     self.clear();
                 }
             }
-            FileOpOutcome::CreatedFile { .. }
-            | FileOpOutcome::CreatedDirectory { .. }
-            | FileOpOutcome::Copied { .. } => {}
+            FileOpOutcome::Trashed { path, .. } => {
+                let path_norm = normalize_rel_path(path);
+                if self
+                    .snapshot
+                    .as_ref()
+                    .is_some_and(|snap| path_matches_or_descendant(&path_norm, &snap.path))
+                {
+                    self.clear();
+                }
+            }
+            FileOpOutcome::CreatedFile { .. } | FileOpOutcome::CreatedDirectory { .. } => {}
         }
     }
 
@@ -757,6 +783,13 @@ pub fn render_validation_panel(
 
     let mut lines: Vec<Line<'_>> = Vec::new();
     match state.raw_snapshot() {
+        Some(snap) if snap.stale => {
+            let msg = truncate_line(&snap.summary_for(locale), inner_width);
+            lines.push(Line::from(Span::styled(
+                msg,
+                Style::default().fg(palette.text_muted),
+            )));
+        }
         Some(snap) if !snap.findings.is_empty() => {
             let total = snap.findings.len();
             let selected = state.selected_index().min(total - 1);
@@ -822,4 +855,11 @@ pub fn render_validation_panel(
         can_jump,
     });
     render_workspace_status_bar(footer_area, buf, &footer, StatusTone::Info, palette);
+}
+
+fn path_matches_or_descendant(target: &str, candidate: &str) -> bool {
+    candidate == target
+        || candidate
+            .strip_prefix(target)
+            .is_some_and(|rest| rest.starts_with('/'))
 }

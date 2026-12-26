@@ -164,6 +164,49 @@ fn has_windows_drive_prefix(path: &str) -> bool {
     bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
 }
 
+/// Return true when `meta` (from `symlink_metadata`) represents a symbolic link
+/// or, on Windows, any NTFS reparse point (including directory junctions and
+/// mount points).
+pub(crate) fn is_symlink_or_reparse_point(meta: &fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+/// Return true when two existing paths refer to the same underlying filesystem
+/// entry (e.g. case-only rename on a case-insensitive filesystem, or Unix hard
+/// links sharing `(dev, ino)`).
+fn is_same_fs_entry(
+    src: &Path,
+    src_meta: &fs::Metadata,
+    dst: &Path,
+    dst_meta: &fs::Metadata,
+) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let _ = (src, dst);
+        src_meta.dev() == dst_meta.dev() && src_meta.ino() == dst_meta.ino()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (src_meta, dst_meta);
+        match (fs::canonicalize(src), fs::canonicalize(dst)) {
+            (Ok(a), Ok(b)) => a == b,
+            _ => false,
+        }
+    }
+}
+
 fn reject_symlinks_along(validated: &ValidatedProjectPath) -> Result<(), FileOpError> {
     let mut cursor = validated.canonical_root.clone();
     let mut walked = Vec::with_capacity(validated.segments.len());
@@ -172,7 +215,7 @@ fn reject_symlinks_along(validated: &ValidatedProjectPath) -> Result<(), FileOpE
         walked.push(seg.as_str());
         match fs::symlink_metadata(&cursor) {
             Ok(meta) => {
-                if meta.file_type().is_symlink() {
+                if is_symlink_or_reparse_point(&meta) {
                     return Err(FileOpError::SymlinkRejected(walked.join("/")));
                 }
             }
@@ -206,7 +249,7 @@ fn create_dir_chain_safely(root: &Path, segments: &[String]) -> Result<(), FileO
         walked.push(seg.as_str());
         match fs::symlink_metadata(&cursor) {
             Ok(meta) => {
-                if meta.file_type().is_symlink() {
+                if is_symlink_or_reparse_point(&meta) {
                     return Err(FileOpError::SymlinkRejected(walked.join("/")));
                 }
                 if !meta.is_dir() {
@@ -236,9 +279,11 @@ fn create_dir_chain_safely(root: &Path, segments: &[String]) -> Result<(), FileO
     Ok(())
 }
 
-/// Whether a project-relative path currently exists (file, directory, or symlink).
+/// Whether a project-relative path currently exists (file or directory).
+/// Rejects symlinks and NTFS reparse points along ancestors or the target.
 pub fn entry_exists(root: &Path, rel_path: &str) -> Result<bool, FileOpError> {
     let validated = validate_project_relative_path(root, rel_path)?;
+    reject_symlinks_along(&validated)?;
     match fs::symlink_metadata(&validated.absolute) {
         Ok(_) => Ok(true),
         Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
@@ -349,11 +394,11 @@ pub fn move_entry(
     reject_symlinks_along(&src)?;
     reject_symlinks_along(&dst)?;
 
-    match fs::symlink_metadata(&src.absolute) {
-        Ok(meta) if meta.file_type().is_symlink() => {
+    let src_meta = match fs::symlink_metadata(&src.absolute) {
+        Ok(meta) if is_symlink_or_reparse_point(&meta) => {
             return Err(FileOpError::SymlinkRejected(src.relative));
         }
-        Ok(_) => {}
+        Ok(meta) => meta,
         Err(err) if err.kind() == io::ErrorKind::NotFound => {
             return Err(FileOpError::NotFound(src.relative));
         }
@@ -363,23 +408,24 @@ pub fn move_entry(
                 source: err,
             });
         }
-    }
+    };
 
+    let mut distinct_existing_file = false;
     match fs::symlink_metadata(&dst.absolute) {
-        Ok(meta) => {
-            if meta.file_type().is_symlink() {
+        Ok(dst_meta) => {
+            if is_symlink_or_reparse_point(&dst_meta) {
                 return Err(FileOpError::SymlinkRejected(dst.relative));
             }
-            if meta.is_dir() {
-                return Err(FileOpError::TargetIsDirectory(dst.relative));
+            let same_entry = is_same_fs_entry(&src.absolute, &src_meta, &dst.absolute, &dst_meta);
+            if !same_entry {
+                if dst_meta.is_dir() {
+                    return Err(FileOpError::TargetIsDirectory(dst.relative));
+                }
+                if !overwrite {
+                    return Err(FileOpError::AlreadyExists(dst.relative));
+                }
+                distinct_existing_file = true;
             }
-            if !overwrite {
-                return Err(FileOpError::AlreadyExists(dst.relative));
-            }
-            fs::remove_file(&dst.absolute).map_err(|err| FileOpError::Io {
-                path: dst.relative.clone(),
-                source: err,
-            })?;
         }
         Err(err) if err.kind() == io::ErrorKind::NotFound => {}
         Err(err) => {
@@ -391,10 +437,26 @@ pub fn move_entry(
     }
 
     create_parents_safely(&dst)?;
-    fs::rename(&src.absolute, &dst.absolute).map_err(|err| FileOpError::Io {
-        path: dst.relative.clone(),
-        source: err,
-    })?;
+    if let Err(rename_err) = fs::rename(&src.absolute, &dst.absolute) {
+        if distinct_existing_file {
+            // On platforms where `rename` refuses an existing regular file
+            // (e.g. Windows), remove the verified distinct destination file and
+            // retry the rename.
+            fs::remove_file(&dst.absolute).map_err(|err| FileOpError::Io {
+                path: dst.relative.clone(),
+                source: err,
+            })?;
+            fs::rename(&src.absolute, &dst.absolute).map_err(|err| FileOpError::Io {
+                path: dst.relative.clone(),
+                source: err,
+            })?;
+        } else {
+            return Err(FileOpError::Io {
+                path: dst.relative,
+                source: rename_err,
+            });
+        }
+    }
 
     Ok(FileOpOutcome::Moved {
         from: src.relative,
@@ -434,17 +496,20 @@ pub fn copy_entry(
             }
         }
     })?;
-    if src_meta.file_type().is_symlink() {
+    if is_symlink_or_reparse_point(&src_meta) {
         return Err(FileOpError::SymlinkRejected(src.relative));
     }
 
     let mut target_was_file = false;
     match fs::symlink_metadata(&dst.absolute) {
-        Ok(meta) => {
-            if meta.file_type().is_symlink() {
+        Ok(dst_meta) => {
+            if is_symlink_or_reparse_point(&dst_meta) {
                 return Err(FileOpError::SymlinkRejected(dst.relative));
             }
-            if meta.is_dir() {
+            if is_same_fs_entry(&src.absolute, &src_meta, &dst.absolute, &dst_meta) {
+                return Err(FileOpError::SameSourceAndTarget(src.relative));
+            }
+            if dst_meta.is_dir() {
                 return Err(FileOpError::TargetIsDirectory(dst.relative));
             }
             if !overwrite {
@@ -503,15 +568,16 @@ fn preflight_copy_tree(dir: &Path, rel: &str, depth: usize) -> Result<(), FileOp
         })?;
         let name = entry.file_name().to_string_lossy().into_owned();
         let child_rel = format!("{rel}/{name}");
-        let file_type = entry.file_type().map_err(|source| FileOpError::Io {
+        let child_path = entry.path();
+        let meta = fs::symlink_metadata(&child_path).map_err(|source| FileOpError::Io {
             path: child_rel.clone(),
             source,
         })?;
-        if file_type.is_symlink() {
+        if is_symlink_or_reparse_point(&meta) {
             return Err(FileOpError::SymlinkRejected(child_rel));
         }
-        if file_type.is_dir() {
-            preflight_copy_tree(&entry.path(), &child_rel, depth + 1)?;
+        if meta.is_dir() {
+            preflight_copy_tree(&child_path, &child_rel, depth + 1)?;
         }
     }
     Ok(())
@@ -545,18 +611,19 @@ fn copy_tree_recursive(
         let file_name = entry.file_name();
         let child_name = file_name.to_string_lossy();
         let child_dst_rel = format!("{dst_rel}/{child_name}");
-        let file_type = entry.file_type().map_err(|source| FileOpError::Io {
+        let child_path = entry.path();
+        let meta = fs::symlink_metadata(&child_path).map_err(|source| FileOpError::Io {
             path: child_dst_rel.clone(),
             source,
         })?;
-        if file_type.is_symlink() {
+        if is_symlink_or_reparse_point(&meta) {
             return Err(FileOpError::SymlinkRejected(child_dst_rel));
         }
         let dst_child = dst_dir.join(&file_name);
-        if file_type.is_dir() {
-            copy_tree_recursive(&entry.path(), &dst_child, &child_dst_rel, depth + 1)?;
-        } else if file_type.is_file() {
-            fs::copy(entry.path(), &dst_child).map_err(|source| FileOpError::Io {
+        if meta.is_dir() {
+            copy_tree_recursive(&child_path, &dst_child, &child_dst_rel, depth + 1)?;
+        } else if meta.is_file() {
+            fs::copy(&child_path, &dst_child).map_err(|source| FileOpError::Io {
                 path: child_dst_rel,
                 source,
             })?;
@@ -598,7 +665,7 @@ pub fn trash_entry_with_timestamp(
             }
         }
     })?;
-    if meta.file_type().is_symlink() {
+    if is_symlink_or_reparse_point(&meta) {
         return Err(FileOpError::SymlinkRejected(validated.relative));
     }
     if meta.is_dir() {
@@ -884,7 +951,7 @@ impl FileOperationOwner {
                 );
                 FileOpKeyOutcome::Consumed
             }
-            KeyCode::Char('m') => {
+            KeyCode::Char('m') | KeyCode::F(2) => {
                 let Some(source) = selected_path else {
                     let msg = "select an entry to move".to_owned();
                     self.set_status(&msg, StatusTone::Info);
@@ -937,36 +1004,60 @@ impl FileOperationOwner {
     }
 
     fn handle_dialog_key(&mut self, dialog: FileOpDialog, key: KeyEvent) -> FileOpKeyOutcome {
-        let is_yes = !key.modifiers.contains(KeyModifiers::CONTROL)
-            && !key.modifiers.contains(KeyModifiers::ALT)
-            && matches!(key.code, KeyCode::Char('y' | 'Y'));
-        self.dialog = None;
+        let plain = !key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
 
         match dialog {
             FileOpDialog::DeleteConfirm { path } => {
-                if !is_yes {
+                // TS controller.ts: "y deletes / anything else cancels".
+                self.dialog = None;
+                if plain && matches!(key.code, KeyCode::Char('y' | 'Y')) {
+                    self.exec_delete(&path)
+                } else {
                     self.set_status("delete cancelled", StatusTone::Info);
-                    return FileOpKeyOutcome::Cancelled;
+                    FileOpKeyOutcome::Cancelled
                 }
-                self.exec_delete(&path)
             }
             FileOpDialog::OpsOverwrite { op, source, target } => {
-                if !is_yes {
+                // TS controller.ts: `o` confirms overwrite, `c`/`Esc` cancels,
+                // unrecognized keys stay modal without cancelling.
+                if plain && matches!(key.code, KeyCode::Char('o' | 'O')) {
+                    self.dialog = None;
+                    match op {
+                        OverwriteOp::Move => self.exec_move(&source, &target, true),
+                        OverwriteOp::Copy => self.exec_copy(&source, &target, true),
+                    }
+                } else if key.code == KeyCode::Esc
+                    || (plain && matches!(key.code, KeyCode::Char('c' | 'C')))
+                {
+                    self.dialog = None;
                     self.set_status("overwrite cancelled", StatusTone::Info);
-                    return FileOpKeyOutcome::Cancelled;
-                }
-                match op {
-                    OverwriteOp::Move => self.exec_move(&source, &target, true),
-                    OverwriteOp::Copy => self.exec_copy(&source, &target, true),
+                    FileOpKeyOutcome::Cancelled
+                } else {
+                    FileOpKeyOutcome::Consumed
                 }
             }
             // Buffer-owned dialogs are interpreted by the Workspace facade;
-            // Escape cancels them cleanly if routed here directly.
-            _ => {
-                if key.code == KeyCode::Esc {
+            // Escape (and `c` on overwrite dialogs) cancels cleanly while
+            // leaving `o`/`s`/`y`/`n` for the facade.
+            FileOpDialog::OverwriteConfirm { .. } | FileOpDialog::SaveAsOverwrite { .. } => {
+                if key.code == KeyCode::Esc
+                    || (plain && matches!(key.code, KeyCode::Char('c' | 'C')))
+                {
+                    self.dialog = None;
+                    self.clear_close_after_save();
                     FileOpKeyOutcome::Cancelled
                 } else {
-                    self.dialog = Some(dialog);
+                    FileOpKeyOutcome::Ignored
+                }
+            }
+            FileOpDialog::DirtyConfirm { .. } | FileOpDialog::ReloadConfirm { .. } => {
+                if key.code == KeyCode::Esc {
+                    self.dialog = None;
+                    self.clear_close_after_save();
+                    FileOpKeyOutcome::Cancelled
+                } else {
                     FileOpKeyOutcome::Ignored
                 }
             }
@@ -992,11 +1083,17 @@ impl FileOperationOwner {
                 }
                 self.commit_ops_bar()
             }
-            KeyCode::Char(ch)
-                if !key.modifiers.contains(KeyModifiers::CONTROL)
-                    && !key.modifiers.contains(KeyModifiers::ALT) =>
-            {
-                if let Some(bar) = &mut self.ops_bar {
+            KeyCode::Char(ch) => {
+                let is_altgr = key
+                    .modifiers
+                    .contains(KeyModifiers::CONTROL | KeyModifiers::ALT);
+                if !ch.is_control()
+                    && (is_altgr
+                        || !key
+                            .modifiers
+                            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT))
+                    && let Some(bar) = &mut self.ops_bar
+                {
                     bar.draft.push(ch);
                 }
                 FileOpKeyOutcome::Consumed
@@ -1062,21 +1159,13 @@ impl FileOperationOwner {
     }
 
     pub fn exec_move(&mut self, source: &str, target: &str, overwrite: bool) -> FileOpKeyOutcome {
-        let Ok(src_v) = validate_project_relative_path(&self.root_dir, source) else {
-            return self.report_move_or_copy_error(move_entry(
-                &self.root_dir,
-                source,
-                target,
-                overwrite,
-            ));
+        let src_v = match validate_project_relative_path(&self.root_dir, source) {
+            Ok(v) => v,
+            Err(err) => return self.fail_op(err),
         };
-        let Ok(dst_v) = validate_project_relative_path(&self.root_dir, target) else {
-            return self.report_move_or_copy_error(move_entry(
-                &self.root_dir,
-                source,
-                target,
-                overwrite,
-            ));
+        let dst_v = match validate_project_relative_path(&self.root_dir, target) {
+            Ok(v) => v,
+            Err(err) => return self.fail_op(err),
         };
         if src_v.relative == dst_v.relative {
             let msg = "move target equals source".to_owned();
@@ -1084,37 +1173,36 @@ impl FileOperationOwner {
             return FileOpKeyOutcome::Error(msg);
         }
         if is_descendant_path(&src_v.relative, &dst_v.relative) {
-            let msg = FileOpError::CannotMoveIntoSelf {
+            return self.fail_op(FileOpError::CannotMoveIntoSelf {
                 source: src_v.relative,
                 target: dst_v.relative,
-            }
-            .to_string();
-            self.set_status(&msg, StatusTone::Error);
-            return FileOpKeyOutcome::Error(msg);
+            });
         }
-        if let Err(err) = ensure_valid_source(&src_v) {
-            let msg = err.to_string();
-            self.set_status(&msg, StatusTone::Error);
-            return FileOpKeyOutcome::Error(msg);
+        let src_meta = match ensure_valid_source(&src_v) {
+            Ok(meta) => meta,
+            Err(err) => return self.fail_op(err),
+        };
+        if let Err(err) = reject_symlinks_along(&dst_v) {
+            return self.fail_op(err);
         }
-        if !overwrite && let Ok(meta) = fs::symlink_metadata(&dst_v.absolute) {
-            if meta.file_type().is_symlink() {
-                let msg = FileOpError::SymlinkRejected(dst_v.relative).to_string();
-                self.set_status(&msg, StatusTone::Error);
-                return FileOpKeyOutcome::Error(msg);
+        if !overwrite && let Ok(dst_meta) = fs::symlink_metadata(&dst_v.absolute) {
+            if is_symlink_or_reparse_point(&dst_meta) {
+                return self.fail_op(FileOpError::SymlinkRejected(dst_v.relative));
             }
-            if meta.is_dir() {
-                let msg = FileOpError::TargetIsDirectory(dst_v.relative).to_string();
-                self.set_status(&msg, StatusTone::Error);
-                return FileOpKeyOutcome::Error(msg);
+            let same_entry =
+                is_same_fs_entry(&src_v.absolute, &src_meta, &dst_v.absolute, &dst_meta);
+            if !same_entry {
+                if dst_meta.is_dir() {
+                    return self.fail_op(FileOpError::TargetIsDirectory(dst_v.relative));
+                }
+                let dialog = FileOpDialog::OpsOverwrite {
+                    op: OverwriteOp::Move,
+                    source: src_v.relative,
+                    target: dst_v.relative,
+                };
+                self.raise_dialog(dialog.clone());
+                return FileOpKeyOutcome::DialogRaised(dialog);
             }
-            let dialog = FileOpDialog::OpsOverwrite {
-                op: OverwriteOp::Move,
-                source: src_v.relative,
-                target: dst_v.relative,
-            };
-            self.raise_dialog(dialog.clone());
-            return FileOpKeyOutcome::DialogRaised(dialog);
         }
         match move_entry(&self.root_dir, source, target, overwrite) {
             Ok(outcome) => {
@@ -1123,30 +1211,18 @@ impl FileOperationOwner {
                 }
                 FileOpKeyOutcome::Committed(outcome)
             }
-            Err(err) => {
-                let msg = err.to_string();
-                self.set_status(&msg, StatusTone::Error);
-                FileOpKeyOutcome::Error(msg)
-            }
+            Err(err) => self.fail_op(err),
         }
     }
 
     pub fn exec_copy(&mut self, source: &str, target: &str, overwrite: bool) -> FileOpKeyOutcome {
-        let Ok(src_v) = validate_project_relative_path(&self.root_dir, source) else {
-            return self.report_move_or_copy_error(copy_entry(
-                &self.root_dir,
-                source,
-                target,
-                overwrite,
-            ));
+        let src_v = match validate_project_relative_path(&self.root_dir, source) {
+            Ok(v) => v,
+            Err(err) => return self.fail_op(err),
         };
-        let Ok(dst_v) = validate_project_relative_path(&self.root_dir, target) else {
-            return self.report_move_or_copy_error(copy_entry(
-                &self.root_dir,
-                source,
-                target,
-                overwrite,
-            ));
+        let dst_v = match validate_project_relative_path(&self.root_dir, target) {
+            Ok(v) => v,
+            Err(err) => return self.fail_op(err),
         };
         if src_v.relative == dst_v.relative {
             let msg = "copy target equals source".to_owned();
@@ -1154,29 +1230,27 @@ impl FileOperationOwner {
             return FileOpKeyOutcome::Error(msg);
         }
         if is_descendant_path(&src_v.relative, &dst_v.relative) {
-            let msg = FileOpError::CannotCopyIntoSelf {
+            return self.fail_op(FileOpError::CannotCopyIntoSelf {
                 source: src_v.relative,
                 target: dst_v.relative,
-            }
-            .to_string();
-            self.set_status(&msg, StatusTone::Error);
-            return FileOpKeyOutcome::Error(msg);
+            });
         }
-        if let Err(err) = ensure_valid_source(&src_v) {
-            let msg = err.to_string();
-            self.set_status(&msg, StatusTone::Error);
-            return FileOpKeyOutcome::Error(msg);
+        let src_meta = match ensure_valid_source(&src_v) {
+            Ok(meta) => meta,
+            Err(err) => return self.fail_op(err),
+        };
+        if let Err(err) = reject_symlinks_along(&dst_v) {
+            return self.fail_op(err);
         }
-        if !overwrite && let Ok(meta) = fs::symlink_metadata(&dst_v.absolute) {
-            if meta.file_type().is_symlink() {
-                let msg = FileOpError::SymlinkRejected(dst_v.relative).to_string();
-                self.set_status(&msg, StatusTone::Error);
-                return FileOpKeyOutcome::Error(msg);
+        if !overwrite && let Ok(dst_meta) = fs::symlink_metadata(&dst_v.absolute) {
+            if is_symlink_or_reparse_point(&dst_meta) {
+                return self.fail_op(FileOpError::SymlinkRejected(dst_v.relative));
             }
-            if meta.is_dir() {
-                let msg = FileOpError::TargetIsDirectory(dst_v.relative).to_string();
-                self.set_status(&msg, StatusTone::Error);
-                return FileOpKeyOutcome::Error(msg);
+            if is_same_fs_entry(&src_v.absolute, &src_meta, &dst_v.absolute, &dst_meta) {
+                return self.fail_op(FileOpError::SameSourceAndTarget(src_v.relative));
+            }
+            if dst_meta.is_dir() {
+                return self.fail_op(FileOpError::TargetIsDirectory(dst_v.relative));
             }
             let dialog = FileOpDialog::OpsOverwrite {
                 op: OverwriteOp::Copy,
@@ -1193,11 +1267,7 @@ impl FileOperationOwner {
                 }
                 FileOpKeyOutcome::Committed(outcome)
             }
-            Err(err) => {
-                let msg = err.to_string();
-                self.set_status(&msg, StatusTone::Error);
-                FileOpKeyOutcome::Error(msg)
-            }
+            Err(err) => self.fail_op(err),
         }
     }
 
@@ -1212,26 +1282,14 @@ impl FileOperationOwner {
                 }
                 FileOpKeyOutcome::Committed(outcome)
             }
-            Err(err) => {
-                let msg = err.to_string();
-                self.set_status(&msg, StatusTone::Error);
-                FileOpKeyOutcome::Error(msg)
-            }
+            Err(err) => self.fail_op(err),
         }
     }
 
-    fn report_move_or_copy_error(
-        &mut self,
-        res: Result<FileOpOutcome, FileOpError>,
-    ) -> FileOpKeyOutcome {
-        match res {
-            Ok(outcome) => FileOpKeyOutcome::Committed(outcome),
-            Err(err) => {
-                let msg = err.to_string();
-                self.set_status(&msg, StatusTone::Error);
-                FileOpKeyOutcome::Error(msg)
-            }
-        }
+    fn fail_op(&mut self, err: FileOpError) -> FileOpKeyOutcome {
+        let msg = err.to_string();
+        self.set_status(&msg, StatusTone::Error);
+        FileOpKeyOutcome::Error(msg)
     }
 
     /// Format the active ops bar or dialog as a width-bounded single line.
@@ -1240,7 +1298,7 @@ impl FileOperationOwner {
             let (lead, choices) = match dialog {
                 FileOpDialog::DeleteConfirm { path } => (
                     format!("delete {path} to .vesicle/trash/?"),
-                    "y delete · Esc cancel",
+                    "y delete · any other key cancels",
                 ),
                 FileOpDialog::OpsOverwrite { op, target, .. } => {
                     let verb = match op {
@@ -1249,23 +1307,23 @@ impl FileOperationOwner {
                     };
                     (
                         format!("{verb}: overwrite existing {target}?"),
-                        "y overwrite · Esc cancel",
+                        "o overwrite · c/Esc cancel",
                     )
                 }
                 FileOpDialog::DirtyConfirm { path } => (
                     format!("{path} has unsaved changes"),
-                    "s save · d discard · Esc cancel",
+                    "y save · n discard · Esc cancel",
                 ),
                 FileOpDialog::OverwriteConfirm { path } => (
                     format!("{path} changed on disk"),
-                    "y overwrite · Esc cancel",
+                    "o overwrite · s save as · c cancel",
                 ),
                 FileOpDialog::ReloadConfirm { path } => (
                     format!("discard unsaved edits and reload {path}?"),
-                    "y reload · Esc cancel",
+                    "y reload · n cancel",
                 ),
                 FileOpDialog::SaveAsOverwrite { path } => {
-                    (format!("overwrite {path}?"), "y overwrite · Esc cancel")
+                    (format!("overwrite {path}?"), "o overwrite · c/Esc cancel")
                 }
             };
             let line = dialog_status(&DialogStatusInput {
@@ -1295,13 +1353,13 @@ impl FileOperationOwner {
     }
 }
 
-fn ensure_valid_source(src: &ValidatedProjectPath) -> Result<(), FileOpError> {
+fn ensure_valid_source(src: &ValidatedProjectPath) -> Result<fs::Metadata, FileOpError> {
     reject_symlinks_along(src)?;
     match fs::symlink_metadata(&src.absolute) {
-        Ok(meta) if meta.file_type().is_symlink() => {
+        Ok(meta) if is_symlink_or_reparse_point(&meta) => {
             Err(FileOpError::SymlinkRejected(src.relative.clone()))
         }
-        Ok(_) => Ok(()),
+        Ok(meta) => Ok(meta),
         Err(err) if err.kind() == io::ErrorKind::NotFound => {
             Err(FileOpError::NotFound(src.relative.clone()))
         }
