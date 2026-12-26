@@ -121,7 +121,12 @@ class PtyDriver:
         return needle in self.transcript[since:]
 
     def has_text(self, needle: str, since: int = 0) -> bool:
-        return needle in visible_text(bytes(self.transcript[since:]))
+        haystack = visible_text(bytes(self.transcript[since:]))
+        if needle in haystack:
+            return True
+        # Ratatui's differential renderer skips unchanged space cells via CSI
+        # cursor jumps; collapsing whitespace preserves exact non-space order.
+        return re.sub(r"\s+", "", needle) in re.sub(r"\s+", "", haystack)
 
     def close(self):
         try:
