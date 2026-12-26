@@ -1,3 +1,4 @@
+pub mod app;
 pub mod brand;
 pub mod chat_view;
 pub mod clipboard;

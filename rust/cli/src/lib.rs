@@ -16,6 +16,7 @@ mod doctor;
 mod harness_inventory;
 mod harness_lifecycle;
 pub mod host_runtime;
+pub mod locale;
 mod mcp_cmd;
 mod migration;
 mod process;
@@ -26,15 +27,14 @@ mod scripted_loop;
 mod session;
 mod session_compaction;
 mod session_inspection;
+mod setup_cmd;
 mod skills_cmd;
 mod stage_cmd;
 mod subagent_cmd;
 mod tools;
+pub mod tui_cmd;
 mod workbench;
 
-const CONFIG_USAGE: &str =
-    "Invalid config command or arguments. Use vesicle-rust-dev --help for configuration usage.";
-const HELP: &str = "vesicle-rust-dev — Rust development entry\n\nUsage: vesicle-rust-dev [--help | --version]\n       vesicle-rust-dev config path\n       vesicle-rust-dev config show <providers|env|permissions|mcp|quality|settings|preferences>\n       vesicle-rust-dev config validate\n       vesicle-rust-dev config discover-models PROVIDER\n       vesicle-rust-dev doctor\n       vesicle-rust-dev debug markdown-runtime\n       vesicle-rust-dev prompt dump|shape --engine ID\n       vesicle-rust-dev instructions read|update|resolve|init [--help]\n       vesicle-rust-dev artifact list|preview|validate [--help]\n       vesicle-rust-dev validate --validators LIST [--file FILE | --text TEXT]\n       vesicle-rust-dev quality check|benchmark|recover|settle [--help]\n       vesicle-rust-dev stage bootstrap|inspect|list-cards [--help]\n       vesicle-rust-dev config set FILE KEY VALUE | unset FILE KEY\n       vesicle-rust-dev config add-provider --json ENTRY | remove-provider ID\n       vesicle-rust-dev config add-model PROVIDER --json ENTRY | remove-model PROVIDER ID\n       vesicle-rust-dev config add-mcp --json ENTRY | remove-mcp ID\n       vesicle-rust-dev config env-set-empty KEY | env-set-proxy URL | env-remove KEY\n       vesicle-rust-dev assets verify-inventory DIRECTORY [--bundled]\n       vesicle-rust-dev assets verify DIRECTORY | install DIRECTORY | use ID@VERSION\n       vesicle-rust-dev assets status | rollback | init [--global]\n       vesicle-rust-dev assets materialize assets/PATH [--global]\n       vesicle-rust-dev skills --help\n       vesicle-rust-dev loop --help\n       vesicle-rust-dev provider --help\n       vesicle-rust-dev mcp --help\n       vesicle-rust-dev process --help\n       vesicle-rust-dev agents --help\n       vesicle-rust-dev tool schemas\n       vesicle-rust-dev tool exec PROJECT TOOL_NAME --json ARGS [--session SESSION_ID --message-id UUID]\n       vesicle-rust-dev inspect-session FILE [--head UUID]\n       vesicle-rust-dev verify-attachments PROJECT FILE [--head UUID]\n\n       vesicle-rust-dev restore-candidate SOURCE FIXTURE_COPY HEAD [--stage-only]\n\n       vesicle-rust-dev session --help\n       vesicle-rust-dev session list PROJECT [--include-subagents]\n       vesicle-rust-dev session snapshot PROJECT SESSION_ID [--head UUID] [--synthesize-dangling] [--materialize-images]\n       vesicle-rust-dev session candidate-tree PROJECT SESSION_ID\n       vesicle-rust-dev session rewind-points PROJECT SESSION_ID [--head UUID]\n       vesicle-rust-dev session rewind PROJECT SESSION_ID MESSAGE_ID --mode <conversation|code|both> [--head UUID]\n       vesicle-rust-dev session candidate-preview|candidate-switch PROJECT SESSION_ID TARGET_LEAF\n       vesicle-rust-dev session fork-baseline PROJECT SESSION_ID FORK_POINT_UUID\n       vesicle-rust-dev session init-checkpoint|taint-checkpoint PROJECT SESSION_ID MESSAGE_ID\n       vesicle-rust-dev session append PROJECT SESSION_ID --json RECORD [--parent UUID | --expected-head UUID]\n       vesicle-rust-dev session migrate-preflight PROJECT SESSION_ID\n       vesicle-rust-dev session migrate PROJECT SESSION_ID [--confirm] [--expected-head UUID] [--fault-after-archive]\n       vesicle-rust-dev session migrate-rollback PROJECT SESSION_ID ARCHIVE_PATH [--protect-path REL_PATH]...\n\nSession inspection is read-only. Restore applies to a separate candidate fixture copy.\nBy default, the scripted loop uses offline provider and shell fixtures.\nUse the existing vesicle command for supported workflows.\n";
 const VERSION: &str = concat!("vesicle-rust-dev ", env!("CARGO_PKG_VERSION"), "\n");
 
 fn config(args: &[OsString]) -> Option<Result<String, ConfigError>> {
@@ -128,7 +128,27 @@ fn discover_models(provider: &str) -> Result<String, ConfigError> {
 }
 
 pub fn run_cli() -> ExitCode {
-    let args: Vec<_> = env::args_os().skip(1).collect();
+    let raw_args: Vec<_> = env::args_os().skip(1).collect();
+    let parsed_locale = match locale::extract_lang_flag(&raw_args) {
+        Ok(parsed) => parsed,
+        Err(message) => {
+            let _ = writeln!(io::stderr(), "{message}");
+            return ExitCode::from(2);
+        }
+    };
+    let active_locale = locale::init_startup_locale(parsed_locale.cli_locale);
+    let args = parsed_locale.remaining_args;
+
+    if let [command, sub_args @ ..] = args.as_slice()
+        && command == "tui"
+    {
+        return tui_cmd::run(sub_args, active_locale);
+    }
+    if let [command, sub_args @ ..] = args.as_slice()
+        && command == "setup"
+    {
+        return setup_cmd::run(sub_args, active_locale);
+    }
     if matches!(args.as_slice(), [command, action] if command == "config" && action == "validate") {
         return run_validation();
     }
@@ -216,14 +236,18 @@ pub fn run_cli() -> ExitCode {
         return write_session_result(stage_cmd::run(args));
     }
     let output = match args.as_slice() {
-        [] => Ok(HELP.to_owned()),
-        [arg] if arg == "--help" || arg == "-h" => Ok(HELP.to_owned()),
+        [] => Ok(locale::localized_help(active_locale)),
+        [arg] if arg == "--help" || arg == "-h" => Ok(locale::localized_help(active_locale)),
         [arg] if arg == "--version" || arg == "-V" => Ok(VERSION.to_owned()),
         [command] if command == "doctor" => doctor::run(),
         [command, args @ ..] if command == "prompt" => prompt::run(args),
         [command, args @ ..] if command == "config" => {
             let Some(result) = config(args) else {
-                let _ = writeln!(io::stderr(), "{CONFIG_USAGE}");
+                let _ = writeln!(
+                    io::stderr(),
+                    "{}",
+                    locale::localized_config_usage(active_locale)
+                );
                 return ExitCode::FAILURE;
             };
             result.map_err(|error| InspectError {
@@ -326,7 +350,8 @@ pub fn run_cli() -> ExitCode {
         _ => {
             let _ = writeln!(
                 io::stderr(),
-                "Unsupported arguments. Use --help for available commands."
+                "{}",
+                locale::localized_unsupported_args(active_locale)
             );
             return ExitCode::from(2);
         }
