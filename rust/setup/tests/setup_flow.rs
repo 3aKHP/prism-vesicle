@@ -881,7 +881,12 @@ fn discovery_failure_manual_model_fallback_mcp_and_save_error_recovery() {
 
 #[test]
 fn explicit_back_choices_and_selection_clamping_across_shorter_lists() {
-    let env = map_env(&[("HOME", "/home/tester")]);
+    let home = if cfg!(windows) {
+        r"C:\Users\tester"
+    } else {
+        "/home/tester"
+    };
+    let env = map_env(&[("HOME", home), ("USERPROFILE", home)]);
     assert!(setup_choice_supports_back(SetupStep::ProviderProtocol));
     assert!(setup_choice_supports_back(SetupStep::DiscoveryError));
     assert!(setup_choice_supports_back(SetupStep::Review));
@@ -915,11 +920,14 @@ fn explicit_back_choices_and_selection_clamping_across_shorter_lists() {
     // Home shorthand expansion and Documents default.
     assert_eq!(
         default_project_directory(&*env),
-        PathBuf::from("/home/tester/Documents/PrismVesicle/MyFirstProject")
+        PathBuf::from(home)
+            .join("Documents")
+            .join("PrismVesicle")
+            .join("MyFirstProject")
     );
     assert_eq!(
         resolve_project_path("~/Story", &*env),
-        PathBuf::from("/home/tester/Story")
+        PathBuf::from(home).join("Story")
     );
 }
 
