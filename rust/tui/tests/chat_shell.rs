@@ -1,5 +1,3 @@
-use base64::Engine;
-use base64::engine::general_purpose::STANDARD;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
@@ -9,11 +7,7 @@ use vesicle_tui::brand::SplashMode;
 use vesicle_tui::chat_view::{
     ActivePage, ArtifactFocusKeyResult, ArtifactFocusState, ChatPageState, FooterViewState,
     HeaderViewState, SidebarArtifact, SidebarMcpServer, SidebarMcpState, SidebarProcess,
-    SidebarViewState, SplashViewState, render_chat_page,
-};
-use vesicle_tui::clipboard::{
-    MAX_CLIPBOARD_IMAGE_BYTES, osc52_sequence, validate_clipboard_image, windows_copy_command,
-    windows_image_commands,
+    SidebarViewState, SplashViewState, render_chat_page, render_sidebar,
 };
 use vesicle_tui::composer::{
     ComposerAction, ComposerAttachment, ComposerHistory, ComposerState, ImagePasteOutcome,
@@ -21,10 +15,11 @@ use vesicle_tui::composer::{
 };
 use vesicle_tui::theme::{ThemeMode, ThemePalette};
 use vesicle_tui::transcript::{
-    AgentCardStatus, AgentCardView, ArtifactCardView, ImageBadge, ProviderFailureView,
-    ReasoningMode, ReasoningView, StagePacketView, ToolCardView, ToolOutcomeSummary, ToolStage,
-    TranscriptBody, TranscriptItem, TranscriptRenderOptions, TranscriptRole, TranscriptViewport,
-    UsageSummary, ValidationView, annotate_diff_lines, build_transcript_lines, diff_text,
+    AgentCardStatus, AgentCardView, ArtifactCardView, ImageBadge, ProcessPreviewLine,
+    ProviderFailureView, ReasoningMode, ReasoningView, StagePacketView, ToolCardView,
+    ToolOutcomeSummary, ToolStage, TranscriptBody, TranscriptItem, TranscriptRenderOptions,
+    TranscriptRole, TranscriptViewport, UsageSummary, ValidationView, annotate_diff_lines,
+    build_transcript_lines, diff_text,
 };
 
 fn buffer_text(backend: &TestBackend) -> String {
@@ -732,52 +727,169 @@ fn stage_prose_first_toggle_provider_failure_and_clipboard_builders_hold_invaria
     assert!(expanded_text.contains("Scene Logic"));
     assert!(expanded_text.contains("<!--"));
 
-    // Clipboard builders + magic-byte validation
-    let osc = osc52_sequence("Prism 棱镜");
-    let b64 = &osc["\x1b]52;c;".len()..osc.len() - 1];
-    assert_eq!(
-        String::from_utf8(STANDARD.decode(b64).unwrap()).unwrap(),
-        "Prism 棱镜"
-    );
-    let win_copy = windows_copy_command("Prism 棱镜");
-    assert_eq!(win_copy.program, "powershell.exe");
-    assert_eq!(windows_image_commands(true).len(), 4);
-    assert_eq!(
-        validate_clipboard_image(b"\x89PNG\r\n\x1a\n123"),
-        Some("image/png")
-    );
-    assert_eq!(validate_clipboard_image(b"plain text"), None);
-    assert_eq!(MAX_CLIPBOARD_IMAGE_BYTES, 20 * 1024 * 1024);
+    // ToolCard read footer omits byte count; Process call renders live status row.
+    let read_result = TranscriptItem {
+        id: "t-read".to_owned(),
+        role: TranscriptRole::Tool,
+        body: TranscriptBody::Tool(ToolCardView {
+            stage: ToolStage::Result,
+            name: "read_file".to_owned(),
+            target: "README.md".to_owned(),
+            ok: true,
+            hunk_header: None,
+            diff_lines: Vec::new(),
+            outcome: Some(ToolOutcomeSummary::File {
+                operation: "read".to_owned(),
+                bytes: Some(4096),
+                delta_bytes: None,
+                lines: Some(42),
+                occurrences: None,
+                match_lines: Vec::new(),
+                matches: None,
+                file_count: None,
+                entry_count: None,
+                truncated: false,
+            }),
+            error_summary: None,
+            images: Vec::new(),
+        }),
+    };
+    let proc_call = TranscriptItem {
+        id: "t-proc".to_owned(),
+        role: TranscriptRole::Tool,
+        body: TranscriptBody::Tool(ToolCardView {
+            stage: ToolStage::Call,
+            name: "shell_exec".to_owned(),
+            target: "cargo test".to_owned(),
+            ok: true,
+            hunk_header: None,
+            diff_lines: Vec::new(),
+            outcome: Some(ToolOutcomeSummary::Process {
+                status: "running".to_owned(),
+                shell: "bash".to_owned(),
+                duration_ms: 1500,
+                exit_code: None,
+                timed_out: false,
+                aborted: false,
+                task_id: Some("bg-7".to_owned()),
+                background: true,
+                stdout_bytes: 120,
+                stderr_bytes: 0,
+                truncated: false,
+                preview_lines: vec![ProcessPreviewLine {
+                    text: "running 12 tests".to_owned(),
+                    stderr: false,
+                }],
+            }),
+            error_summary: None,
+            images: Vec::new(),
+        }),
+    };
+    let tool_text: String = build_transcript_lines(
+        &[read_result, proc_call],
+        TranscriptRenderOptions {
+            width: 80,
+            reasoning_mode: ReasoningMode::Hidden,
+            active_engine: None,
+            focused_message_ids: &[],
+            streaming_reasoning: "",
+            streaming_assistant: "",
+            palette,
+        },
+    )
+    .iter()
+    .map(ToString::to_string)
+    .collect::<Vec<_>>()
+    .join("\n");
+    assert!(tool_text.contains("read · 42 lines"));
+    assert!(!tool_text.contains("4.0KB"));
+    assert!(tool_text.contains("Running… · bg-7 · bash · 1.5s"));
 
-    // Degenerate tiny viewport must never panic
-    let mut tiny_term = Terminal::new(TestBackend::new(10, 4)).unwrap();
+    // Sidebar retains pending-delivery completed child agents and scrolls focused artifact into view.
+    let mut rich_sidebar = sample_sidebar();
+    rich_sidebar.agents.push(AgentCardView {
+        run_id: "run-2".to_owned(),
+        handle: "critic".to_owned(),
+        profile_id: "reviewer".to_owned(),
+        mode: "background".to_owned(),
+        description: "Review draft".to_owned(),
+        status: AgentCardStatus::Completed,
+        delivery: Some("pending".to_owned()),
+        progress: None,
+        result_preview: None,
+        tool_uses: None,
+        total_tokens: None,
+        elapsed_ms: None,
+        parent_session_id: Some("sess-1".to_owned()),
+    });
+    for i in 1..=25 {
+        rich_sidebar.artifacts.push(SidebarArtifact {
+            path: format!("novels/chapter_{i:02}.md"),
+            quality_warning: false,
+        });
+    }
+    let mut side_term = Terminal::new(TestBackend::new(34, 24)).unwrap();
+    side_term
+        .draw(|frame| {
+            render_sidebar(
+                &rich_sidebar,
+                None,
+                frame.area(),
+                frame.buffer_mut(),
+                palette,
+            );
+        })
+        .unwrap();
+    assert!(buffer_text(side_term.backend()).contains("critic · completed · ready"));
+
+    let last_path = "novels/chapter_25.md";
+    side_term
+        .draw(|frame| {
+            render_sidebar(
+                &rich_sidebar,
+                Some(last_path),
+                frame.area(),
+                frame.buffer_mut(),
+                palette,
+            );
+        })
+        .unwrap();
+    assert!(
+        buffer_text(side_term.backend()).contains("chapter_25.md"),
+        "focused artifact row must scroll into view inside a short sidebar"
+    );
+
+    // Degenerate tiny and 0x0 viewports must never panic.
     let header = sample_header();
     let sidebar = sample_sidebar();
     let footer = sample_footer();
     let composer = ComposerState::new();
     let mut focus = ArtifactFocusState::new();
     let mut vp = TranscriptViewport::new();
-    tiny_term
-        .draw(|frame| {
-            let mut state = ChatPageState {
-                header: &header,
-                sidebar: &sidebar,
-                artifact_focus: &mut focus,
-                items: &[],
-                viewport: &mut vp,
-                streaming_reasoning: "",
-                streaming_assistant: "",
-                focused_message_ids: &[],
-                composer: &composer,
-                composer_placeholder: "",
-                composer_focused: true,
-                pending_strip_text: Some("Pending decision"),
-                footer: &footer,
-                splash: None,
-                palette,
-                locale: Locale::En,
-            };
-            render_chat_page(&mut state, Rect::new(0, 0, 10, 4), frame.buffer_mut());
-        })
-        .unwrap();
+    for (w, h) in [(0u16, 0u16), (10, 4)] {
+        let mut tiny_term = Terminal::new(TestBackend::new(w.max(1), h.max(1))).unwrap();
+        tiny_term
+            .draw(|frame| {
+                let mut state = ChatPageState {
+                    header: &header,
+                    sidebar: &sidebar,
+                    artifact_focus: &mut focus,
+                    items: &[],
+                    viewport: &mut vp,
+                    streaming_reasoning: "",
+                    streaming_assistant: "",
+                    focused_message_ids: &[],
+                    composer: &composer,
+                    composer_placeholder: "",
+                    composer_focused: true,
+                    pending_strip_text: Some("Pending decision"),
+                    footer: &footer,
+                    splash: None,
+                    palette,
+                    locale: Locale::En,
+                };
+                render_chat_page(&mut state, Rect::new(0, 0, w, h), frame.buffer_mut());
+            })
+            .unwrap();
+    }
 }

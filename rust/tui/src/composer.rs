@@ -84,6 +84,7 @@ struct ComposerSnapshot {
     value: String,
     cursor: usize,
     elements: Vec<ComposerElement>,
+    attachments: Vec<ComposerAttachment>,
 }
 
 /// Host-owned multiline draft buffer with grapheme-safe cursor, atomic image
@@ -223,6 +224,18 @@ impl ComposerState {
             if outcome.handled {
                 return outcome;
             }
+        }
+
+        // Unhandled Control/Alt combinations (Alt+Up/Down/Left/Right, Alt+Enter,
+        // Ctrl+Alt+S, etc.) belong to global/transcript/focus shortcuts, not composer editing.
+        if key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+        {
+            return ComposerKeyOutcome {
+                handled: false,
+                action: None,
+            };
         }
 
         match key.code {
@@ -390,6 +403,7 @@ impl ComposerState {
             value: self.value.clone(),
             cursor: self.cursor,
             elements: self.elements.clone(),
+            attachments: self.attachments.clone(),
         }
     }
 
@@ -397,6 +411,7 @@ impl ComposerState {
         self.value = snap.value;
         self.cursor = normalize_composer_cursor(&self.value, snap.cursor, &snap.elements);
         self.elements = snap.elements;
+        self.attachments = snap.attachments;
     }
 
     fn push_undo(&mut self) {
@@ -1192,8 +1207,9 @@ fn is_ctrl_newline(key: KeyEvent) -> bool {
 
 fn is_image_paste_key(key: KeyEvent) -> bool {
     matches!(key.code, KeyCode::Char('v' | 'V'))
+        && !key.modifiers.contains(KeyModifiers::SHIFT)
         && (key.modifiers.contains(KeyModifiers::CONTROL)
-            || key.modifiers.contains(KeyModifiers::ALT))
+            ^ key.modifiers.contains(KeyModifiers::ALT))
 }
 
 fn handled() -> ComposerKeyOutcome {
@@ -1596,5 +1612,71 @@ mod tests {
         assert_eq!(s.value, "[Image #1]describe [Image #2] ");
         assert_eq!(s.elements[0].attachment_id, "img_2");
         assert_eq!(s.elements[1].attachment_id, "img_1");
+
+        // Atomic deletion via Delete at start removes #1 and renumbers #2 -> #1
+        s.cursor = 0;
+        s.apply_key(key(KeyCode::Delete, KeyModifiers::NONE), Some(40));
+        assert_eq!(s.value, "describe [Image #1] ");
+        assert_eq!(s.elements.len(), 1);
+        assert_eq!(s.elements[0].attachment_id, "img_1");
+
+        // Atomic deletion via Backspace immediately after pill removes it cleanly
+        s.cursor = s.elements[0].end;
+        s.apply_key(key(KeyCode::Backspace, KeyModifiers::NONE), Some(40));
+        assert_eq!(s.value, "describe  ");
+        assert!(s.elements.is_empty());
+
+        // Undo restores the pill, and Ctrl+W kills the pill atomically
+        assert!(s.undo());
+        assert_eq!(s.value, "describe [Image #1] ");
+        s.cursor = s.elements[0].end;
+        s.apply_key(key(KeyCode::Char('w'), KeyModifiers::CONTROL), Some(40));
+        assert_eq!(s.value, "describe  ");
+        assert!(s.elements.is_empty());
+
+        // Undo restores pill + attachments; clear() -> undo() MUST preserve resolved_attachments()
+        assert!(s.undo());
+        assert_eq!(s.resolved_attachments().len(), 1);
+        s.clear();
+        assert!(s.resolved_attachments().is_empty());
+        assert!(s.undo());
+        assert_eq!(s.value, "describe [Image #1] ");
+        assert_eq!(s.resolved_attachments().len(), 1);
+        assert_eq!(s.resolved_attachments()[0].id, "img_1");
+    }
+
+    #[test]
+    fn modified_navigation_shortcuts_and_key_release_are_never_swallowed() {
+        let mut s = ComposerState::with_value("alpha\nbeta", 10);
+        let original = s.clone();
+
+        for evt in [
+            key(KeyCode::Up, KeyModifiers::ALT),
+            key(KeyCode::Down, KeyModifiers::ALT),
+            key(KeyCode::Left, KeyModifiers::ALT),
+            key(KeyCode::Right, KeyModifiers::ALT),
+            key(KeyCode::Enter, KeyModifiers::ALT),
+            key(
+                KeyCode::Char('s'),
+                KeyModifiers::CONTROL | KeyModifiers::ALT,
+            ),
+            key(
+                KeyCode::Char('v'),
+                KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+            ),
+            key(KeyCode::Char('v'), KeyModifiers::ALT | KeyModifiers::SHIFT),
+            KeyEvent::new_with_kind(
+                KeyCode::Char('x'),
+                KeyModifiers::NONE,
+                KeyEventKind::Release,
+            ),
+            KeyEvent::new_with_kind(KeyCode::Enter, KeyModifiers::NONE, KeyEventKind::Release),
+        ] {
+            let outcome = s.apply_key(evt, Some(40));
+            assert!(!outcome.handled, "event {evt:?} must not be swallowed");
+            assert!(outcome.action.is_none());
+            assert_eq!(s.value, original.value);
+            assert_eq!(s.cursor, original.cursor);
+        }
     }
 }

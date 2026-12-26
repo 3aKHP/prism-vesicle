@@ -315,10 +315,12 @@ fn read_linux_clipboard_image(timeout: Duration) -> Option<Vec<u8>> {
             ],
             stdin: None,
         };
-        if let Some(bytes) = run_capture_command(&wl_paste, timeout, MAX_CLIPBOARD_IMAGE_BYTES)
-            && validate_clipboard_image(&bytes).is_some()
-        {
-            return Some(bytes);
+        match run_capture_command_outcome(&wl_paste, timeout, MAX_CLIPBOARD_IMAGE_BYTES) {
+            CaptureOutcome::Ok(bytes) if validate_clipboard_image(&bytes).is_some() => {
+                return Some(bytes);
+            }
+            CaptureOutcome::NotFound | CaptureOutcome::TimedOut => break,
+            CaptureOutcome::Ok(_) | CaptureOutcome::Failed => {}
         }
     }
     for mime in image_types {
@@ -333,13 +335,28 @@ fn read_linux_clipboard_image(timeout: Duration) -> Option<Vec<u8>> {
             ],
             stdin: None,
         };
-        if let Some(bytes) = run_capture_command(&xclip, timeout, MAX_CLIPBOARD_IMAGE_BYTES)
-            && validate_clipboard_image(&bytes).is_some()
-        {
-            return Some(bytes);
+        match run_capture_command_outcome(&xclip, timeout, MAX_CLIPBOARD_IMAGE_BYTES) {
+            CaptureOutcome::Ok(bytes) if validate_clipboard_image(&bytes).is_some() => {
+                return Some(bytes);
+            }
+            CaptureOutcome::NotFound | CaptureOutcome::TimedOut => break,
+            CaptureOutcome::Ok(_) | CaptureOutcome::Failed => {}
         }
     }
     None
+}
+
+enum CaptureOutcome {
+    Ok(Vec<u8>),
+    NotFound,
+    TimedOut,
+    Failed,
+}
+
+enum WaitOutcome {
+    ExitedSuccess,
+    ExitedFailure,
+    TimedOut,
 }
 
 fn configure_command(cmd: &ClipboardCommand) -> Command {
@@ -375,11 +392,15 @@ fn run_write_command(cmd: &ClipboardCommand, timeout: Duration) -> bool {
         None
     };
 
-    let ok = wait_with_timeout(&mut child, timeout);
-    if let Some(handle) = writer {
-        let _ = handle.join();
+    let outcome = wait_with_timeout(&mut child, timeout);
+    if matches!(outcome, WaitOutcome::ExitedSuccess) {
+        if let Some(handle) = writer {
+            let _ = handle.join();
+        }
+        true
+    } else {
+        false
     }
-    ok
 }
 
 fn run_capture_command(
@@ -387,14 +408,33 @@ fn run_capture_command(
     timeout: Duration,
     max_bytes: usize,
 ) -> Option<Vec<u8>> {
+    match run_capture_command_outcome(cmd, timeout, max_bytes) {
+        CaptureOutcome::Ok(bytes) => Some(bytes),
+        CaptureOutcome::NotFound | CaptureOutcome::TimedOut | CaptureOutcome::Failed => None,
+    }
+}
+
+fn run_capture_command_outcome(
+    cmd: &ClipboardCommand,
+    timeout: Duration,
+    max_bytes: usize,
+) -> CaptureOutcome {
     let mut process = configure_command(cmd);
     process
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
 
-    let mut child = process.spawn().ok()?;
-    let stdout = child.stdout.take()?;
+    let mut child = match process.spawn() {
+        Ok(child) => child,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return CaptureOutcome::NotFound,
+        Err(_) => return CaptureOutcome::Failed,
+    };
+    let Some(stdout) = child.stdout.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return CaptureOutcome::Failed;
+    };
 
     let reader = std::thread::spawn(move || -> Option<Vec<u8>> {
         let mut buf = Vec::new();
@@ -406,28 +446,39 @@ fn run_capture_command(
         Some(buf)
     });
 
-    let ok = wait_with_timeout(&mut child, timeout);
-    let captured = reader.join().ok().flatten();
-    if ok { captured } else { None }
+    match wait_with_timeout(&mut child, timeout) {
+        WaitOutcome::ExitedSuccess => match reader.join().ok().flatten() {
+            Some(bytes) => CaptureOutcome::Ok(bytes),
+            None => CaptureOutcome::Failed,
+        },
+        WaitOutcome::TimedOut => CaptureOutcome::TimedOut,
+        WaitOutcome::ExitedFailure => CaptureOutcome::Failed,
+    }
 }
 
-fn wait_with_timeout(child: &mut std::process::Child, timeout: Duration) -> bool {
+fn wait_with_timeout(child: &mut std::process::Child, timeout: Duration) -> WaitOutcome {
     let deadline = Instant::now() + timeout;
     loop {
         match child.try_wait() {
-            Ok(Some(status)) => return status.success(),
+            Ok(Some(status)) => {
+                return if status.success() {
+                    WaitOutcome::ExitedSuccess
+                } else {
+                    WaitOutcome::ExitedFailure
+                };
+            }
             Ok(None) => {
                 if Instant::now() >= deadline {
                     let _ = child.kill();
                     let _ = child.wait();
-                    return false;
+                    return WaitOutcome::TimedOut;
                 }
                 std::thread::sleep(POLL_INTERVAL);
             }
             Err(_) => {
                 let _ = child.kill();
                 let _ = child.wait();
-                return false;
+                return WaitOutcome::ExitedFailure;
             }
         }
     }
@@ -585,5 +636,46 @@ mod tests {
         let mut oversized = b"\x89PNG\r\n\x1a\n".to_vec();
         oversized.resize(MAX_CLIPBOARD_IMAGE_BYTES + 1, 0);
         assert_eq!(validate_clipboard_image(&oversized), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn capture_command_kills_on_timeout_rejects_max_bytes_and_classifies_not_found() {
+        let missing = ClipboardCommand {
+            program: "vesicle-nonexistent-clipboard-tool-xyz".to_owned(),
+            args: Vec::new(),
+            stdin: None,
+        };
+        assert!(matches!(
+            run_capture_command_outcome(&missing, Duration::from_millis(100), 64),
+            CaptureOutcome::NotFound
+        ));
+
+        let slow = ClipboardCommand {
+            program: "sh".to_owned(),
+            args: vec!["-c".to_owned(), "sleep 5".to_owned()],
+            stdin: None,
+        };
+        let started = Instant::now();
+        let outcome = run_capture_command_outcome(&slow, Duration::from_millis(80), 64);
+        assert!(matches!(outcome, CaptureOutcome::TimedOut));
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "timed out subprocess must be killed promptly without hanging"
+        );
+
+        let too_large = ClipboardCommand {
+            program: "sh".to_owned(),
+            args: vec!["-c".to_owned(), "printf '0123456789abcdef'".to_owned()],
+            stdin: None,
+        };
+        assert!(matches!(
+            run_capture_command_outcome(&too_large, Duration::from_secs(1), 8),
+            CaptureOutcome::Failed
+        ));
+        assert!(matches!(
+            run_capture_command_outcome(&too_large, Duration::from_secs(1), 16),
+            CaptureOutcome::Ok(ref bytes) if bytes == b"0123456789abcdef"
+        ));
     }
 }

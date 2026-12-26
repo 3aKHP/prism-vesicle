@@ -1,7 +1,7 @@
 //! Structured transcript display model, Stage prose-first packet projection,
 //! role spectrum lane rendering, and scrollable viewport with text selection.
 
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
@@ -367,7 +367,10 @@ impl ToolCardView {
                     other => parts.push(other.to_owned()),
                 }
                 if let Some(b) = bytes
-                    && operation != "append"
+                    && !matches!(
+                        operation.as_str(),
+                        "append" | "read" | "grep" | "list" | "list_directory"
+                    )
                 {
                     parts.push(format_bytes(*b));
                 }
@@ -767,7 +770,6 @@ pub struct ProviderFailureView {
 pub struct StagePacketView {
     pub neural_chain: Option<String>,
     pub hud_summary: Option<String>,
-    pub hud_raw: Option<String>,
     pub prose: String,
     pub raw_source: String,
     pub is_bootstrap_opening: bool,
@@ -787,23 +789,18 @@ impl StagePacketView {
 
         if let Some(neural) = neural_seg {
             let hud_start = skip_whitespace(content, neural.end);
-            let (hud_summary, hud_raw, hide_start, hide_end) =
+            let (hud_summary, hide_start, hide_end) =
                 if content[hud_start..].starts_with("【Status】") {
                     if let Some(hud) = read_stage_hud(content, hud_start) {
                         let prose_start = skip_blank_lines(content, hud.end);
-                        (
-                            Some(hud.summary),
-                            Some(content[hud.start..hud.end].to_owned()),
-                            Some(neural.end),
-                            Some(prose_start),
-                        )
+                        (Some(hud.summary), Some(neural.end), Some(prose_start))
                     } else if streaming {
-                        (None, None, Some(neural.end), None)
+                        (None, Some(neural.end), None)
                     } else {
-                        (None, None, None, None)
+                        (None, None, None)
                     }
                 } else {
-                    (None, None, None, None)
+                    (None, None, None)
                 };
 
             let prose = collect_visible_stage_prose(
@@ -815,7 +812,6 @@ impl StagePacketView {
             return Some(Self {
                 neural_chain: Some(neural.raw.clone()),
                 hud_summary,
-                hud_raw,
                 prose,
                 raw_source: content.to_owned(),
                 is_bootstrap_opening,
@@ -824,9 +820,7 @@ impl StagePacketView {
         }
 
         let has_any_comment = scan.segments.iter().any(|s| s.is_comment);
-        if is_bootstrap_opening
-            && (has_any_comment || (streaming && scan.pending_comment_start.is_some()))
-        {
+        if is_bootstrap_opening && has_any_comment {
             let hidden = scan
                 .segments
                 .iter()
@@ -843,10 +837,22 @@ impl StagePacketView {
             return Some(Self {
                 neural_chain: (!hidden.is_empty()).then_some(hidden),
                 hud_summary: None,
-                hud_raw: None,
                 prose,
                 raw_source: content.to_owned(),
                 is_bootstrap_opening: true,
+                show_details: false,
+            });
+        }
+
+        if streaming && scan.pending_comment_start.is_some() {
+            let prose =
+                collect_visible_stage_prose(&scan.segments, None, None, scan.pending_comment_start);
+            return Some(Self {
+                neural_chain: None,
+                hud_summary: None,
+                prose,
+                raw_source: content.to_owned(),
+                is_bootstrap_opening,
                 show_details: false,
             });
         }
@@ -1392,7 +1398,15 @@ fn render_tool_card_lines(
         };
         out.push(Line::from(Span::styled(rendered, Style::default().fg(fg))));
     }
-    if let Some(ToolOutcomeSummary::Process { preview_lines, .. }) = &tool.outcome {
+    if let Some(ToolOutcomeSummary::Process {
+        status,
+        shell,
+        duration_ms,
+        task_id,
+        preview_lines,
+        ..
+    }) = &tool.outcome
+    {
         for row in preview_lines.iter().take(5) {
             let fg = if row.stderr {
                 palette.warn
@@ -1407,6 +1421,30 @@ fn render_tool_card_lines(
                 Style::default().fg(fg),
             )));
         }
+        let status_label = if status == "running" {
+            "Running…"
+        } else {
+            status.as_str()
+        };
+        let status_color = if status == "running" {
+            palette.warn
+        } else if status == "completed" {
+            palette.success
+        } else {
+            palette.error
+        };
+        let task_part = task_id
+            .as_deref()
+            .map(|id| format!(" · {id}"))
+            .unwrap_or_default();
+        let meta = format!(
+            "  {status_label}{task_part} · {shell} · {}",
+            format_duration(*duration_ms)
+        );
+        out.push(Line::from(Span::styled(
+            truncate_line(&meta, width),
+            Style::default().fg(status_color),
+        )));
     }
 }
 
@@ -1797,7 +1835,7 @@ impl TranscriptViewport {
     }
 
     pub fn handle_scroll_key(&mut self, key: KeyEvent) -> bool {
-        if key.modifiers != KeyModifiers::NONE {
+        if matches!(key.kind, KeyEventKind::Release) || key.modifiers != KeyModifiers::NONE {
             return false;
         }
         match key.code {
@@ -1836,7 +1874,7 @@ impl TranscriptViewport {
         for (row_idx, line) in lines.iter().enumerate().take(last_row + 1).skip(start_row) {
             let plain = line.to_string();
             let col_from = if row_idx == start_row { start_col } else { 0 };
-            let col_to = if row_idx == last_row {
+            let col_to = if row_idx == end_row {
                 end_col
             } else {
                 usize::MAX
@@ -2007,7 +2045,6 @@ struct CommentScan {
 }
 
 struct ParsedHud {
-    start: usize,
     end: usize,
     summary: String,
 }
@@ -2145,7 +2182,6 @@ fn read_stage_hud(content: &str, start: usize) -> Option<ParsedHud> {
         format!("Status: {}", detail.join(" | "))
     };
     Some(ParsedHud {
-        start,
         end: cursor,
         summary,
     })
@@ -2354,5 +2390,52 @@ mod tests {
             vp.selected_text(&lines).as_deref(),
             Some("中文内容\nline 02 中文")
         );
+
+        // KeyEventKind::Release must never scroll the viewport.
+        let offset_before = vp.scroll_offset();
+        assert!(!vp.handle_scroll_key(KeyEvent::new_with_kind(
+            KeyCode::PageUp,
+            KeyModifiers::NONE,
+            KeyEventKind::Release,
+        )));
+        assert_eq!(vp.scroll_offset(), offset_before);
+
+        // Inverted selection, mid-CJK column boundary, and end_row past EOF.
+        vp.set_selection((2, 11), (1, 9));
+        assert_eq!(
+            vp.selected_text(&lines).as_deref(),
+            Some("中文内容\nline 02 中文")
+        );
+        vp.set_selection((19, 0), (99, 2));
+        assert_eq!(
+            vp.selected_text(&lines).as_deref(),
+            Some("line 19 中文内容")
+        );
+        vp.set_selection((99, 0), (105, 4));
+        assert_eq!(vp.selected_text(&lines), None);
+    }
+
+    #[test]
+    fn stage_parser_conceals_streaming_unclosed_comment_and_ignores_code_blocks() {
+        // Streaming unclosed HTML comment is concealed before `-->` arrives.
+        let partial = "Opening line.\n<!--\n[!Neural Chain]\nPerception: rain";
+        let streaming_pkt =
+            StagePacketView::parse(partial, false, true).expect("streaming unclosed comment");
+        assert_eq!(streaming_pkt.prose.trim(), "Opening line.");
+        assert!(!streaming_pkt.prose.contains("Neural Chain"));
+        assert!(!streaming_pkt.prose.contains("<!--"));
+
+        // Non-streaming unclosed comment does not trigger Stage packet parsing.
+        assert!(StagePacketView::parse(partial, false, false).is_none());
+
+        // Comments inside fenced backticks, fenced tildes, and inline code stay literal.
+        let fenced_backticks = "```html\n<!-- [!Neural Chain] -->\n```\nVisible prose.";
+        assert!(StagePacketView::parse(fenced_backticks, false, false).is_none());
+
+        let fenced_tildes = "~~~\n<!-- [!Neural Chain] -->\n~~~\nVisible prose.";
+        assert!(StagePacketView::parse(fenced_tildes, false, false).is_none());
+
+        let inline_code = "Show literal `<!-- [!Neural Chain] -->` in prose.";
+        assert!(StagePacketView::parse(inline_code, false, false).is_none());
     }
 }

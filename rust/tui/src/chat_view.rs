@@ -1,7 +1,7 @@
 //! Chat-page Ratatui widgets, Splash & Empty Hero, Host Sidebar,
 //! Alt+A Artifact Focus strip, Header/Footer bars, and complete frame composition.
 
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
@@ -611,6 +611,10 @@ impl ArtifactFocusState {
             return ArtifactFocusKeyResult::NotActive;
         };
 
+        if matches!(key.kind, KeyEventKind::Release) {
+            return ArtifactFocusKeyResult::Consumed;
+        }
+
         if key.modifiers.contains(KeyModifiers::ALT) && matches!(key.code, KeyCode::Char('a' | 'A'))
         {
             self.clear();
@@ -817,7 +821,7 @@ pub fn render_sidebar(
                     | crate::transcript::AgentCardStatus::Running
                     | crate::transcript::AgentCardStatus::Ready
                     | crate::transcript::AgentCardStatus::Integrating
-            )
+            ) || matches!(a.delivery.as_deref(), Some("pending" | "integrating"))
         })
         .collect();
     if active_agents.is_empty() && state.active_skills.is_empty() {
@@ -827,6 +831,17 @@ pub fn render_sidebar(
         )));
     } else {
         for agent in active_agents.iter().take(4) {
+            let delivery_suffix = match agent.delivery.as_deref() {
+                Some("pending") if agent.status != crate::transcript::AgentCardStatus::Ready => {
+                    " · ready"
+                }
+                Some("integrating")
+                    if agent.status != crate::transcript::AgentCardStatus::Integrating =>
+                {
+                    " · integrating"
+                }
+                _ => "",
+            };
             let parked = state
                 .session_id
                 .as_deref()
@@ -834,7 +849,7 @@ pub fn render_sidebar(
                 .is_some_and(|(cur, parent)| cur != parent);
             let parked_suffix = if parked { " · parked" } else { "" };
             let text = format!(
-                "{} {} · {}{parked_suffix}",
+                "{} {} · {}{delivery_suffix}{parked_suffix}",
                 agent.status.symbol(),
                 agent.handle,
                 agent.status.label()
@@ -962,6 +977,7 @@ pub fn render_sidebar(
 
     // Artifacts index (1-line middle-truncated rows grouped by approved roots)
     lines.push(section_label("Artifacts", w, palette));
+    let mut focused_line_idx: Option<usize> = None;
     for root in ARTIFACT_ROOTS {
         let prefix = format!("{root}/");
         let matching: Vec<(usize, &SidebarArtifact)> = state
@@ -996,11 +1012,22 @@ pub fn render_sidebar(
             } else {
                 Style::default().fg(fg)
             };
+            if focused {
+                focused_line_idx = Some(lines.len());
+            }
             lines.push(Line::from(Span::styled(row_text, style)));
         }
     }
 
+    let visible_h = usize::from(inner.height);
+    let scroll_y = focused_line_idx
+        .filter(|&row| row >= visible_h)
+        .map_or(0u16, |row| {
+            u16::try_from(row.saturating_sub(visible_h.saturating_sub(1))).unwrap_or(u16::MAX)
+        });
+
     Paragraph::new(lines)
+        .scroll((scroll_y, 0))
         .style(Style::default().bg(palette.bg))
         .render(inner, buf);
 }
@@ -1463,6 +1490,28 @@ mod tests {
         // Enters on selected artifact
         assert!(focus.enter(true, false, &artifacts, Some(&artifacts[1].path)));
         assert_eq!(focus.focused_path(), Some(artifacts[1].path.as_str()));
+
+        // KeyEventKind::Release on Alt+A / Esc must be consumed without exiting focus.
+        assert_eq!(
+            focus.handle_key(
+                KeyEvent::new_with_kind(
+                    KeyCode::Char('a'),
+                    KeyModifiers::ALT,
+                    KeyEventKind::Release,
+                ),
+                &artifacts,
+            ),
+            ArtifactFocusKeyResult::Consumed
+        );
+        assert!(focus.is_active());
+        assert_eq!(
+            focus.handle_key(
+                KeyEvent::new_with_kind(KeyCode::Esc, KeyModifiers::NONE, KeyEventKind::Release),
+                &artifacts,
+            ),
+            ArtifactFocusKeyResult::Consumed
+        );
+        assert!(focus.is_active());
 
         // Up moves to index 0, clamping at top
         let moved = focus.handle_key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE), &artifacts);
