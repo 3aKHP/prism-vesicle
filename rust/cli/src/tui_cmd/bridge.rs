@@ -558,6 +558,9 @@ impl RealHostBridge {
         adapter_config.cancel = cancel;
         let dotenv = snapshot.load_dotenv().ok();
         let tavily_api_key = dotenv.as_ref().and_then(load_tavily_api_key_from_dotenv);
+        let enable_auto_title = vesicle_config::user_settings_at(&snapshot.user_config_dir)
+            .map(|settings| settings.session_title != "off")
+            .unwrap_or(true);
 
         Ok(HostTurnOptions {
             session_id: snapshot.session_id,
@@ -571,7 +574,7 @@ impl RealHostBridge {
             tavily_api_key,
             tavily_base_url: None,
             enable_quality_guard: true,
-            enable_auto_title: true,
+            enable_auto_title,
         })
     }
 

@@ -24,7 +24,7 @@ pub use editing::{EnvEdit, EnvEditResult, edit_environment};
 pub use flat::{
     PermissionSettings, ProjectPreferences, UserSettings, permission_settings,
     permission_settings_at, project_preferences_at, read_project_preferences, read_user_settings,
-    user_settings,
+    user_settings, user_settings_at,
 };
 pub use mcp::{McpRegistry, McpServer};
 pub use mutations::{

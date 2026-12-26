@@ -212,7 +212,15 @@ impl Default for UserSettings {
 
 pub fn user_settings() -> Result<UserSettings, ConfigError> {
     use crate::ConfigView::Settings;
-    match Settings.read_at(Path::new(&Settings.path()?))? {
+    user_settings_from_path(Path::new(&Settings.path()?))
+}
+
+pub fn user_settings_at(user_config_dir: &Path) -> Result<UserSettings, ConfigError> {
+    user_settings_from_path(&user_config_dir.join("settings.yaml"))
+}
+
+fn user_settings_from_path(path: &Path) -> Result<UserSettings, ConfigError> {
+    match crate::ConfigView::Settings.read_at(path)? {
         Some(source) => read_user_settings(&source),
         None => Ok(UserSettings::default()),
     }
@@ -433,6 +441,21 @@ mod tests {
 
         let err = read_user_settings("version: 1\nlanguage: fr-FR\n").unwrap_err();
         assert_eq!(err.code, "config.invalid_language");
+
+        let cfg_dir = tempfile::TempDir::new().unwrap();
+        assert_eq!(
+            user_settings_at(cfg_dir.path()).unwrap().session_title,
+            "auto"
+        );
+        fs::write(
+            cfg_dir.path().join("settings.yaml"),
+            "version: 1\nsessionTitle: off\n",
+        )
+        .unwrap();
+        assert_eq!(
+            user_settings_at(cfg_dir.path()).unwrap().session_title,
+            "off"
+        );
     }
 
     #[test]
