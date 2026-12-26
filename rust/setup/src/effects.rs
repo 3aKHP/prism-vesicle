@@ -13,7 +13,7 @@ use vesicle_mcp::{
     McpServerConfig, McpTransport, SUPPORTED_MODERN_PROTOCOL_VERSIONS,
 };
 use vesicle_providers::{
-    DiscoveryRequest, PROVIDER_PROXY_ENV_KEY, ProviderProtocol, ProviderProxyPolicy,
+    DiscoveryRequest, PROVIDER_PROXY_ENV_KEY, ProviderError, ProviderProtocol, ProviderProxyPolicy,
     discover_models, load_provider_proxy_policy, redact_secrets,
 };
 
@@ -76,7 +76,7 @@ impl LiveSetupEffectExecutor {
         self
     }
 
-    fn resolve_proxy_policy(&self) -> Option<ProviderProxyPolicy> {
+    fn resolve_proxy_policy(&self) -> Result<ProviderProxyPolicy, ProviderError> {
         let mut user_file_env = HashMap::new();
         if let Ok(paths) = resolve_setup_config_paths(&*self.env)
             && let Ok(source) = fs::read_to_string(&paths.env_path)
@@ -99,7 +99,7 @@ impl LiveSetupEffectExecutor {
                 process_env.insert(key.to_owned(), value);
             }
         }
-        load_provider_proxy_policy(&user_file_env, &process_env).ok()
+        load_provider_proxy_policy(&user_file_env, &process_env)
     }
 }
 
@@ -111,6 +111,15 @@ impl SetupEffectExecutor for LiveSetupEffectExecutor {
         Box::pin(async move {
             match effect {
                 SetupEffect::DiscoverModels { base_url, api_key } => {
+                    let proxy_policy = match self.resolve_proxy_policy() {
+                        Ok(policy) => policy,
+                        Err(err) => {
+                            return SetupEffectResult::DiscoveryFailed(redact_secrets(
+                                &err.message,
+                                &[api_key.as_str()],
+                            ));
+                        }
+                    };
                     let mut request = DiscoveryRequest::new(
                         ProviderProtocol::OpenAiChatCompatible,
                         base_url,
@@ -118,7 +127,7 @@ impl SetupEffectExecutor for LiveSetupEffectExecutor {
                     );
                     request.timeout = self.discovery_timeout;
                     request.max_bytes = self.discovery_max_bytes;
-                    request.proxy_policy = self.resolve_proxy_policy();
+                    request.proxy_policy = Some(proxy_policy);
                     match discover_models(&request).await {
                         Ok(result) => SetupEffectResult::DiscoverySucceeded(ModelDiscoveryOutput {
                             base_url: result.base_url,
@@ -182,7 +191,12 @@ pub async fn test_mcp_server(
         exclude_tools: Vec::new(),
         enabled_engines: draft.enabled_engines.clone(),
     };
-    let secret_slice: Vec<&str> = draft.secret.as_deref().into_iter().collect();
+    let trimmed_secret = draft
+        .secret
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let secret_slice: Vec<&str> = trimmed_secret.into_iter().collect();
     let connection = McpConnection::connect(config, None)
         .await
         .map_err(|err| redact_secrets(&err.message, &secret_slice))?;
@@ -213,21 +227,21 @@ pub async fn test_mcp_server(
 
 fn auth_headers(draft: &SetupMcpServer) -> BTreeMap<String, String> {
     let mut headers = BTreeMap::new();
+    let secret = draft.secret.as_deref().map(str::trim).unwrap_or("");
     match draft.auth {
         SetupMcpAuth::None => {}
         SetupMcpAuth::Bearer => {
-            headers.insert(
-                "Authorization".to_owned(),
-                format!("Bearer {}", draft.secret.as_deref().unwrap_or("")),
-            );
+            headers.insert("Authorization".to_owned(), format!("Bearer {secret}"));
         }
         SetupMcpAuth::CustomHeader => {
             let name = draft
                 .header_name
                 .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
                 .unwrap_or("Authorization")
                 .to_owned();
-            headers.insert(name, draft.secret.as_deref().unwrap_or("").to_owned());
+            headers.insert(name, secret.to_owned());
         }
     }
     headers

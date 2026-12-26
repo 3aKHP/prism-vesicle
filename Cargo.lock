@@ -2642,6 +2642,7 @@ dependencies = [
  "chrono",
  "crossterm",
  "getrandom 0.4.3",
+ "libc",
  "ratatui",
  "serde",
  "serde_json",

@@ -329,6 +329,13 @@ impl SetupInputState {
         Self { value, cursor }
     }
 
+    fn clamp_cursor(&mut self) {
+        let total = self.value.chars().count();
+        if self.cursor > total {
+            self.cursor = total;
+        }
+    }
+
     pub fn byte_offset(&self) -> usize {
         self.value
             .char_indices()
@@ -337,22 +344,34 @@ impl SetupInputState {
     }
 
     pub fn insert_char(&mut self, ch: char) {
+        self.clamp_cursor();
         let idx = self.byte_offset();
         self.value.insert(idx, ch);
         self.cursor += 1;
     }
 
     pub fn insert_str(&mut self, text: &str) {
-        let sanitized: String = text
-            .chars()
-            .map(|c| if c == '\r' || c == '\n' { ' ' } else { c })
-            .collect();
+        self.clamp_cursor();
+        let mut sanitized = String::with_capacity(text.len());
+        let mut in_newline_run = false;
+        for ch in text.chars() {
+            if ch == '\r' || ch == '\n' {
+                if !in_newline_run {
+                    sanitized.push(' ');
+                    in_newline_run = true;
+                }
+            } else {
+                in_newline_run = false;
+                sanitized.push(ch);
+            }
+        }
         let idx = self.byte_offset();
         self.value.insert_str(idx, &sanitized);
         self.cursor += sanitized.chars().count();
     }
 
     pub fn backspace(&mut self) {
+        self.clamp_cursor();
         if self.cursor == 0 {
             return;
         }
@@ -368,6 +387,7 @@ impl SetupInputState {
     }
 
     pub fn delete(&mut self) {
+        self.clamp_cursor();
         let total = self.value.chars().count();
         if self.cursor >= total {
             return;
@@ -382,10 +402,12 @@ impl SetupInputState {
     }
 
     pub fn move_left(&mut self) {
+        self.clamp_cursor();
         self.cursor = self.cursor.saturating_sub(1);
     }
 
     pub fn move_right(&mut self) {
+        self.clamp_cursor();
         let total = self.value.chars().count();
         if self.cursor < total {
             self.cursor += 1;
@@ -406,6 +428,7 @@ impl SetupInputState {
     }
 
     pub fn delete_word_before_cursor(&mut self) {
+        self.clamp_cursor();
         if self.cursor == 0 {
             return;
         }
@@ -477,6 +500,42 @@ pub struct SetupState {
     pub project_directory: String,
     pub project_input_return_step: ProjectInputReturnStep,
     pub write_result: Option<SetupWriteResult>,
+}
+
+impl SetupState {
+    /// Lightweight empty state used only as a temporary swap target during
+    /// state transitions without performing any environment lookups.
+    pub(crate) fn placeholder() -> Self {
+        Self {
+            step: SetupStep::Welcome,
+            selected_index: 0,
+            input: SetupInputState::default(),
+            status: String::new(),
+            status_is_error: false,
+            provider_preset: SetupProviderPreset::ChatCompatible,
+            base_url: String::new(),
+            api_key: String::new(),
+            models: Vec::new(),
+            selected_models: Vec::new(),
+            default_model: String::new(),
+            tavily_api_key: String::new(),
+            mcp_servers: Vec::new(),
+            mcp_draft: SetupMcpServer {
+                name: String::new(),
+                url: String::new(),
+                auth: SetupMcpAuth::None,
+                header_name: None,
+                secret: None,
+                enabled_engines: Vec::new(),
+            },
+            mcp_test_result: None,
+            mcp_test_error: String::new(),
+            permission_mode: SetupPermissionChoice::Momentum,
+            project_directory: String::new(),
+            project_input_return_step: ProjectInputReturnStep::ProjectChoice,
+            write_result: None,
+        }
+    }
 }
 
 impl fmt::Debug for SetupState {
@@ -746,24 +805,45 @@ pub fn setup_review_back_index(project_directory: &str) -> usize {
 }
 
 pub fn normalize_openai_base_url(input: &str) -> Result<String, String> {
+    normalize_openai_base_url_for_locale(input, Locale::En)
+}
+
+fn normalize_openai_base_url_for_locale(input: &str, locale: Locale) -> Result<String, String> {
     let trimmed = input.trim().trim_end_matches('/');
     if trimmed.is_empty() {
-        return Err("Enter a Base URL.".into());
+        return Err(match locale {
+            Locale::En => "Enter a Base URL.".into(),
+            Locale::ZhCn => "请输入 Base URL。".into(),
+        });
     }
-    let mut url = Url::parse(trimmed)
-        .map_err(|_| "Base URL must be a complete http:// or https:// URL.".to_owned())?;
+    let mut url = Url::parse(trimmed).map_err(|_| match locale {
+        Locale::En => "Base URL must be a complete http:// or https:// URL.".to_owned(),
+        Locale::ZhCn => "Base URL 必须是完整的 http:// 或 https:// 地址。".to_owned(),
+    })?;
     if !url.username().is_empty() || url.password().is_some() {
-        return Err("Base URL must not contain a username or password.".into());
+        return Err(match locale {
+            Locale::En => "Base URL must not contain a username or password.".into(),
+            Locale::ZhCn => "Base URL 不能包含用户名或密码。".into(),
+        });
     }
     match (url.scheme(), url.host_str()) {
         ("https", Some(_)) => {}
         ("http", Some(host)) if is_loopback_host(host) => {}
         ("http", Some(_)) => {
-            return Err(
-                "Use HTTPS for remote providers. HTTP is allowed only for a local provider.".into(),
-            );
+            return Err(match locale {
+                Locale::En => {
+                    "Use HTTPS for remote providers. HTTP is allowed only for a local provider."
+                        .into()
+                }
+                Locale::ZhCn => "远程服务商请使用 HTTPS；仅本地服务商允许使用 HTTP。".into(),
+            });
         }
-        _ => return Err("Base URL must use http:// or https://.".into()),
+        _ => {
+            return Err(match locale {
+                Locale::En => "Base URL must use http:// or https://.".into(),
+                Locale::ZhCn => "Base URL 必须使用 http:// 或 https://。".into(),
+            });
+        }
     }
     url.set_query(None);
     url.set_fragment(None);
@@ -1076,7 +1156,7 @@ fn submit_input(
 ) -> SetupTransition {
     let value = raw_value.trim();
     match state.step {
-        SetupStep::BaseUrl => match normalize_openai_base_url(value) {
+        SetupStep::BaseUrl => match normalize_openai_base_url_for_locale(value, locale) {
             Ok(normalized) => {
                 let status = match locale {
                     Locale::En => format!("Models will be requested from {normalized}/models."),

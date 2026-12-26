@@ -607,7 +607,7 @@ fn render_footer(
         return;
     }
     let width = usize::from(area.width);
-    let status_color = if state.status_is_error || status_looks_like_error(&state.status) {
+    let status_color = if state.status_is_error {
         palette.error
     } else {
         palette.text_secondary
@@ -911,9 +911,4 @@ fn visible_window<T>(items: &[T], selected: usize, maximum: usize) -> (usize, &[
     let max_start = items.len() - maximum;
     let start = selected.saturating_sub(half).min(max_start);
     (start, &items[start..start + maximum])
-}
-
-fn status_looks_like_error(status: &str) -> bool {
-    let lower = status.to_ascii_lowercase();
-    lower.contains("failed") || lower.contains("required")
 }

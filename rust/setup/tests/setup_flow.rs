@@ -19,10 +19,11 @@ use vesicle_permissions::PermissionMode;
 use vesicle_setup::{
     ALL_SETUP_STEPS, EnvLookup, LiveSetupEffectExecutor, McpTestOutput, ModelDiscoveryOutput,
     SetupAction, SetupConfiguration, SetupEffect, SetupEffectExecutor, SetupEffectResult,
-    SetupMcpAuth, SetupMcpServer, SetupPermissionChoice, SetupProviderPreset, SetupRunOptions,
-    SetupSession, SetupSessionStep, SetupStep, create_initial_setup_state,
-    default_project_directory, mask_value, normalize_openai_base_url, provider_id_from_base_url,
-    render_setup_frame, resolve_project_path, set_env_values, setup_choice_items,
+    SetupInputState, SetupKeyOutcome, SetupMcpAuth, SetupMcpServer, SetupPermissionChoice,
+    SetupProviderPreset, SetupRunOptions, SetupSession, SetupSessionStep, SetupStep,
+    create_initial_setup_state, default_project_directory, handle_setup_key, handle_setup_paste,
+    mask_value, normalize_openai_base_url, provider_id_from_base_url, render_setup_frame,
+    resolve_project_path, resolve_setup_config_paths, set_env_values, setup_choice_items,
     setup_choice_supports_back, setup_multi_select_back_at, setup_multi_select_choices,
     setup_multi_select_value_at, setup_multi_select_visible_row_limit, setup_review_back_index,
     setup_uses_compact_height, transition_setup, write_setup_configuration,
@@ -1373,4 +1374,176 @@ async fn live_mcp_test_effect_discovers_tools_over_loopback_and_redacts_auth_err
         }
         other => panic!("expected MCP failure, got {other:?}"),
     }
+}
+
+#[test]
+fn bare_filename_env_override_resolves_dot_parent_and_rejects_symlinks() {
+    let bare_env = map_env(&[("VESICLE_PROVIDERS_FILE", "providers.yaml")]);
+    let paths = resolve_setup_config_paths(&*bare_env).expect("resolve bare providers filename");
+    assert_eq!(paths.config_dir, PathBuf::from("."));
+    assert_eq!(paths.provider_path, PathBuf::from("providers.yaml"));
+    assert_eq!(paths.env_path, PathBuf::from("./.env"));
+    assert_eq!(paths.permissions_path, PathBuf::from("./permissions.yaml"));
+    assert_eq!(paths.mcp_path, PathBuf::from("./mcp.yaml"));
+
+    #[cfg(unix)]
+    {
+        let temp = TempDir::new().unwrap();
+        let config_dir = temp.path().join("config");
+        fs::create_dir_all(&config_dir).unwrap();
+        let outside = temp.path().join("outside-secret.txt");
+        fs::write(&outside, "KEEP_OUTSIDE\n").unwrap();
+        std::os::unix::fs::symlink(&outside, config_dir.join(".env")).unwrap();
+
+        let env = map_env(&[("VESICLE_CONFIG_DIR", config_dir.to_str().unwrap())]);
+        let err = write_setup_configuration(
+            &SetupConfiguration {
+                provider_preset: None,
+                base_url: "https://api.example.com/v1".into(),
+                api_key: "secret".into(),
+                model_ids: vec!["model-a".into()],
+                default_model: "model-a".into(),
+                tavily_api_key: None,
+                mcp_servers: Vec::new(),
+                permission_mode: SetupPermissionChoice::Momentum,
+                project_directory: None,
+            },
+            &*env,
+        )
+        .unwrap_err();
+        assert!(err.message().to_ascii_lowercase().contains("symlink"));
+        assert_eq!(fs::read_to_string(&outside).unwrap(), "KEEP_OUTSIDE\n");
+    }
+}
+
+#[test]
+fn altgr_characters_cursor_clamping_paste_collapse_and_zh_cn_base_url_errors() {
+    let env = map_env(&[]);
+    let mut state = create_initial_setup_state(&*env, SetupStep::Project, Locale::En);
+    state.input = SetupInputState::new("C:");
+
+    // Windows AltGr (CONTROL | ALT) inserts printable characters like '\' and '@' without triggering Ctrl shortcuts.
+    let altgr = KeyModifiers::CONTROL | KeyModifiers::ALT;
+    let outcome = handle_setup_key(&state, KeyEvent::new(KeyCode::Char('\\'), altgr));
+    let SetupKeyOutcome::Dispatch(SetupAction::SetInput(next)) = outcome else {
+        panic!("AltGr backslash must insert character, got {outcome:?}");
+    };
+    assert_eq!(next.value, "C:\\");
+    state.input = next;
+
+    let outcome = handle_setup_key(&state, KeyEvent::new(KeyCode::Char('@'), altgr));
+    let SetupKeyOutcome::Dispatch(SetupAction::SetInput(next)) = outcome else {
+        panic!("AltGr @ must insert character, got {outcome:?}");
+    };
+    assert_eq!(next.value, "C:\\@");
+    state.input = next;
+
+    // CONTROL | ALT + 'q' / 'c' / 'a' must NOT trigger Ctrl-only exit or home shortcuts.
+    assert!(matches!(
+        handle_setup_key(&state, KeyEvent::new(KeyCode::Char('q'), altgr)),
+        SetupKeyOutcome::Dispatch(SetupAction::SetInput(ref input)) if input.value == "C:\\@q"
+    ));
+    assert!(matches!(
+        handle_setup_key(&state, KeyEvent::new(KeyCode::Char('c'), altgr)),
+        SetupKeyOutcome::Dispatch(SetupAction::SetInput(ref input)) if input.value == "C:\\@c"
+    ));
+    assert!(matches!(
+        handle_setup_key(&state, KeyEvent::new(KeyCode::Char('a'), altgr)),
+        SetupKeyOutcome::Dispatch(SetupAction::SetInput(ref input)) if input.value == "C:\\@a"
+    ));
+
+    // Consecutive \r\n sequences in pasted text collapse to a single space.
+    let pasted = handle_setup_paste(&state, "foo\r\n\r\nbar\n\nbaz");
+    assert_eq!(
+        pasted,
+        Some(SetupAction::SetInput(SetupInputState::new(
+            "C:\\@foo bar baz"
+        )))
+    );
+
+    // Out-of-bounds cursor clamps cleanly on every mutator without panicking.
+    let mut oob = SetupInputState {
+        value: "hello world".into(),
+        cursor: 999,
+    };
+    oob.delete_word_before_cursor();
+    assert_eq!(oob.value, "hello ");
+    assert_eq!(oob.cursor, 6);
+    oob.cursor = 999;
+    oob.backspace();
+    assert_eq!(oob.value, "hello");
+    assert_eq!(oob.cursor, 5);
+    oob.cursor = 999;
+    oob.insert_char('!');
+    assert_eq!(oob.value, "hello!");
+    assert_eq!(oob.cursor, 6);
+
+    // Localized zh-CN BaseUrl validation errors.
+    for (bad_url, expected_fragment) in [
+        ("", "请输入 Base URL"),
+        ("not-a-url", "完整的 http:// 或 https://"),
+        ("https://user:pass@api.example.com/v1", "用户名或密码"),
+        ("http://api.example.com/v1", "请使用 HTTPS"),
+        ("ftp://api.example.com/v1", "必须使用 http:// 或 https://"),
+    ] {
+        let base = create_initial_setup_state(&*env, SetupStep::BaseUrl, Locale::ZhCn);
+        let tr = transition_setup(
+            base,
+            SetupAction::SubmitInput(bad_url.into()),
+            &*env,
+            Locale::ZhCn,
+        );
+        assert_eq!(tr.state.step, SetupStep::BaseUrl);
+        assert!(tr.state.status_is_error);
+        assert!(
+            tr.state.status.contains(expected_fragment),
+            "expected {expected_fragment:?} in {:?}",
+            tr.state.status
+        );
+    }
+}
+
+#[tokio::test]
+async fn invalid_provider_proxy_fails_closed_without_contacting_loopback_server() {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind loopback");
+    let addr = listener.local_addr().unwrap();
+    let contacted = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let contacted_clone = Arc::clone(&contacted);
+
+    let accept_task = tokio::spawn(async move {
+        if tokio::time::timeout(Duration::from_millis(300), listener.accept())
+            .await
+            .is_ok()
+        {
+            contacted_clone.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    });
+
+    let env = map_env(&[("VESICLE_PROVIDER_PROXY", "socks5://127.0.0.1:9999")]);
+    let executor = LiveSetupEffectExecutor::new(env);
+    let outcome = executor
+        .execute(SetupEffect::DiscoverModels {
+            base_url: format!("http://{addr}/v1"),
+            api_key: "secret-should-not-leak".into(),
+        })
+        .await;
+    let _ = accept_task.await;
+
+    match outcome {
+        SetupEffectResult::DiscoveryFailed(msg) => {
+            assert!(!msg.contains("secret-should-not-leak"));
+            assert!(
+                msg.to_ascii_lowercase().contains("proxy")
+                    || msg.to_ascii_lowercase().contains("http"),
+                "unexpected error message: {msg}"
+            );
+        }
+        other => panic!("expected invalid proxy to fail closed, got {other:?}"),
+    }
+    assert!(
+        !contacted.load(std::sync::atomic::Ordering::SeqCst),
+        "discovery must never contact the server when VESICLE_PROVIDER_PROXY is invalid"
+    );
 }

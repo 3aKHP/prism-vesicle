@@ -2,7 +2,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fmt,
     fs::{self, File, OpenOptions},
-    io::{self, Write},
+    io::{self, Read, Write},
     path::{Path, PathBuf},
 };
 
@@ -124,16 +124,22 @@ pub struct SetupConfigPaths {
     pub mcp_path: PathBuf,
 }
 
+const LOCK_FILE_NAME: &str = ".vesicle-config.lock";
+
+fn nonempty_parent(path: &Path) -> &Path {
+    match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    }
+}
+
 pub fn resolve_setup_config_paths(
     env: &dyn Fn(&str) -> Option<String>,
 ) -> Result<SetupConfigPaths, SetupConfigError> {
     let nonempty = |key: &str| env(key).filter(|v| !v.is_empty());
 
     let config_dir = if let Some(provider_override) = nonempty("VESICLE_PROVIDERS_FILE") {
-        PathBuf::from(&provider_override)
-            .parent()
-            .map(Path::to_path_buf)
-            .unwrap_or_else(|| PathBuf::from("."))
+        nonempty_parent(Path::new(&provider_override)).to_path_buf()
     } else if let Some(dir) =
         nonempty("VESICLE_CONFIG_DIR").or_else(|| nonempty("VESICLE_HOST_CONFIG_DIR"))
     {
@@ -152,10 +158,7 @@ pub fn resolve_setup_config_paths(
     let provider_path = nonempty("VESICLE_PROVIDERS_FILE")
         .map(PathBuf::from)
         .unwrap_or_else(|| config_dir.join("providers.yaml"));
-    let provider_dir = provider_path
-        .parent()
-        .map(Path::to_path_buf)
-        .unwrap_or_else(|| config_dir.clone());
+    let provider_dir = nonempty_parent(&provider_path).to_path_buf();
     let env_path = provider_dir.join(".env");
     let permissions_path = nonempty("VESICLE_PERMISSIONS_FILE")
         .map(PathBuf::from)
@@ -182,6 +185,7 @@ pub fn write_setup_configuration(
     fs::create_dir_all(&paths.config_dir).map_err(|err| {
         SetupConfigError::new(format!("Could not create config directory: {err}"))
     })?;
+    let _lock = lock_config_directory(&paths.config_dir)?;
 
     let existing_registry = load_existing_registry(&paths.provider_path)?;
     let merged = merge_provider(existing_registry, input)?;
@@ -872,15 +876,147 @@ fn load_existing_registry(path: &Path) -> Result<Option<ProviderRegistry>, Setup
     Ok(Some(ProviderRegistry::parse(&source)?))
 }
 
-fn read_optional_text(path: &Path) -> Result<Option<String>, SetupConfigError> {
-    match fs::read_to_string(path) {
-        Ok(content) => Ok(Some(content)),
-        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+fn is_direct_regular_file(metadata: &fs::Metadata) -> bool {
+    if metadata.file_type().is_symlink() || !metadata.is_file() {
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if (metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return false;
+        }
+    }
+    true
+}
+
+fn reject_symlink_or_reparse(path: &Path) -> Result<(), SetupConfigError> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) => {
+            if metadata.file_type().is_symlink() {
+                return Err(SetupConfigError::new(format!(
+                    "Refusing to read or replace symlink at {}.",
+                    path.display()
+                )));
+            }
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::MetadataExt;
+                const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+                if (metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+                    return Err(SetupConfigError::new(format!(
+                        "Refusing to read or replace reparse point at {}.",
+                        path.display()
+                    )));
+                }
+            }
+            if !metadata.is_file() {
+                return Err(SetupConfigError::new(format!(
+                    "Expected a regular file at {}.",
+                    path.display()
+                )));
+            }
+            Ok(())
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(err) => Err(SetupConfigError::new(format!(
-            "Could not read {}: {err}",
+            "Could not inspect {}: {err}",
             path.display()
         ))),
     }
+}
+
+fn lock_config_directory(directory: &Path) -> Result<File, SetupConfigError> {
+    let lock_path = directory.join(LOCK_FILE_NAME);
+    reject_symlink_or_reparse(&lock_path)?;
+    let mut options = OpenOptions::new();
+    options.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .mode(0o600);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.custom_flags(0x0020_0000);
+    }
+    let lock = options.open(&lock_path).map_err(|err| {
+        SetupConfigError::new(format!(
+            "Could not open configuration lock {}: {err}",
+            lock_path.display()
+        ))
+    })?;
+    let metadata = lock.metadata().map_err(|err| {
+        SetupConfigError::new(format!("Could not verify configuration lock: {err}"))
+    })?;
+    if !is_direct_regular_file(&metadata) {
+        return Err(SetupConfigError::new(format!(
+            "Refusing non-regular configuration lock at {}.",
+            lock_path.display()
+        )));
+    }
+    lock.try_lock().map_err(|err| match err {
+        fs::TryLockError::WouldBlock => SetupConfigError::new(
+            "Another configuration update is currently in progress. Please try again.",
+        ),
+        fs::TryLockError::Error(io_err) => {
+            SetupConfigError::new(format!("Could not lock configuration directory: {io_err}"))
+        }
+    })?;
+    Ok(lock)
+}
+
+fn read_optional_text(path: &Path) -> Result<Option<String>, SetupConfigError> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => reject_symlink_or_reparse(path)?,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => {
+            return Err(SetupConfigError::new(format!(
+                "Could not inspect {}: {err}",
+                path.display()
+            )));
+        }
+    }
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.custom_flags(0x0020_0000);
+    }
+    let mut file = match options.open(path) {
+        Ok(file) => file,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => {
+            return Err(SetupConfigError::new(format!(
+                "Could not read {}: {err}",
+                path.display()
+            )));
+        }
+    };
+    let metadata = file.metadata().map_err(|err| {
+        SetupConfigError::new(format!("Could not inspect {}: {err}", path.display()))
+    })?;
+    if !is_direct_regular_file(&metadata) {
+        return Err(SetupConfigError::new(format!(
+            "Refusing to read non-regular file at {}.",
+            path.display()
+        )));
+    }
+    let mut content = String::new();
+    file.read_to_string(&mut content).map_err(|err| {
+        SetupConfigError::new(format!("Could not read {}: {err}", path.display()))
+    })?;
+    Ok(Some(content))
 }
 
 struct StagedWrite {
@@ -889,19 +1025,28 @@ struct StagedWrite {
     secret: bool,
 }
 
+type BeforeRenameHook<'a> = &'a mut dyn FnMut(usize, &Path);
+
 fn replace_files_transaction(writes: &[StagedWrite]) -> Result<Vec<PathBuf>, SetupConfigError> {
+    replace_files_transaction_inner(writes, None)
+}
+
+fn replace_files_transaction_inner(
+    writes: &[StagedWrite],
+    mut before_rename: Option<BeforeRenameHook<'_>>,
+) -> Result<Vec<PathBuf>, SetupConfigError> {
     let mut snapshots: Vec<(PathBuf, Option<String>, bool)> = Vec::with_capacity(writes.len());
     let mut temps: Vec<PathBuf> = Vec::with_capacity(writes.len());
     let mut backups: Vec<PathBuf> = Vec::new();
+    let mut renamed_count: usize = 0;
     let stamp = Utc::now().format("%Y-%m-%dT%H-%M-%S-%3fZ").to_string();
 
     let result: Result<(), SetupConfigError> = (|| {
         for write in writes {
-            if let Some(parent) = write.path.parent() {
-                fs::create_dir_all(parent).map_err(|err| {
-                    SetupConfigError::new(format!("Could not create directory: {err}"))
-                })?;
-            }
+            let parent = nonempty_parent(&write.path);
+            fs::create_dir_all(parent).map_err(|err| {
+                SetupConfigError::new(format!("Could not create directory: {err}"))
+            })?;
             let original = read_optional_text(&write.path)?;
             snapshots.push((write.path.clone(), original.clone(), write.secret));
 
@@ -915,10 +1060,15 @@ fn replace_files_transaction(writes: &[StagedWrite]) -> Result<Vec<PathBuf>, Set
             temps.push(temp);
         }
 
-        for (temp, write) in temps.iter().zip(writes.iter()) {
+        for (idx, (temp, write)) in temps.iter().zip(writes.iter()).enumerate() {
+            if let Some(hook) = before_rename.as_deref_mut() {
+                hook(idx, &write.path);
+            }
+            reject_symlink_or_reparse(&write.path)?;
             fs::rename(temp, &write.path).map_err(|err| {
                 SetupConfigError::new(format!("Could not replace {}: {err}", write.path.display()))
             })?;
+            renamed_count = idx + 1;
         }
         Ok(())
     })();
@@ -928,14 +1078,14 @@ fn replace_files_transaction(writes: &[StagedWrite]) -> Result<Vec<PathBuf>, Set
             let _ = fs::remove_file(temp);
         }
         let mut all_restored = true;
-        for (path, original, secret) in &snapshots {
+        for (path, original, secret) in snapshots.iter().take(renamed_count) {
             let restore_res = match original {
                 None => match fs::remove_file(path) {
                     Ok(()) => Ok(()),
                     Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
                     Err(e) => Err(e),
                 },
-                Some(content) => write_exact_file(path, content, *secret),
+                Some(content) => restore_file_atomically(path, content, *secret),
             };
             if restore_res.is_err() {
                 all_restored = false;
@@ -986,7 +1136,7 @@ fn create_temp_file(
     content: &str,
     secret: bool,
 ) -> Result<PathBuf, SetupConfigError> {
-    let parent = target.parent().unwrap_or_else(|| Path::new("."));
+    let parent = nonempty_parent(target);
     let file_name = target
         .file_name()
         .and_then(|n| n.to_str())
@@ -1030,15 +1180,13 @@ fn write_new_file(path: &Path, content: &str, secret: bool) -> io::Result<()> {
     Ok(())
 }
 
-fn write_exact_file(path: &Path, content: &str, secret: bool) -> io::Result<()> {
-    let mut file = File::create(path)?;
-    #[cfg(unix)]
-    if secret {
-        use std::os::unix::fs::PermissionsExt;
-        file.set_permissions(fs::Permissions::from_mode(0o600))?;
+fn restore_file_atomically(path: &Path, content: &str, secret: bool) -> io::Result<()> {
+    let temp = create_temp_file(path, content, secret)
+        .map_err(|err| io::Error::other(err.message().to_owned()))?;
+    if let Err(err) = fs::rename(&temp, path) {
+        let _ = fs::remove_file(&temp);
+        return Err(err);
     }
-    file.write_all(content.as_bytes())?;
-    file.sync_all()?;
     Ok(())
 }
 
@@ -1230,5 +1378,119 @@ fn yaml_scalar(value: &str) -> String {
         value.to_owned()
     } else {
         serde_json::to_string(value).unwrap_or_else(|_| format!("\"{value}\""))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn real_mid_transaction_rename_failure_restores_renamed_files_atomically_and_cleans_up() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let providers_path = dir.path().join("providers.yaml");
+        let env_path = dir.path().join(".env");
+        let permissions_path = dir.path().join("permissions.yaml");
+        let mcp_path = dir.path().join("mcp.yaml");
+
+        fs::write(&providers_path, "original-providers\n").unwrap();
+        fs::write(&env_path, "SECRET=original\n").unwrap();
+        fs::write(&permissions_path, "original-permissions\n").unwrap();
+
+        let writes = vec![
+            StagedWrite {
+                path: providers_path.clone(),
+                source: "updated-providers\n".into(),
+                secret: false,
+            },
+            StagedWrite {
+                path: env_path.clone(),
+                source: "SECRET=updated\n".into(),
+                secret: true,
+            },
+            StagedWrite {
+                path: permissions_path.clone(),
+                source: "updated-permissions\n".into(),
+                secret: false,
+            },
+            StagedWrite {
+                path: mcp_path.clone(),
+                source: "created-mcp\n".into(),
+                secret: false,
+            },
+        ];
+
+        let mut observed_replaced = false;
+        let mut hook = |idx: usize, target: &Path| {
+            if idx == 2 {
+                // Verify files 0 and 1 were genuinely renamed before injecting failure at file 2.
+                assert_eq!(
+                    fs::read_to_string(&providers_path).unwrap(),
+                    "updated-providers\n"
+                );
+                assert_eq!(fs::read_to_string(&env_path).unwrap(), "SECRET=updated\n");
+                observed_replaced = true;
+                // Turn target 2 into a directory so fs::rename(temp, target) fails mid-publish.
+                fs::remove_file(target).unwrap();
+                fs::create_dir(target).unwrap();
+            }
+        };
+
+        let err = replace_files_transaction_inner(&writes, Some(&mut hook)).unwrap_err();
+        assert!(observed_replaced);
+        assert!(
+            err.message().contains("Expected a regular file")
+                || err.message().contains("Could not replace")
+        );
+
+        // Renamed files 0 and 1 are atomically restored to exact original contents.
+        assert_eq!(
+            fs::read_to_string(&providers_path).unwrap(),
+            "original-providers\n"
+        );
+        assert_eq!(fs::read_to_string(&env_path).unwrap(), "SECRET=original\n");
+        // Untouched file 3 was never created.
+        assert!(!mcp_path.exists());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&env_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "restored .env must keep 0o600 permissions");
+        }
+
+        // No lingering temp files or backup files remain.
+        let leftovers: Vec<String> = fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.ends_with(".tmp") || name.contains(".backup-"))
+            .collect();
+        assert!(leftovers.is_empty(), "leftover artifacts: {leftovers:?}");
+    }
+
+    #[test]
+    fn advisory_lock_blocks_concurrent_configuration_write() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let _held_lock = lock_config_directory(dir.path()).expect("acquire first lock");
+        let config_dir = dir.path().to_str().unwrap().to_owned();
+        let env = move |key: &str| (key == "VESICLE_CONFIG_DIR").then(|| config_dir.clone());
+
+        let err = write_setup_configuration(
+            &SetupConfiguration {
+                provider_preset: None,
+                base_url: "https://api.example.com/v1".into(),
+                api_key: "secret".into(),
+                model_ids: vec!["model-a".into()],
+                default_model: "model-a".into(),
+                tavily_api_key: None,
+                mcp_servers: Vec::new(),
+                permission_mode: SetupPermissionChoice::Momentum,
+                project_directory: None,
+            },
+            &env,
+        )
+        .unwrap_err();
+        assert!(err.message().contains("already") || err.message().contains("in progress"));
     }
 }

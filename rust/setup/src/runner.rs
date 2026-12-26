@@ -1,10 +1,15 @@
 use std::{
     io::{self, IsTerminal, Stdout},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    thread::{self, JoinHandle as ThreadJoinHandle},
     time::Duration,
 };
 
 use crossterm::{
+    cursor::Show,
     event::{
         self, DisableBracketedPaste, EnableBracketedPaste, Event, KeyCode, KeyEvent, KeyEventKind,
         KeyModifiers,
@@ -13,7 +18,7 @@ use crossterm::{
     terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode},
 };
 use ratatui::{Terminal, backend::CrosstermBackend};
-use tokio::sync::mpsc;
+use tokio::{sync::mpsc, task::JoinHandle};
 use vesicle_i18n::{Locale, current_locale};
 use vesicle_tui::{
     terminal_title::{
@@ -80,7 +85,9 @@ pub fn handle_setup_key(state: &SetupState, key: KeyEvent) -> SetupKeyOutcome {
         return SetupKeyOutcome::Ignored;
     }
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-    if ctrl && matches!(key.code, KeyCode::Char('q' | 'Q' | 'c' | 'C')) {
+    let alt = key.modifiers.contains(KeyModifiers::ALT);
+    let ctrl_only = ctrl && !alt;
+    if ctrl_only && matches!(key.code, KeyCode::Char('q' | 'Q' | 'c' | 'C')) {
         return SetupKeyOutcome::Exit(SetupCompletion {
             launch: false,
             project_directory: None,
@@ -109,6 +116,7 @@ pub fn handle_setup_paste(state: &SetupState, text: &str) -> Option<SetupAction>
 fn handle_input_key(state: &SetupState, key: KeyEvent) -> SetupKeyOutcome {
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
     let alt = key.modifiers.contains(KeyModifiers::ALT);
+    let ctrl_only = ctrl && !alt;
     match key.code {
         KeyCode::Esc => SetupKeyOutcome::Dispatch(SetupAction::Back),
         KeyCode::Enter => SetupKeyOutcome::Dispatch(SetupAction::SubmitInput(
@@ -144,27 +152,27 @@ fn handle_input_key(state: &SetupState, key: KeyEvent) -> SetupKeyOutcome {
             input.move_end();
             SetupKeyOutcome::Dispatch(SetupAction::SetInput(input))
         }
-        KeyCode::Char('a' | 'A') if ctrl => {
+        KeyCode::Char('a' | 'A') if ctrl_only => {
             let mut input = state.input.clone();
             input.move_home();
             SetupKeyOutcome::Dispatch(SetupAction::SetInput(input))
         }
-        KeyCode::Char('e' | 'E') if ctrl => {
+        KeyCode::Char('e' | 'E') if ctrl_only => {
             let mut input = state.input.clone();
             input.move_end();
             SetupKeyOutcome::Dispatch(SetupAction::SetInput(input))
         }
-        KeyCode::Char('u' | 'U') if ctrl => {
+        KeyCode::Char('u' | 'U') if ctrl_only => {
             let mut input = state.input.clone();
             input.clear();
             SetupKeyOutcome::Dispatch(SetupAction::SetInput(input))
         }
-        KeyCode::Char('w' | 'W') if ctrl => {
+        KeyCode::Char('w' | 'W') if ctrl_only => {
             let mut input = state.input.clone();
             input.delete_word_before_cursor();
             SetupKeyOutcome::Dispatch(SetupAction::SetInput(input))
         }
-        KeyCode::Char(ch) if !ctrl && !alt => {
+        KeyCode::Char(ch) if ((!ctrl && !alt) || (ctrl && alt)) && !ch.is_control() => {
             let mut input = state.input.clone();
             input.insert_char(ch);
             SetupKeyOutcome::Dispatch(SetupAction::SetInput(input))
@@ -175,21 +183,25 @@ fn handle_input_key(state: &SetupState, key: KeyEvent) -> SetupKeyOutcome {
 
 fn handle_choice_key(state: &SetupState, key: KeyEvent) -> SetupKeyOutcome {
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    let alt = key.modifiers.contains(KeyModifiers::ALT);
+    let ctrl_only = ctrl && !alt;
     let multi = matches!(state.step, SetupStep::Models | SetupStep::McpEngines);
     match key.code {
         KeyCode::Esc => SetupKeyOutcome::Dispatch(SetupAction::Back),
         KeyCode::Up => SetupKeyOutcome::Dispatch(SetupAction::MoveSelection(-1)),
         KeyCode::Down => SetupKeyOutcome::Dispatch(SetupAction::MoveSelection(1)),
-        KeyCode::Char('p' | 'P') if ctrl => {
+        KeyCode::Char('p' | 'P') if ctrl_only => {
             SetupKeyOutcome::Dispatch(SetupAction::MoveSelection(-1))
         }
-        KeyCode::Char('n' | 'N') if ctrl => {
+        KeyCode::Char('n' | 'N') if ctrl_only => {
             SetupKeyOutcome::Dispatch(SetupAction::MoveSelection(1))
         }
-        KeyCode::Char('a' | 'A') if !ctrl && state.step == SetupStep::Models => {
+        KeyCode::Char('a' | 'A') if !ctrl && !alt && state.step == SetupStep::Models => {
             SetupKeyOutcome::Dispatch(SetupAction::AddModelInput)
         }
-        KeyCode::Char(' ') if multi => SetupKeyOutcome::Dispatch(SetupAction::ToggleMulti),
+        KeyCode::Char(' ') if !ctrl && !alt && multi => {
+            SetupKeyOutcome::Dispatch(SetupAction::ToggleMulti)
+        }
         KeyCode::Enter => SetupKeyOutcome::Dispatch(if multi {
             SetupAction::ContinueMulti
         } else {
@@ -287,10 +299,7 @@ impl<W: TerminalTitleWriter> SetupSession<W> {
     }
 
     fn dispatch(&mut self, action: SetupAction) -> SetupSessionStep {
-        let current = std::mem::replace(
-            &mut self.state,
-            create_initial_setup_state(&*self.env, SetupStep::Welcome, self.locale),
-        );
+        let current = std::mem::replace(&mut self.state, SetupState::placeholder());
         let transition = transition_setup(current, action, &*self.env, self.locale);
         self.state = transition.state;
         if let Some(completion) = transition.completion {
@@ -327,7 +336,7 @@ impl TerminalRestoreGuard {
             Ok(terminal) => terminal,
             Err(err) => {
                 let mut out = io::stdout();
-                let _ = execute!(out, DisableBracketedPaste, LeaveAlternateScreen);
+                let _ = execute!(out, Show, DisableBracketedPaste, LeaveAlternateScreen);
                 let _ = disable_raw_mode();
                 return Err(err);
             }
@@ -341,7 +350,7 @@ impl TerminalRestoreGuard {
         }
         self.active = false;
         let mut stdout = io::stdout();
-        let _ = execute!(stdout, DisableBracketedPaste, LeaveAlternateScreen);
+        let _ = execute!(stdout, Show, DisableBracketedPaste, LeaveAlternateScreen);
         let _ = disable_raw_mode();
     }
 }
@@ -349,6 +358,88 @@ impl TerminalRestoreGuard {
 impl Drop for TerminalRestoreGuard {
     fn drop(&mut self) {
         self.restore();
+    }
+}
+
+struct InputReaderGuard {
+    stop: Arc<AtomicBool>,
+    handle: Option<ThreadJoinHandle<()>>,
+}
+
+impl InputReaderGuard {
+    fn spawn() -> io::Result<(Self, mpsc::UnboundedReceiver<io::Result<Event>>)> {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_flag = Arc::clone(&stop);
+        let handle = thread::Builder::new()
+            .name("vesicle-setup-input".into())
+            .spawn(move || {
+                while !stop_flag.load(Ordering::Relaxed) {
+                    match event::poll(POLL_INTERVAL) {
+                        Ok(true) => {
+                            let next = event::read();
+                            let is_err = next.is_err();
+                            if tx.send(next).is_err() || is_err {
+                                break;
+                            }
+                        }
+                        Ok(false) => {}
+                        Err(err) => {
+                            let _ = tx.send(Err(err));
+                            break;
+                        }
+                    }
+                }
+            })?;
+        Ok((
+            Self {
+                stop,
+                handle: Some(handle),
+            },
+            rx,
+        ))
+    }
+}
+
+impl Drop for InputReaderGuard {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+struct ActiveEffectGuard {
+    active: Option<(bool, JoinHandle<()>)>,
+}
+
+impl ActiveEffectGuard {
+    fn new() -> Self {
+        Self { active: None }
+    }
+
+    fn replace(&mut self, abortable: bool, handle: JoinHandle<()>) {
+        self.abort_if_read_only();
+        self.active = Some((abortable, handle));
+    }
+
+    fn clear(&mut self) {
+        self.active = None;
+    }
+
+    fn abort_if_read_only(&mut self) {
+        if let Some((abortable, handle)) = self.active.take()
+            && abortable
+        {
+            handle.abort();
+        }
+    }
+}
+
+impl Drop for ActiveEffectGuard {
+    fn drop(&mut self) {
+        self.abort_if_read_only();
     }
 }
 
@@ -378,74 +469,100 @@ async fn run_event_loop(
     executor: Arc<dyn SetupEffectExecutor>,
 ) -> io::Result<SetupCompletion> {
     let (effect_tx, mut effect_rx) = mpsc::unbounded_channel::<(u64, SetupEffectResult)>();
+    let (_input_guard, mut input_rx) = InputReaderGuard::spawn()?;
+    let mut active_effect = ActiveEffectGuard::new();
     let mut active_generation: u64 = 0;
 
     session.render(terminal)?;
 
     loop {
-        while let Ok((generation, result)) = effect_rx.try_recv() {
-            if generation != active_generation {
-                continue;
-            }
-            match session.apply_effect_result(result) {
-                SetupSessionStep::Completed(completion) => return Ok(completion),
-                SetupSessionStep::RunEffect(effect) => {
-                    active_generation += 1;
-                    spawn_effect(
-                        Arc::clone(&executor),
-                        effect,
-                        active_generation,
-                        effect_tx.clone(),
-                    );
+        tokio::select! {
+            biased;
+            maybe_result = effect_rx.recv() => {
+                let Some((generation, result)) = maybe_result else {
+                    continue;
+                };
+                if generation != active_generation {
+                    continue;
                 }
-                SetupSessionStep::Continue => {}
-            }
-            session.render(terminal)?;
-        }
-
-        if event::poll(POLL_INTERVAL)? {
-            match event::read()? {
-                Event::Key(key) => {
-                    match session.apply_key(key) {
-                        SetupSessionStep::Completed(completion) => return Ok(completion),
-                        SetupSessionStep::RunEffect(effect) => {
-                            active_generation += 1;
-                            spawn_effect(
-                                Arc::clone(&executor),
-                                effect,
-                                active_generation,
-                                effect_tx.clone(),
-                            );
-                        }
-                        SetupSessionStep::Continue => {}
+                active_effect.clear();
+                match session.apply_effect_result(result) {
+                    SetupSessionStep::Completed(completion) => return Ok(completion),
+                    SetupSessionStep::RunEffect(effect) => {
+                        active_generation += 1;
+                        let abortable = is_abortable_effect(&effect);
+                        let handle = spawn_effect(
+                            Arc::clone(&executor),
+                            effect,
+                            active_generation,
+                            effect_tx.clone(),
+                        );
+                        active_effect.replace(abortable, handle);
                     }
-                    session.render(terminal)?;
+                    SetupSessionStep::Continue => {}
                 }
-                Event::Paste(text) => {
-                    match session.apply_paste(&text) {
-                        SetupSessionStep::Completed(completion) => return Ok(completion),
-                        SetupSessionStep::RunEffect(effect) => {
-                            active_generation += 1;
-                            spawn_effect(
-                                Arc::clone(&executor),
-                                effect,
-                                active_generation,
-                                effect_tx.clone(),
-                            );
-                        }
-                        SetupSessionStep::Continue => {}
-                    }
-                    session.render(terminal)?;
-                }
-                Event::Resize(_, _) => {
-                    session.render(terminal)?;
-                }
-                _ => {}
+                session.render(terminal)?;
             }
-        } else {
-            tokio::task::yield_now().await;
+            maybe_event = input_rx.recv() => {
+                let Some(next_event) = maybe_event else {
+                    return Ok(SetupCompletion {
+                        launch: false,
+                        project_directory: None,
+                        write_result: None,
+                    });
+                };
+                match next_event? {
+                    Event::Key(key) => {
+                        match session.apply_key(key) {
+                            SetupSessionStep::Completed(completion) => return Ok(completion),
+                            SetupSessionStep::RunEffect(effect) => {
+                                active_generation += 1;
+                                let abortable = is_abortable_effect(&effect);
+                                let handle = spawn_effect(
+                                    Arc::clone(&executor),
+                                    effect,
+                                    active_generation,
+                                    effect_tx.clone(),
+                                );
+                                active_effect.replace(abortable, handle);
+                            }
+                            SetupSessionStep::Continue => {}
+                        }
+                        session.render(terminal)?;
+                    }
+                    Event::Paste(text) => {
+                        match session.apply_paste(&text) {
+                            SetupSessionStep::Completed(completion) => return Ok(completion),
+                            SetupSessionStep::RunEffect(effect) => {
+                                active_generation += 1;
+                                let abortable = is_abortable_effect(&effect);
+                                let handle = spawn_effect(
+                                    Arc::clone(&executor),
+                                    effect,
+                                    active_generation,
+                                    effect_tx.clone(),
+                                );
+                                active_effect.replace(abortable, handle);
+                            }
+                            SetupSessionStep::Continue => {}
+                        }
+                        session.render(terminal)?;
+                    }
+                    Event::Resize(_, _) => {
+                        session.render(terminal)?;
+                    }
+                    _ => {}
+                }
+            }
         }
     }
+}
+
+const fn is_abortable_effect(effect: &SetupEffect) -> bool {
+    matches!(
+        effect,
+        SetupEffect::DiscoverModels { .. } | SetupEffect::TestMcp { .. }
+    )
 }
 
 fn spawn_effect(
@@ -453,9 +570,9 @@ fn spawn_effect(
     effect: SetupEffect,
     generation: u64,
     tx: mpsc::UnboundedSender<(u64, SetupEffectResult)>,
-) {
+) -> JoinHandle<()> {
     tokio::spawn(async move {
         let result = executor.execute(effect).await;
         let _ = tx.send((generation, result));
-    });
+    })
 }

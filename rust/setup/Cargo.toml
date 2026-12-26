@@ -25,6 +25,9 @@ vesicle-permissions = { path = "../permissions" }
 vesicle-providers = { path = "../providers" }
 vesicle-tui = { path = "../tui" }
 
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
 [dev-dependencies]
 tempfile.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time", "sync", "net", "io-util"] }
