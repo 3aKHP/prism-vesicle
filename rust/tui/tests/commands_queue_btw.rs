@@ -44,10 +44,9 @@ use vesicle_tui::{
         route_command_submission, take_tool_round_batch,
     },
     side_question::{
-        DEFAULT_SIDE_QUESTION_SYSTEM_PROMPT, FrozenSideContext, SideQuestionController,
-        SideQuestionError, SideQuestionKeyOutcome, SideQuestionOpenOutcome,
-        SideQuestionOverlayView, SideQuestionPhase, build_side_question_request,
-        load_side_question_prompt, project_side_question_reference, render_side_question_overlay,
+        FrozenSideContext, SideQuestionController, SideQuestionError, SideQuestionKeyOutcome,
+        SideQuestionOpenOutcome, SideQuestionOverlayView, SideQuestionPhase,
+        build_side_question_request, project_side_question_reference, render_side_question_overlay,
         validate_side_question_response,
     },
     theme::{ThemeMode, ThemePalette, ThemePreference},
@@ -1791,6 +1790,9 @@ fn side_question_scroll_is_clamped_and_prompt_loader_rejects_symlinks() {
     // 2. Guarded prompt loader rejects symlinked prompt file and falls back safely.
     #[cfg(unix)]
     {
+        use vesicle_tui::side_question::{
+            DEFAULT_SIDE_QUESTION_SYSTEM_PROMPT, load_side_question_prompt,
+        };
         let dir = TempDir::new().unwrap();
         let outside = TempDir::new().unwrap();
         let secret = outside.path().join("outside-prompt.md");
