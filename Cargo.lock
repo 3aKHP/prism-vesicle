@@ -2413,6 +2413,8 @@ dependencies = [
 name = "vesicle-cli"
 version = "2.0.0-dev.1"
 dependencies = [
+ "crossterm",
+ "ratatui",
  "serde",
  "serde_json",
  "sha2",
@@ -2425,6 +2427,7 @@ dependencies = [
  "vesicle-compact",
  "vesicle-config",
  "vesicle-harness",
+ "vesicle-i18n",
  "vesicle-instructions",
  "vesicle-mcp",
  "vesicle-permissions",
@@ -2432,6 +2435,7 @@ dependencies = [
  "vesicle-providers",
  "vesicle-quality",
  "vesicle-session",
+ "vesicle-setup",
  "vesicle-skills",
  "vesicle-stage",
  "vesicle-subagents",

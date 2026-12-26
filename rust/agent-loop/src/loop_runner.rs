@@ -19,7 +19,7 @@ use vesicle_process::delivery::{
     track_background_process_completion,
 };
 use vesicle_session::{
-    HeadWriter, SessionError, SessionStore, SnapshotOptions, load_session_records,
+    HeadWriter, SessionError, SessionStore, SnapshotHead, SnapshotOptions, load_session_records,
     load_session_snapshot,
 };
 use vesicle_tools::{
@@ -149,7 +149,20 @@ impl AgentLoop<'_> {
         session_id: Option<&str>,
         input: &str,
     ) -> LoopResult<RunPromptResult> {
-        if js_trim(input).is_empty() {
+        self.run_prompt_with_options(session_id, input, None, None)
+    }
+
+    /// Execute a prompt turn with optional explicit `parent_uuid` branching
+    /// (after `/rewind`) and optional validated image attachment metadata.
+    pub fn run_prompt_with_options(
+        &mut self,
+        session_id: Option<&str>,
+        input: &str,
+        parent_uuid: Option<Option<&str>>,
+        images: Option<Vec<Value>>,
+    ) -> LoopResult<RunPromptResult> {
+        let has_images = images.as_ref().is_some_and(|imgs| !imgs.is_empty());
+        if js_trim(input).is_empty() && !has_images {
             return Err(error("loop.empty_prompt", "A user prompt is required."));
         }
         let id = session_id
@@ -159,7 +172,19 @@ impl AgentLoop<'_> {
         let store = SessionStore::create(root, &id)?;
         let _lock = lock_agent_loop(root)?;
         let head = store.head_uuid()?;
-        let snapshot = if head.is_some() {
+        let snapshot = if let Some(explicit_parent) = parent_uuid {
+            match explicit_parent {
+                Some(parent) => load_session_snapshot(
+                    root,
+                    &id,
+                    SnapshotOptions {
+                        head: SnapshotHead::At(parent),
+                        ..SnapshotOptions::default()
+                    },
+                )?,
+                None => Value::Null,
+            }
+        } else if head.is_some() {
             load_session_snapshot(root, &id, SnapshotOptions::default())?
         } else {
             Value::Null
@@ -174,24 +199,41 @@ impl AgentLoop<'_> {
             }
         }
         let mut turn = self.create_turn(store, &id, &snapshot, false);
-        self.pre_turn_compaction(&mut turn, &snapshot, input)?;
+        if parent_uuid.is_none() {
+            self.pre_turn_compaction(&mut turn, &snapshot, input)?;
+        }
         require_no_pending(&snapshot)?;
         turn.round = Some(ExecutionRound::fresh(None)?);
-        if turn.head.is_none() {
-            turn.append_record(self.header(&turn))?;
-        } else if snapshot["skillCatalogSnapshot"].is_null()
-            && let Some(skills) = &self.options.skill_catalog_snapshot
-        {
-            turn.append_record(json!({
-                "role": "system",
-                "content": "Skill catalog frozen for this session.",
-                "metadata": {
-                    "kind": "skill-catalog",
-                    "skills": skills,
-                },
-            }))?;
+        if parent_uuid.is_none() {
+            if turn.head.is_none() {
+                turn.append_record(self.header(&turn))?;
+            } else if snapshot["skillCatalogSnapshot"].is_null()
+                && let Some(skills) = &self.options.skill_catalog_snapshot
+            {
+                turn.append_record(json!({
+                    "role": "system",
+                    "content": "Skill catalog frozen for this session.",
+                    "metadata": {
+                        "kind": "skill-catalog",
+                        "skills": skills,
+                    },
+                }))?;
+            }
         }
-        let user = turn.append("user", input, self.model_metadata())?;
+        let mut user_meta = self.model_metadata();
+        if let Some(imgs) = images.filter(|v| !v.is_empty())
+            && let Some(obj) = user_meta.as_object_mut()
+        {
+            obj.insert("images".to_owned(), Value::Array(imgs));
+        }
+        let user = if let Some(explicit_parent) = parent_uuid {
+            let record = turn.record("user", input, user_meta);
+            let appended = turn.store.append_at_parent(explicit_parent, record)?;
+            turn.head = Some(uuid(&appended).into());
+            appended
+        } else {
+            turn.append("user", input, user_meta)?
+        };
         self.prompt_cache.0.remove(&id);
         let result = (|| {
             let user_id = uuid(&user).to_owned();

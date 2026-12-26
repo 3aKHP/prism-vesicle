@@ -122,7 +122,69 @@ pub fn unset_config<'a>(file: &'a str, key: &'a str) -> Result<UnsetResult<'a>, 
         return Err("config.unsupported_unset".into());
     }
     let path = view.path()?;
-    let target = Path::new(&path);
+    unset_at(view, file, key, &path)
+}
+
+/// Set a project preference field inside `<project_root>/.vesicle/preferences.yaml`.
+pub fn set_project_preference_at<'a>(
+    project_root: &Path,
+    key: &'a str,
+    value: &'a str,
+) -> Result<SetResult<'a>, ConfigError> {
+    let view = set_view("preferences", key)?;
+    if value.is_empty() || value.contains(['\r', '\n', '\0']) || !valid_input(view, key, value) {
+        return Err("config.invalid_value".into());
+    }
+    let pref_path = project_root.join(".vesicle").join("preferences.yaml");
+    let path = pref_path
+        .into_os_string()
+        .into_string()
+        .map_err(|_| ConfigError::from("config.non_unicode_path"))?;
+    let pinned = pin_write_directory(Path::new(&path))?;
+    let resolved = pinned.path.join("preferences.yaml");
+    let target = resolved.as_path();
+    let directory = parent(target)?;
+    let _lock = lock_directory(directory)?;
+    let original = read_for_edit(target)?;
+    if let Some(original) = &original {
+        validate_flat(view, original)?;
+    }
+    let source = original.as_deref().unwrap_or("version: 1\n");
+    let candidate = update_flat_field(source, key, value, without_comment);
+    validate_flat(view, &candidate)?;
+    publish_text(target, directory, original.as_deref(), &candidate, false)?;
+    Ok(SetResult {
+        ok: true,
+        operation: "set",
+        file: "preferences",
+        key,
+        value,
+        path,
+        restart_required: false,
+    })
+}
+
+/// Unset a project preference field inside `<project_root>/.vesicle/preferences.yaml`.
+pub fn unset_project_preference_at<'a>(
+    project_root: &Path,
+    key: &'a str,
+) -> Result<UnsetResult<'a>, ConfigError> {
+    let view = set_view("preferences", key)?;
+    let pref_path = project_root.join(".vesicle").join("preferences.yaml");
+    let path = pref_path
+        .into_os_string()
+        .into_string()
+        .map_err(|_| ConfigError::from("config.non_unicode_path"))?;
+    unset_at(view, "preferences", key, &path)
+}
+
+fn unset_at<'a>(
+    view: ConfigView,
+    file: &'a str,
+    key: &'a str,
+    path: &str,
+) -> Result<UnsetResult<'a>, ConfigError> {
+    let target = Path::new(path);
     let mut removed = false;
     if let Some(original) = view.read_at(target)? {
         validate_flat(view, &original)?;
@@ -157,7 +219,7 @@ pub fn unset_config<'a>(file: &'a str, key: &'a str) -> Result<UnsetResult<'a>, 
         operation: "unset",
         file,
         key,
-        path,
+        path: path.to_owned(),
         removed,
         restart_required: removed && matches!(view, ConfigView::Settings),
     })

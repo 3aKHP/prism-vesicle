@@ -136,7 +136,7 @@ pub struct HostRuntime {
     bundle_dir: PathBuf,
     host_assets_dir: PathBuf,
     engine: String,
-    selection: Selection,
+    selection: Arc<Selection>,
     harness_runtime: Option<Arc<HarnessRuntimeContext>>,
     quality_runtime: Option<QualityRuntimeContext>,
     skill_catalogs: Arc<SessionCatalogRegistry>,
@@ -246,7 +246,7 @@ impl HostRuntime {
             bundle_dir,
             host_assets_dir,
             engine: options.engine,
-            selection,
+            selection: Arc::new(selection),
             harness_runtime,
             quality_runtime,
             skill_catalogs: Arc::new(SessionCatalogRegistry::new()),
@@ -279,11 +279,34 @@ impl HostRuntime {
         &self.project_root
     }
 
+    pub fn user_config_dir(&self) -> &Path {
+        &self.user_config_dir
+    }
+
+    pub fn bundle_dir(&self) -> &Path {
+        &self.bundle_dir
+    }
+
+    pub fn host_assets_dir(&self) -> &Path {
+        &self.host_assets_dir
+    }
+
     pub fn engine(&self) -> &str {
         &self.engine
     }
 
+    pub fn load_engine_system_prompt(&self) -> Option<String> {
+        let assets = self.asset_stack();
+        crate::prompt::load_engine_prompt(&assets, &self.engine)
+            .ok()
+            .map(|(_, system, _)| system)
+    }
+
     pub fn selection(&self) -> &Selection {
+        &self.selection
+    }
+
+    pub fn selection_arc(&self) -> &Arc<Selection> {
         &self.selection
     }
 
@@ -356,6 +379,27 @@ impl HostRuntime {
 
     /// Execute one full real-Registry prompt turn (or resume an existing session).
     pub fn run_turn(&mut self, options: HostTurnOptions) -> Result<HostTurnOutcome, SessionError> {
+        self.run_turn_with_observer(options, None)
+    }
+
+    /// Execute a prompt turn while forwarding each `AgentLoopEvent` live.
+    pub fn run_turn_with_observer(
+        &mut self,
+        options: HostTurnOptions,
+        observer: Option<&mut dyn FnMut(&AgentLoopEvent)>,
+    ) -> Result<HostTurnOutcome, SessionError> {
+        self.run_turn_with_prompt_options(options, None, None, observer)
+    }
+
+    /// Execute a prompt turn with optional explicit rewind `parent_uuid`,
+    /// validated image attachment metadata, and live `AgentLoopEvent` forwarding.
+    pub fn run_turn_with_prompt_options(
+        &mut self,
+        options: HostTurnOptions,
+        parent_uuid: Option<Option<String>>,
+        images: Option<Vec<Value>>,
+        observer: Option<&mut dyn FnMut(&AgentLoopEvent)>,
+    ) -> Result<HostTurnOutcome, SessionError> {
         let session_id = match options.session_id.clone() {
             Some(id) => id,
             None => format!(
@@ -364,9 +408,27 @@ impl HostRuntime {
                     .map_err(|err| SessionError::new("session.random_failed", err.to_string()))?
             ),
         };
-        self.execute_loop_action(session_id, options, |agent_loop, id, prompt| {
-            agent_loop.run_prompt(Some(id), prompt)
+        self.execute_loop_action(session_id, options, observer, |agent_loop, id, prompt| {
+            let parent_ref = parent_uuid.as_ref().map(|opt| opt.as_deref());
+            agent_loop.run_prompt_with_options(Some(id), prompt, parent_ref, images)
         })
+    }
+
+    /// Regenerate an authored user turn on the active branch (`Ctrl+R`).
+    pub fn regenerate_turn_with_observer(
+        &mut self,
+        session_id: &str,
+        user_record_uuid: &str,
+        options: HostTurnOptions,
+        observer: Option<&mut dyn FnMut(&AgentLoopEvent)>,
+    ) -> Result<HostTurnOutcome, SessionError> {
+        let user_uuid = user_record_uuid.to_owned();
+        self.execute_loop_action(
+            session_id.to_owned(),
+            options,
+            observer,
+            |agent_loop, id, _| agent_loop.regenerate_turn(id, &user_uuid),
+        )
     }
 
     /// Resume a session paused on a durable tool permission request.
@@ -378,11 +440,31 @@ impl HostRuntime {
         resolution: PermissionResolution,
         options: HostTurnOptions,
     ) -> Result<HostTurnOutcome, SessionError> {
+        self.resolve_permission_with_observer(
+            session_id, request_id, plan_hash, resolution, options, None,
+        )
+    }
+
+    /// Resume a durable permission pause while forwarding live events.
+    pub fn resolve_permission_with_observer(
+        &mut self,
+        session_id: &str,
+        request_id: &str,
+        plan_hash: Option<&str>,
+        resolution: PermissionResolution,
+        options: HostTurnOptions,
+        observer: Option<&mut dyn FnMut(&AgentLoopEvent)>,
+    ) -> Result<HostTurnOutcome, SessionError> {
         let request_id = request_id.to_owned();
         let plan_hash = plan_hash.map(str::to_owned);
-        self.execute_loop_action(session_id.to_owned(), options, |agent_loop, id, _| {
-            agent_loop.resolve_permission(id, &request_id, plan_hash.as_deref(), resolution)
-        })
+        self.execute_loop_action(
+            session_id.to_owned(),
+            options,
+            observer,
+            |agent_loop, id, _| {
+                agent_loop.resolve_permission(id, &request_id, plan_hash.as_deref(), resolution)
+            },
+        )
     }
 
     /// Resume a session paused on a workflow gate confirmation.
@@ -393,10 +475,25 @@ impl HostRuntime {
         resolution: GateResolution,
         options: HostTurnOptions,
     ) -> Result<HostTurnOutcome, SessionError> {
+        self.resolve_gate_with_observer(session_id, tool_call_id, resolution, options, None)
+    }
+
+    /// Resume a workflow gate pause while forwarding live events.
+    pub fn resolve_gate_with_observer(
+        &mut self,
+        session_id: &str,
+        tool_call_id: &str,
+        resolution: GateResolution,
+        options: HostTurnOptions,
+        observer: Option<&mut dyn FnMut(&AgentLoopEvent)>,
+    ) -> Result<HostTurnOutcome, SessionError> {
         let tool_call_id = tool_call_id.to_owned();
-        self.execute_loop_action(session_id.to_owned(), options, |agent_loop, id, _| {
-            agent_loop.resolve_gate(id, &tool_call_id, resolution)
-        })
+        self.execute_loop_action(
+            session_id.to_owned(),
+            options,
+            observer,
+            |agent_loop, id, _| agent_loop.resolve_gate(id, &tool_call_id, resolution),
+        )
     }
 
     /// Resume a session paused on a host clarification question.
@@ -407,10 +504,25 @@ impl HostRuntime {
         answer: UserQuestionAnswer,
         options: HostTurnOptions,
     ) -> Result<HostTurnOutcome, SessionError> {
+        self.resolve_user_question_with_observer(session_id, tool_call_id, answer, options, None)
+    }
+
+    /// Resume a clarification question pause while forwarding live events.
+    pub fn resolve_user_question_with_observer(
+        &mut self,
+        session_id: &str,
+        tool_call_id: &str,
+        answer: UserQuestionAnswer,
+        options: HostTurnOptions,
+        observer: Option<&mut dyn FnMut(&AgentLoopEvent)>,
+    ) -> Result<HostTurnOutcome, SessionError> {
         let tool_call_id = tool_call_id.to_owned();
-        self.execute_loop_action(session_id.to_owned(), options, |agent_loop, id, _| {
-            agent_loop.resolve_user_question(id, &tool_call_id, answer)
-        })
+        self.execute_loop_action(
+            session_id.to_owned(),
+            options,
+            observer,
+            |agent_loop, id, _| agent_loop.resolve_user_question(id, &tool_call_id, answer),
+        )
     }
 
     /// Resume a session paused on an Engine switch confirmation.
@@ -421,8 +533,26 @@ impl HostRuntime {
         resolution: GateResolution,
         options: HostTurnOptions,
     ) -> Result<(ResolveEngineSwitchResult, Vec<AgentLoopEvent>), SessionError> {
+        self.resolve_engine_switch_with_observer(
+            session_id,
+            tool_call_id,
+            resolution,
+            options,
+            None,
+        )
+    }
+
+    /// Resume an Engine switch confirmation while forwarding live events.
+    pub fn resolve_engine_switch_with_observer(
+        &mut self,
+        session_id: &str,
+        tool_call_id: &str,
+        resolution: GateResolution,
+        options: HostTurnOptions,
+        observer: Option<&mut dyn FnMut(&AgentLoopEvent)>,
+    ) -> Result<(ResolveEngineSwitchResult, Vec<AgentLoopEvent>), SessionError> {
         let tool_call_id = tool_call_id.to_owned();
-        let exec = self.with_agent_loop(session_id, &options, |agent_loop, id, _| {
+        let exec = self.with_agent_loop(session_id, &options, observer, |agent_loop, id, _| {
             agent_loop.resolve_engine_switch(id, &tool_call_id, resolution)
         })?;
         Ok((exec.value, exec.events))
@@ -652,9 +782,10 @@ impl HostRuntime {
         &mut self,
         session_id: String,
         options: HostTurnOptions,
+        observer: Option<&mut dyn FnMut(&AgentLoopEvent)>,
         run_action: impl FnOnce(&mut AgentLoop<'_>, &str, &str) -> Result<RunPromptResult, SessionError>,
     ) -> Result<HostTurnOutcome, SessionError> {
-        let exec = self.with_agent_loop(&session_id, &options, run_action)?;
+        let exec = self.with_agent_loop(&session_id, &options, observer, run_action)?;
         let result = exec.value;
 
         // Post-turn Quality Guard observation (always clamped to Observe after
@@ -714,6 +845,7 @@ impl HostRuntime {
         &mut self,
         session_id: &str,
         options: &HostTurnOptions,
+        mut observer: Option<&mut dyn FnMut(&AgentLoopEvent)>,
         run_action: impl FnOnce(&mut AgentLoop<'_>, &str, &str) -> Result<R, SessionError>,
     ) -> Result<LoopExecution<R>, SessionError> {
         let snapshot = self.load_snapshot_or_null(session_id)?;
@@ -740,8 +872,12 @@ impl HostRuntime {
                     auto_truncate: prefs.mcp_output_auto_truncate,
                 });
 
-        let prompt_cache = std::mem::take(&mut self.prompt_cache);
-        let assets = self.asset_stack();
+        let assets = AssetStack::new(
+            &self.selection,
+            &self.project_root,
+            &self.user_config_dir,
+            &self.bundle_dir,
+        );
         let mut adapter_config = options.adapter_config.clone();
         adapter_config.project_root = Some(self.project_root.clone());
         adapter_config.session_id = Some(session_id.to_owned());
@@ -784,10 +920,21 @@ impl HostRuntime {
             model: adapter_config.model.clone(),
         };
 
+        let process_cancellation = ProcessCancellation::default();
+        let cancel_bridge = {
+            let cancel_token = adapter_config.cancel.clone();
+            let proc_cancel = process_cancellation.clone();
+            let handle = self.runtime.spawn(async move {
+                cancel_token.cancelled().await;
+                proc_cancel.cancel();
+            });
+            AbortOnDrop(handle)
+        };
+
         let mut composite = HostCompositeToolExecutor {
             runtime: Arc::clone(&self.runtime),
             process_manager: self.process_manager.as_ref(),
-            process_cancellation: ProcessCancellation::default(),
+            process_cancellation,
             skill_catalog: surface.skill_catalog.clone(),
             skill_activations: Arc::clone(&self.skill_activations),
             mcp_registry: self.mcp_registry.clone(),
@@ -880,7 +1027,12 @@ impl HostRuntime {
             .with_mutation_guard(Some(&ownership_guard));
         let shell_resolver = HostShellPlanResolver;
         let mut events = Vec::new();
-        let mut on_event = |event: AgentLoopEvent| events.push(event);
+        let mut on_event = |event: AgentLoopEvent| {
+            if let Some(ref mut cb) = observer {
+                cb(&event);
+            }
+            events.push(event);
+        };
 
         let tool_names: Vec<String> = surface
             .tools
@@ -890,6 +1042,7 @@ impl HostRuntime {
         let mut system_blocks = vec![surface.system_prompt.clone()];
         system_blocks.extend(surface.system_suffix.clone());
 
+        let prompt_cache = std::mem::take(&mut self.prompt_cache);
         let (result, next_cache) = {
             let mut agent_loop = AgentLoop {
                 options: LoopOptions {
@@ -918,6 +1071,7 @@ impl HostRuntime {
             (outcome, agent_loop.prompt_cache)
         };
         self.prompt_cache = next_cache;
+        drop(cancel_bridge);
 
         Ok(LoopExecution {
             value: result?,
@@ -995,6 +1149,14 @@ impl HostRuntime {
 impl Drop for HostRuntime {
     fn drop(&mut self) {
         self.close();
+    }
+}
+
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
     }
 }
 

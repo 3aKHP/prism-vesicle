@@ -23,12 +23,14 @@ pub fn diagnostic_origin(value: &str) -> String {
 pub use editing::{EnvEdit, EnvEditResult, edit_environment};
 pub use flat::{
     PermissionSettings, ProjectPreferences, UserSettings, permission_settings,
-    project_preferences_at, read_project_preferences, read_user_settings, user_settings,
+    permission_settings_at, project_preferences_at, read_project_preferences, read_user_settings,
+    user_settings,
 };
 pub use mcp::{McpRegistry, McpServer};
 pub use mutations::{
     SetResult, UnsetResult, add_mcp, add_model, add_provider, remove_mcp, remove_model,
-    remove_provider, set_config, unset_config,
+    remove_provider, set_config, set_project_preference_at, unset_config,
+    unset_project_preference_at,
 };
 pub use paths::user_directory;
 pub use providers::{ProviderConfig, ProviderModel, ProviderProfile, ProviderRegistry};
