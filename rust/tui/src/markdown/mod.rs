@@ -3,7 +3,7 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span, Text};
 use serde::Serialize;
 
-use crate::format::{display_width, pad_display_end};
+use crate::format::display_width;
 use crate::theme::{ThemeMode, ThemePalette};
 
 mod preprocess;
@@ -556,10 +556,7 @@ pub fn render_markdown(source: &str, palette: &ThemePalette) -> Text<'static> {
     }
 
     flush_line(&mut lines, &mut current_spans, &mut line_started);
-    while lines
-        .last()
-        .is_some_and(|line| line.spans.is_empty() && line.to_string().is_empty())
-    {
+    while lines.last().is_some_and(|line| line.spans.is_empty()) {
         lines.pop();
     }
     if lines.is_empty() {
@@ -676,12 +673,14 @@ pub fn markdown_runtime_diagnostic() -> MarkdownRuntimeDiagnostic {
         "| a | 中文 |\n"
     );
     let rendered = render_markdown(composite, palette);
-    let full = rendered
-        .lines
-        .iter()
-        .map(ToString::to_string)
-        .collect::<Vec<_>>()
-        .join("\n");
+    let rendered_lines: Vec<String> = rendered.lines.iter().map(ToString::to_string).collect();
+    let find_line = |needle: &str| -> String {
+        rendered_lines
+            .iter()
+            .find(|line| line.contains(needle))
+            .cloned()
+            .unwrap_or_default()
+    };
     let span_count: usize = rendered.lines.iter().map(|line| line.spans.len()).sum();
 
     let heading_ok = rendered.lines.first().is_some_and(|line| {
@@ -691,35 +690,38 @@ pub fn markdown_runtime_diagnostic() -> MarkdownRuntimeDiagnostic {
                 .iter()
                 .any(|s| s.style.add_modifier.contains(Modifier::BOLD))
     });
+    let link_line = find_line("docs (https://example.com)");
+    let task_line = find_line("☑ Ready");
+    let fence_line = find_line("┌─ rs ─");
+    let code_line = find_line("let x = \"$5\";");
+    let table_header_line = find_line("Col │ Val");
+    let table_body_line = find_line("中文");
+
     let checks = vec![
         RenderCheck {
             name: "heading",
             ok: heading_ok,
-            preview: rendered
-                .lines
-                .first()
-                .map(ToString::to_string)
-                .unwrap_or_default(),
+            preview: rendered_lines.first().cloned().unwrap_or_default(),
         },
         RenderCheck {
             name: "link-and-latex",
-            ok: full.contains("docs (https://example.com)") && full.contains("α+β"),
-            preview: pad_display_end("docs (https://example.com) · α+β", 0),
+            ok: !link_line.is_empty() && link_line.contains("α+β"),
+            preview: link_line,
         },
         RenderCheck {
             name: "task-list",
-            ok: full.contains("☑ Ready"),
-            preview: "☑ Ready".to_owned(),
+            ok: !task_line.is_empty(),
+            preview: task_line,
         },
         RenderCheck {
             name: "fenced-code",
-            ok: full.contains("┌─ rs ─") && full.contains("let x = \"$5\";"),
-            preview: "┌─ rs ─".to_owned(),
+            ok: !fence_line.is_empty() && !code_line.is_empty(),
+            preview: fence_line,
         },
         RenderCheck {
             name: "table",
-            ok: full.contains("Col │ Val") && full.contains("中文"),
-            preview: "Col │ Val".to_owned(),
+            ok: !table_header_line.is_empty() && !table_body_line.is_empty(),
+            preview: table_header_line,
         },
     ];
     let rendering_ok =
@@ -842,5 +844,63 @@ mod tests {
         assert!(diag.escape.ok);
         assert!(diag.subscript.ok);
         assert!(diag.rendering.ok);
+    }
+
+    #[test]
+    fn edge_cases_asymmetric_tildes_unclosed_code_and_malformed_images() {
+        let palette = ThemePalette::for_mode(ThemeMode::Dark);
+
+        // Nested/asymmetric tildes: only balanced doubled tildes receive CROSSED_OUT.
+        let nested = render_markdown("~a ~~b~~ c~", palette);
+        assert_eq!(nested.lines[0].to_string(), "~a b c~");
+        let nested_struck: Vec<&str> = nested.lines[0]
+            .spans
+            .iter()
+            .filter(|s| s.style.add_modifier.contains(Modifier::CROSSED_OUT))
+            .map(|s| s.content.as_ref())
+            .collect();
+        assert_eq!(nested_struck, ["b"]);
+
+        let asym1 = render_markdown("~x~~", palette);
+        assert!(
+            asym1.lines[0]
+                .spans
+                .iter()
+                .all(|s| !s.style.add_modifier.contains(Modifier::CROSSED_OUT))
+        );
+        let asym2 = render_markdown("~~x~", palette);
+        assert!(
+            asym2.lines[0]
+                .spans
+                .iter()
+                .all(|s| !s.style.add_modifier.contains(Modifier::CROSSED_OUT))
+        );
+
+        // Unmatched multi-backtick run must not be re-split into shorter runs
+        // (CommonMark §6.1), so H~2~O is outside any inline code span.
+        assert_eq!(prepare_markdown_for_display("``H~2~O`"), "``H₂O`");
+
+        // Unclosed fenced code block still protects its body verbatim.
+        assert_eq!(
+            prepare_markdown_for_display("```ts\nconst x = $a^2$;\nH~2~O"),
+            "```ts\nconst x = $a^2$;\nH~2~O"
+        );
+
+        // Malformed multi-line image or unquoted trailing tokens stay literal.
+        let multiline_img = "![fig](draft\nNext (note))";
+        assert_eq!(prepare_markdown_for_display(multiline_img), multiline_img);
+        let extra_tokens_img = "![fig](https://example.test/a.png extra)";
+        assert_eq!(
+            prepare_markdown_for_display(extra_tokens_img),
+            extra_tokens_img
+        );
+        assert_eq!(
+            prepare_markdown_for_display("![fig](https://example.test/a.png \"title\")"),
+            "🖼 fig (https://example.test/a.png)"
+        );
+
+        // Non-whitespace before <summary> is never silently dropped.
+        let dirty_details = "<details>lead<summary>Title</summary>Body</details>";
+        assert_eq!(prepare_markdown_for_display(dirty_details), dirty_details);
     }
 }

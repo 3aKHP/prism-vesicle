@@ -168,10 +168,11 @@ pub fn next_auto_theme_boundary_naive(now: NaiveDateTime) -> NaiveDateTime {
 /// DST-safe next local 07:00 or 19:00 strictly after `now`.
 pub fn next_auto_theme_boundary(now: DateTime<Local>) -> DateTime<Local> {
     let target = next_auto_theme_boundary_naive(now.naive_local());
-    if let Some(resolved) = Local
-        .from_local_datetime(&target)
+    let mapped = Local.from_local_datetime(&target);
+    if let Some(resolved) = mapped
         .earliest()
-        .or_else(|| Local.from_local_datetime(&target).latest())
+        .filter(|&dt| dt > now)
+        .or_else(|| mapped.latest().filter(|&dt| dt > now))
     {
         return resolved;
     }

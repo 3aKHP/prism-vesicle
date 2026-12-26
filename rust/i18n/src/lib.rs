@@ -71,8 +71,20 @@ impl fmt::Display for Locale {
     }
 }
 
+fn is_posix_c_locale(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let without_modifier = trimmed.split('@').next().unwrap_or("");
+    let base = without_modifier.split('.').next().unwrap_or("");
+    matches!(base.to_ascii_lowercase().as_str(), "c" | "posix")
+}
+
 /// Resolve the active locale following exact precedence:
 /// `settings.yaml language` > `VESICLE_LANG` > `LC_ALL` > `LANG` > `Locale::En`.
+/// Explicit POSIX `C`/`POSIX`/`C.UTF-8` overrides in environment variables resolve
+/// immediately to `Locale::En` instead of falling through to lower-precedence vars.
 pub fn resolve_locale(
     settings_language: Option<&str>,
     env: &dyn Fn(&str) -> Option<String>,
@@ -81,8 +93,13 @@ pub fn resolve_locale(
         return locale;
     }
     for var in ["VESICLE_LANG", "LC_ALL", "LANG"] {
-        if let Some(locale) = env(var).as_deref().and_then(Locale::parse) {
-            return locale;
+        if let Some(raw) = env(var) {
+            if is_posix_c_locale(&raw) {
+                return Locale::En;
+            }
+            if let Some(locale) = Locale::parse(&raw) {
+                return locale;
+            }
         }
     }
     Locale::En
@@ -399,6 +416,26 @@ mod tests {
             resolve_locale(Some("ja_JP"), &env_from(&[("LANG", "fr_FR.UTF-8")])),
             Locale::En
         );
+
+        // POSIX C / POSIX / C.UTF-8 overrides resolve immediately to En instead of falling through
+        for posix in ["C", "POSIX", "C.UTF-8", "C.utf8"] {
+            assert_eq!(
+                resolve_locale(
+                    None,
+                    &env_from(&[("LC_ALL", posix), ("LANG", "zh_CN.UTF-8")])
+                ),
+                Locale::En,
+                "LC_ALL={posix} must override LANG=zh_CN.UTF-8"
+            );
+            assert_eq!(
+                resolve_locale(
+                    None,
+                    &env_from(&[("VESICLE_LANG", posix), ("LC_ALL", "zh_CN.UTF-8")]),
+                ),
+                Locale::En,
+                "VESICLE_LANG={posix} must override LC_ALL=zh_CN.UTF-8"
+            );
+        }
     }
 
     #[test]

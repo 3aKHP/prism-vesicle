@@ -481,6 +481,17 @@ mod tests {
             ),
             "oktail"
         );
+        // Unterminated OSC must still strip the ESC control byte so no raw
+        // escape sequence leaks to the terminal.
+        assert_eq!(
+            sanitize_terminal_title("a\u{001b}]0;unterminated", DEFAULT_MAX_TITLE_WIDTH),
+            "a]0;unterminated"
+        );
+        // Wide CJK titles stay strictly within the 120-column display-width cap.
+        let wide_cjk = "中".repeat(80);
+        let capped = sanitize_terminal_title(&wide_cjk, DEFAULT_MAX_TITLE_WIDTH);
+        assert_eq!(display_width(&capped), DEFAULT_MAX_TITLE_WIDTH);
+        assert_eq!(capped.chars().count(), 60);
     }
 
     #[test]

@@ -419,4 +419,33 @@ mod tests {
         assert!(line.contains("m edit"));
         assert!(!line.contains("r reload"));
     }
+
+    #[test]
+    fn zero_and_narrow_widths_and_overflowing_critical_segments_never_panic_or_exceed_floor() {
+        for width in 0..=7 {
+            let line = truncate_line("中文长标题abcdefghi", width);
+            assert!(display_width(&line) <= 8);
+            let mid = truncate_middle("novels/第一章/abcdefghi.md", width);
+            assert!(display_width(&mid) <= 8);
+            let wrapped = wrap_display_lines("中文 abc", width);
+            assert!(!wrapped.is_empty());
+            let visible = visible_display_lines("a\nb\nc", width, 1);
+            assert_eq!(visible.len(), 1);
+        }
+
+        // Even when critical-only segments exceed budget, compose_priority_line
+        // enforces the display-width bound (with minimum floor 8).
+        let critical_overflow = vec![
+            StatusSegment::new("CRITICAL-ALERT-LONG-MESSAGE", StatusPriority::Critical),
+            StatusSegment::new("ANOTHER-CRITICAL-ACTION", StatusPriority::Critical),
+        ];
+        for budget in [0usize, 5, 8, 20] {
+            let composed = compose_priority_line(&critical_overflow, budget);
+            assert!(
+                display_width(&composed) <= budget.max(8),
+                "budget {budget} exceeded by width {}: {composed}",
+                display_width(&composed)
+            );
+        }
+    }
 }

@@ -285,8 +285,13 @@ fn protect_inline_code_spans(input: &str) -> (String, Vec<String>) {
                 out.push_str(&idx.to_string());
                 out.push(CODE_SENTINEL_CLOSE);
                 i = end;
-                continue;
+            } else {
+                // CommonMark §6.1: an unmatched backtick string is literal and
+                // must not be re-split into shorter runs.
+                out.push_str(&input[i..i + ticks]);
+                i += ticks;
             }
+            continue;
         }
         let ch = input[i..].chars().next().expect("valid utf-8 boundary");
         out.push(ch);
@@ -310,10 +315,15 @@ fn restore_inline_code_spans(input: &str, spans: &[String]) -> String {
             rest = after_open;
             break;
         };
-        if let Ok(idx) = after_open[..close].parse::<usize>()
+        let key = &after_open[..close];
+        if let Ok(idx) = key.parse::<usize>()
             && let Some(original) = spans.get(idx)
         {
             out.push_str(original);
+        } else {
+            out.push(CODE_SENTINEL_OPEN);
+            out.push_str(key);
+            out.push(CODE_SENTINEL_CLOSE);
         }
         rest = &after_open[close + CODE_SENTINEL_CLOSE.len_utf8()..];
     }
@@ -775,14 +785,28 @@ fn render_images(input: &str) -> String {
                     && let Some(paren_rel) = input[bracket + 2..].find(')')
                 {
                     let paren = bracket + 2 + paren_rel;
-                    let url_raw = input[bracket + 2..paren].trim();
-                    let url = url_raw.split_whitespace().next().unwrap_or("");
-                    if !url.is_empty() {
-                        let label = input[label_start..bracket].trim();
-                        let alt = if label.is_empty() { "image" } else { label };
-                        out.push_str(&format!("🖼 {alt} ({url})"));
-                        i = paren + 1;
-                        continue;
+                    let payload = &input[bracket + 2..paren];
+                    if !payload.contains(['\n', '\r'])
+                        && !payload.is_empty()
+                        && !payload.starts_with(char::is_whitespace)
+                    {
+                        let url_end = payload.find(char::is_whitespace).unwrap_or(payload.len());
+                        let url = &payload[..url_end];
+                        let tail = &payload[url_end..];
+                        let valid_tail = tail.is_empty() || {
+                            let trimmed = tail.trim_start();
+                            trimmed
+                                .strip_prefix('"')
+                                .and_then(|rest| rest.strip_suffix('"'))
+                                .is_some_and(|title| !title.contains('"'))
+                        };
+                        if !url.is_empty() && valid_tail {
+                            let label = input[label_start..bracket].trim();
+                            let alt = if label.is_empty() { "image" } else { label };
+                            out.push_str(&format!("🖼 {alt} ({url})"));
+                            i = paren + 1;
+                            continue;
+                        }
                     }
                 }
             }
@@ -827,6 +851,7 @@ fn replace_details_blocks(input: &str) -> String {
         };
         let inner = &input[open + 9..close];
         if let Some(sum_open) = find_tag_ci(inner, "<summary>", 0)
+            && inner[..sum_open].trim().is_empty()
             && let Some(sum_close) = find_tag_ci(inner, "</summary>", sum_open + 9)
         {
             out.push_str(&input[i..open]);

@@ -254,11 +254,8 @@ pub struct ProjectPreferences {
     pub mcp_output_auto_truncate: bool,
 }
 
-pub fn project_preferences_at(project_root: &Path) -> Result<ProjectPreferences, ConfigError> {
-    let Some(source) = crate::project_preferences::read_preferences_in(project_root)? else {
-        return Ok(ProjectPreferences::default());
-    };
-    let fields = read_fields(&source, true, true)?;
+pub fn read_project_preferences(source: &str) -> Result<ProjectPreferences, ConfigError> {
+    let fields = read_fields(source, true, true)?;
     known(
         &fields,
         &[
@@ -286,31 +283,24 @@ pub fn project_preferences_at(project_root: &Path) -> Result<ProjectPreferences,
     })
 }
 
+pub fn project_preferences_at(project_root: &Path) -> Result<ProjectPreferences, ConfigError> {
+    let Some(source) = crate::project_preferences::read_preferences_in(project_root)? else {
+        return Ok(ProjectPreferences::default());
+    };
+    read_project_preferences(&source)
+}
+
 pub(super) fn preferences(source: &str) -> Result<String, ConfigError> {
-    let fields = read_fields(source, true, true)?;
-    known(
-        &fields,
-        &[
-            "version",
-            "theme",
-            "mcpOutputPersistence",
-            "mcpOutputAutoTruncate",
-        ],
-    )?;
-    version(&fields, &["1"], false)?;
+    let parsed = read_project_preferences(source)?;
     let mut summary = Vec::new();
-    if let Some(theme) = get(&fields, "theme") {
-        if !matches!(theme, "dark" | "light" | "default" | "auto") {
-            return Err("config.invalid_theme".into());
-        }
+    if let Some(theme) = parsed.theme {
         summary.push(format!("theme={theme}"));
     }
-    for key in ["mcpOutputPersistence", "mcpOutputAutoTruncate"] {
-        match get(&fields, key) {
-            None | Some("false") => {}
-            Some("true") => summary.push(format!("{key}=true")),
-            _ => return Err("config.invalid_preference_boolean".into()),
-        }
+    if parsed.mcp_output_persistence {
+        summary.push("mcpOutputPersistence=true".into());
+    }
+    if parsed.mcp_output_auto_truncate {
+        summary.push("mcpOutputAutoTruncate=true".into());
     }
     if summary.is_empty() {
         Ok("not configured".into())

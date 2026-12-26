@@ -75,8 +75,11 @@ impl LayoutMetrics {
         } else {
             3
         };
+        let header_height = u16::from(input.height > 0);
         let max_bottom = input.height.saturating_sub(4).max(3);
-        let bottom_height = desired_bottom.min(max_bottom).min(input.height);
+        let bottom_height = desired_bottom
+            .min(max_bottom)
+            .min(input.height.saturating_sub(header_height));
 
         let show_sidebar = mode != LayoutMode::Compact && !input.has_gate && !input.has_picker;
         let sidebar_width = if !show_sidebar {
@@ -88,7 +91,6 @@ impl LayoutMetrics {
         };
         let main_width = input.width.saturating_sub(sidebar_width);
 
-        let header_height = u16::from(input.height > 0);
         let footer_height = u16::from(input.height > header_height + bottom_height);
         let remaining_for_main = input
             .height
@@ -233,5 +235,37 @@ mod tests {
 
         let areas = compute_areas(Rect::new(0, 0, 80, 24), &with_strip);
         assert_eq!(areas.pending_strip.map(|r| r.height), Some(1));
+    }
+
+    #[test]
+    fn degenerate_and_tiny_viewports_conserve_height_without_overflow() {
+        for (width, height) in [(0, 0), (10, 5), (80, 1), (80, 2), (80, 3), (80, 4)] {
+            for has_pending_strip in [false, true] {
+                let mut input = LayoutInput::new(width, height);
+                input.has_pending_strip = has_pending_strip;
+                let metrics = LayoutMetrics::resolve(input);
+                assert_eq!(
+                    metrics.header_height
+                        + metrics.body_height
+                        + metrics.pending_strip_height
+                        + metrics.bottom_height
+                        + metrics.footer_height,
+                    height,
+                    "height conservation failed for {width}x{height} (strip={has_pending_strip})"
+                );
+
+                let area = Rect::new(0, 0, width, height);
+                let areas = compute_areas(area, &metrics);
+                assert_eq!(areas.header.height, metrics.header_height);
+                assert_eq!(areas.main_stream.height, metrics.body_height);
+                assert_eq!(
+                    areas.pending_strip.map_or(0, |r| r.height),
+                    metrics.pending_strip_height
+                );
+                assert_eq!(areas.bottom_surface.height, metrics.bottom_height);
+                assert_eq!(areas.footer.height, metrics.footer_height);
+                assert!(areas.footer.y.saturating_add(areas.footer.height) <= height);
+            }
+        }
     }
 }
