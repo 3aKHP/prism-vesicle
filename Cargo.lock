@@ -2436,6 +2436,7 @@ dependencies = [
  "vesicle-stage",
  "vesicle-subagents",
  "vesicle-tools",
+ "vesicle-tui",
  "vesicle-validators",
 ]
 
@@ -2478,6 +2479,10 @@ dependencies = [
  "sha2",
  "tempfile",
 ]
+
+[[package]]
+name = "vesicle-i18n"
+version = "2.0.0-dev.1"
 
 [[package]]
 name = "vesicle-instructions"
@@ -2718,6 +2723,20 @@ dependencies = [
  "tempfile",
  "vesicle-attachments",
  "vesicle-harness",
+]
+
+[[package]]
+name = "vesicle-tui"
+version = "2.0.0-dev.1"
+dependencies = [
+ "chrono",
+ "crossterm",
+ "pulldown-cmark",
+ "ratatui",
+ "serde",
+ "serde_json",
+ "unicode-segmentation",
+ "unicode-width",
 ]
 
 [[package]]
