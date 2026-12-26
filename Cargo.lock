@@ -2636,6 +2636,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "vesicle-setup"
+version = "2.0.0-dev.1"
+dependencies = [
+ "chrono",
+ "crossterm",
+ "getrandom 0.4.3",
+ "ratatui",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "url",
+ "vesicle-config",
+ "vesicle-i18n",
+ "vesicle-mcp",
+ "vesicle-permissions",
+ "vesicle-providers",
+ "vesicle-tui",
+]
+
+[[package]]
 name = "vesicle-skills"
 version = "2.0.0-dev.1"
 dependencies = [
