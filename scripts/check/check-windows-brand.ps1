@@ -4,7 +4,8 @@ param(
     [Parameter(Mandatory = $true)]
     [string]$Executable,
     [string]$Installer,
-    [string]$Uninstaller
+    [string]$Uninstaller,
+    [string]$ExpectedVersion = ""
 )
 
 $ErrorActionPreference = "Stop"
@@ -89,9 +90,18 @@ function Assert-File([string]$Path) {
 }
 
 function Get-ExpectedVersion {
-    $PackageJson = Get-Content -LiteralPath (Join-Path $PSScriptRoot "..\..\package.json") -Raw | ConvertFrom-Json
-    $Core = ($PackageJson.version -split '-', 2)[0]
-    if ($Core -notmatch '^\d+\.\d+\.\d+$') { throw "package.json version cannot be converted to PE VersionInfo: $($PackageJson.version)" }
+    param([string]$OverrideVersion = "")
+    if (-not [string]::IsNullOrWhiteSpace($OverrideVersion)) {
+        $RawVersion = $OverrideVersion.Trim()
+        $Source = "ExpectedVersion"
+    }
+    else {
+        $PackageJson = Get-Content -LiteralPath (Join-Path $PSScriptRoot "..\..\package.json") -Raw | ConvertFrom-Json
+        $RawVersion = [string]$PackageJson.version
+        $Source = "package.json version"
+    }
+    $Core = ($RawVersion -split '-', 2)[0]
+    if ($Core -notmatch '^\d+\.\d+\.\d+$') { throw "$Source cannot be converted to PE VersionInfo: $RawVersion" }
     return "$Core.0"
 }
 
@@ -108,19 +118,19 @@ foreach ($path in @($Executable, $Installer, $Uninstaller)) {
 }
 
 $info = (Get-Item -LiteralPath $Executable).VersionInfo
-$expectedVersion = Get-ExpectedVersion
+$expectedFileVersion = Get-ExpectedVersion -OverrideVersion $ExpectedVersion
 foreach ($pair in @{
     ProductName = "Prism Vesicle"
     CompanyName = "3aKHP"
     FileDescription = "Open-source Agent Harness host and TUI for durable Prism Engine workflows."
     LegalCopyright = "Copyright (c) 2026 3aKHP"
 }.GetEnumerator()) {
-    if ($info.($pair.Key) -ne $pair.Value) {
+    if ((Normalize-VersionInfoString $info.($pair.Key)) -ne $pair.Value) {
         throw "VersionInfo $($pair.Key) mismatch: '$($info.($pair.Key))'."
     }
 }
-if ($info.ProductVersion -ne $expectedVersion) { throw "VersionInfo ProductVersion mismatch: '$($info.ProductVersion)', expected '$expectedVersion'." }
-if ($info.FileVersion -ne $expectedVersion) { throw "VersionInfo FileVersion mismatch: '$($info.FileVersion)', expected '$expectedVersion'." }
+if ((Normalize-VersionInfoString $info.ProductVersion) -ne $expectedFileVersion) { throw "VersionInfo ProductVersion mismatch: '$($info.ProductVersion)', expected '$expectedFileVersion'." }
+if ((Normalize-VersionInfoString $info.FileVersion) -ne $expectedFileVersion) { throw "VersionInfo FileVersion mismatch: '$($info.FileVersion)', expected '$expectedFileVersion'." }
 
 if (-not [string]::IsNullOrWhiteSpace($Installer)) {
     $installerInfo = (Get-Item -LiteralPath $Installer).VersionInfo
@@ -128,8 +138,8 @@ if (-not [string]::IsNullOrWhiteSpace($Installer)) {
         ProductName = "Prism Vesicle"
         CompanyName = "3aKHP"
         FileDescription = "Prism Vesicle guided installer"
-        ProductVersion = $expectedVersion
-        FileVersion = $expectedVersion
+        ProductVersion = $expectedFileVersion
+        FileVersion = $expectedFileVersion
     }.GetEnumerator()) {
         if ((Normalize-VersionInfoString $installerInfo.($pair.Key)) -ne $pair.Value) {
             throw "Installer VersionInfo $($pair.Key) mismatch: '$($installerInfo.($pair.Key))'."

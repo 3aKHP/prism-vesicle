@@ -2,7 +2,8 @@ param(
     [Parameter(Mandatory = $true)]
     [string]$InstallerPath,
     [string]$SmokeRoot = (Join-Path $PWD "smoke\installer"),
-    [string]$CanonicalIcon = ""
+    [string]$CanonicalIcon = "",
+    [string]$ExpectedVersion = ""
 )
 
 $ErrorActionPreference = "Stop"
@@ -18,6 +19,13 @@ $OriginalProcessPath = $env:Path
 $UserConfigDir = Join-Path $env:APPDATA "prism-vesicle"
 $Sentinel = Join-Path $UserConfigDir ("installer-smoke-" + [guid]::NewGuid().ToString("N") + ".txt")
 $ProjectSentinel = Join-Path $ProjectDir "keep-after-uninstall.txt"
+$RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..\..")).Path
+if (-not [string]::IsNullOrWhiteSpace($ExpectedVersion)) {
+    $TargetVersion = $ExpectedVersion.Trim()
+}
+else {
+    $TargetVersion = [string](Get-Content -LiteralPath (Join-Path $RepoRoot "package.json") -Raw | ConvertFrom-Json).version
+}
 
 function Invoke-CheckedProcess {
     param([string]$FilePath, [string[]]$Arguments)
@@ -75,7 +83,15 @@ try {
     if ($CanonicalIcon -ne "") {
         if ((Get-FileHash -LiteralPath $IconFile -Algorithm SHA256).Hash -ne (Get-FileHash -LiteralPath (Resolve-Path $CanonicalIcon).Path -Algorithm SHA256).Hash) { throw "Installed icon does not match the canonical ICO." }
         $Verifier = Join-Path $PSScriptRoot "..\check\check-windows-brand.ps1"
-        & $Verifier -CanonicalIcon (Resolve-Path $CanonicalIcon).Path -Executable $Executable -Uninstaller (Join-Path $InstallDir "unins000.exe")
+        $VerifierArgs = @{
+            CanonicalIcon = (Resolve-Path $CanonicalIcon).Path
+            Executable    = $Executable
+            Uninstaller   = (Join-Path $InstallDir "unins000.exe")
+        }
+        if (-not [string]::IsNullOrWhiteSpace($ExpectedVersion)) {
+            $VerifierArgs.ExpectedVersion = $TargetVersion
+        }
+        & $Verifier @VerifierArgs
     }
     if (-not (Test-UserPathEntry $InstallDir)) { throw "The per-user PATH does not contain the install directory." }
     $DirectoryMenuKey = "Registry::HKEY_CURRENT_USER\Software\Classes\Directory\shell\PrismVesicle"
@@ -84,8 +100,7 @@ try {
     $UninstallKey = "Registry::HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Uninstall\{C573D44C-8972-4F71-9027-BD0A1F6C9752}_is1"
     if (-not (Test-Path -LiteralPath $UninstallKey)) { throw "Apps & Features uninstall entry was not registered." }
     $UninstallEntry = Get-Item -LiteralPath $UninstallKey
-    $PackageVersion = (Get-Content -LiteralPath (Join-Path $PSScriptRoot "..\..\package.json") -Raw | ConvertFrom-Json).version
-    $ExpectedDisplayName = "Prism Vesicle $PackageVersion"
+    $ExpectedDisplayName = "Prism Vesicle $TargetVersion"
     if ($UninstallEntry.GetValue("DisplayName") -ne $ExpectedDisplayName) {
         throw "Apps & Features display name is incorrect: $($UninstallEntry.GetValue("DisplayName"))"
     }
@@ -140,9 +155,30 @@ try {
         Pop-Location
     }
 
+    $ExampleProviders = Join-Path $RepoRoot "docs\examples\providers.yaml"
+    if (-not (Test-Path -LiteralPath $ExampleProviders -PathType Leaf)) {
+        throw "Example provider registry is missing: $ExampleProviders"
+    }
+    Copy-Item -LiteralPath $ExampleProviders -Destination (Join-Path $ConfigDir "providers.yaml") -Force
+
+    $OriginalVesicleConfigDir = $env:VESICLE_CONFIG_DIR
+    $OriginalVesicleProvidersFile = $env:VESICLE_PROVIDERS_FILE
     Push-Location $ProjectDir
     try {
         $env:VESICLE_CONFIG_DIR = $ConfigDir
+        Remove-Item Env:VESICLE_PROVIDERS_FILE -ErrorAction SilentlyContinue
+        $VersionOutput = (& $Executable --version | Out-String).Trim()
+        if ($LASTEXITCODE -ne 0) { throw "Installed --version failed." }
+        if ($VersionOutput -ne $TargetVersion) {
+            throw "Installed --version mismatch: '$VersionOutput', expected '$TargetVersion'."
+        }
+        & $Executable doctor
+        if ($LASTEXITCODE -ne 0) { throw "Installed doctor failed." }
+        $SkillsOutput = (& $Executable skills list | Out-String)
+        if ($LASTEXITCODE -ne 0) { throw "Installed skills list failed." }
+        if ($SkillsOutput -notmatch '\bvesicle-docs\b') {
+            throw "Installed skills list did not discover vesicle-docs from host-assets."
+        }
         & $Executable debug markdown-runtime
         if ($LASTEXITCODE -ne 0) { throw "Installed markdown runtime diagnostic failed." }
         & $Executable assets status
@@ -152,7 +188,18 @@ try {
     }
     finally {
         Pop-Location
-        Remove-Item Env:VESICLE_CONFIG_DIR -ErrorAction SilentlyContinue
+        if ($null -ne $OriginalVesicleConfigDir) {
+            $env:VESICLE_CONFIG_DIR = $OriginalVesicleConfigDir
+        }
+        else {
+            Remove-Item Env:VESICLE_CONFIG_DIR -ErrorAction SilentlyContinue
+        }
+        if ($null -ne $OriginalVesicleProvidersFile) {
+            $env:VESICLE_PROVIDERS_FILE = $OriginalVesicleProvidersFile
+        }
+        else {
+            Remove-Item Env:VESICLE_PROVIDERS_FILE -ErrorAction SilentlyContinue
+        }
     }
 
     $Uninstaller = Join-Path $InstallDir "unins000.exe"
