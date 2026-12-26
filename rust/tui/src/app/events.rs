@@ -2174,15 +2174,21 @@ impl TuiApp {
 
 fn strip_image_placeholders(text: &str) -> String {
     let mut out = text.to_owned();
-    while let Some(start) = out.find("[Image #") {
+    let mut cursor = 0;
+    while cursor < out.len() {
+        let Some(rel_start) = out[cursor..].find("[Image #") else {
+            break;
+        };
+        let start = cursor + rel_start;
         let rest = &out[start + 8..];
         let Some(end_rel) = rest.find(']') else {
             break;
         };
-        if rest[..end_rel].bytes().all(|b| b.is_ascii_digit()) {
+        if !rest[..end_rel].is_empty() && rest[..end_rel].bytes().all(|b| b.is_ascii_digit()) {
             out.replace_range(start..start + 8 + end_rel + 1, "");
+            cursor = start;
         } else {
-            break;
+            cursor = start + 8;
         }
     }
     out.trim().to_owned()

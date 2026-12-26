@@ -1285,12 +1285,10 @@ fn quality_theme_websearch_and_clipboard_image_persistence() {
     wait_until_idle(&mut app, &mut bridge);
 
     let sid = app.session_id.clone().expect("session id persisted");
-    let jsonl = fs::read_to_string(
-        project_dir
-            .path()
-            .join(format!(".vesicle/sessions/{sid}.jsonl")),
-    )
-    .unwrap();
+    let session_jsonl_path = project_dir
+        .path()
+        .join(format!(".vesicle/sessions/{sid}.jsonl"));
+    let jsonl = fs::read_to_string(&session_jsonl_path).unwrap();
     assert!(
         jsonl.lines().any(|line| {
             serde_json::from_str::<Value>(line).ok().is_some_and(|rec| {
@@ -1301,5 +1299,102 @@ fn quality_theme_websearch_and_clipboard_image_persistence() {
             })
         }),
         "pasted clipboard image must persist in user record metadata.images:\n{jsonl}"
+    );
+
+    // 5. B1 regression: drop bridge (clearing in-memory attachment map), recreate, `/resume`,
+    //    `/rewind`, and re-submit the restored prompt+image -> MUST persist `metadata.images`!
+    drop(app);
+    drop(bridge);
+
+    let mut bridge2 = RealHostBridge::new(RealHostBridgeOptions {
+        project_root: project_dir.path().to_path_buf(),
+        user_config_dir: Some(config_dir.path().to_path_buf()),
+        bundle_dir: Some(bundle_dir),
+        engine: "etl".to_owned(),
+        provider_override: None,
+        model_override: None,
+        resume_session_id: None,
+        dangerously_skip_permissions: false,
+        locale: Locale::En,
+    })
+    .expect("recreated bridge");
+    let mut app2 = TuiApp::new(
+        TuiAppConfig::default(),
+        bridge2.initial_snapshot().unwrap(),
+        None,
+    );
+    app2.execute_slash_command(&format!("/resume {sid}"), &mut bridge2);
+    let (points, _) = bridge2.list_rewind_points().expect("list rewind points");
+    assert!(!points.is_empty());
+    let rewound = bridge2
+        .rewind(&points[0].uuid, RewindRestoreOption::Conversation, None)
+        .expect("rewind after resume");
+    assert_eq!(
+        rewound.restored_images.len(),
+        1,
+        "rewind after resume must return restored image attachment"
+    );
+    app2.apply_snapshot(rewound.snapshot);
+    server.push_reply(MockReply::Text(
+        "Resubmitted image received cleanly.".to_owned(),
+    ));
+    let resub_prompt = "Re-submitted image prompt ";
+    app2.composer.set_value(resub_prompt, resub_prompt.len());
+    for img in rewound.restored_images {
+        app2.composer.insert_image(img);
+    }
+    app2.handle_event(press(KeyCode::Enter, KeyModifiers::NONE), &mut bridge2);
+    wait_until_idle(&mut app2, &mut bridge2);
+
+    let jsonl_after_resub = fs::read_to_string(&session_jsonl_path).unwrap();
+    assert!(
+        jsonl_after_resub.lines().any(|line| {
+            serde_json::from_str::<Value>(line).ok().is_some_and(|rec| {
+                rec["role"].as_str() == Some("user")
+                    && rec["content"]
+                        .as_str()
+                        .is_some_and(|c| c.contains("Re-submitted image prompt"))
+                    && rec["metadata"]["images"]
+                        .as_array()
+                        .is_some_and(|imgs| !imgs.is_empty())
+            })
+        }),
+        "re-submitted rewound prompt after /resume must persist metadata.images:\n{jsonl_after_resub}"
+    );
+
+    // 6. B2 regression: failed `switch_engine` MUST NOT mutate JSONL, and `--summary` MUST include
+    //    projected conversation messages in the handoff summarization request!
+    let jsonl_before_bad_switch = fs::read_to_string(&session_jsonl_path).unwrap();
+    let bad_switch = bridge2.switch_engine("nonexistent-engine", false, None);
+    assert!(
+        bad_switch.is_err(),
+        "unknown target engine must return error"
+    );
+    assert_eq!(
+        fs::read_to_string(&session_jsonl_path).unwrap(),
+        jsonl_before_bad_switch,
+        "failed switch_engine must not append engine-switch records to JSONL"
+    );
+
+    server.push_reply(MockReply::Text("Handoff summary of image turn.".to_owned()));
+    let (switched_snap, _) = bridge2
+        .switch_engine("runtime", true, Some("Keep visual notes"))
+        .expect("switch_engine --summary succeeds");
+    assert_eq!(switched_snap.engine, "runtime");
+    let handoff_req = server
+        .recorded()
+        .into_iter()
+        .last()
+        .expect("handoff summary request recorded");
+    let handoff_messages = handoff_req.body["messages"]
+        .as_array()
+        .expect("handoff messages array");
+    assert!(
+        handoff_messages.iter().any(|m| {
+            m["content"]
+                .as_str()
+                .is_some_and(|c| c.contains("Re-submitted image prompt"))
+        }),
+        "switch_engine --summary must include projected session messages, got: {handoff_messages:?}"
     );
 }

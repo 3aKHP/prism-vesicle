@@ -141,6 +141,7 @@ struct BridgeSharedHandles {
     provider_id: Option<String>,
     model_id: Option<String>,
     permission: PermissionRuntimeOptions,
+    default_permission_mode: PermissionMode,
     permission_mode_override: Option<PermissionMode>,
     web_search_override: Option<bool>,
     effort_override: Option<Option<ReasoningTier>>,
@@ -172,6 +173,7 @@ impl BridgeSharedHandles {
             mcp_registry: host.mcp_registry().cloned(),
             provider_id: options.provider_override.clone(),
             model_id: options.model_override.clone(),
+            default_permission_mode: permission.mode,
             permission,
             permission_mode_override: options
                 .dangerously_skip_permissions
@@ -202,8 +204,9 @@ impl BridgeSharedHandles {
             provider_id: self.provider_id.clone(),
             model_id: self.model_id.clone(),
             permission: self.permission.clone(),
+            default_permission_mode: self.default_permission_mode,
             permission_mode_override: self.permission_mode_override,
-            web_search_override: self.web_search_override,
+            web_search_override: None,
             effort_override: self.effort_override,
             reasoning_mode: self.reasoning_mode,
             locale: self.locale,
@@ -627,7 +630,7 @@ impl RealHostBridge {
                     let cancelled = cancel.is_cancelled() || err.code.contains("cancel");
                     let snap = {
                         let sh = shared.read().unwrap_or_else(|e| e.into_inner());
-                        let rebuild_ok = sh.session_id.as_deref().is_some_and(|sid| {
+                        let rebuilt = sh.session_id.as_deref().and_then(|sid| {
                             load_session_snapshot(
                                 &sh.project_root,
                                 sid,
@@ -636,9 +639,11 @@ impl RealHostBridge {
                                     synthesize_dangling_tool_results: true,
                                 },
                             )
-                            .is_ok()
+                            .ok()
                         });
-                        if rebuild_ok || !cancelled {
+                        if let Some(rebuilt) = rebuilt {
+                            Some(Box::new(sh.build_snapshot(None, Some(rebuilt))))
+                        } else if !cancelled {
                             Some(Box::new(sh.build_snapshot(None, None)))
                         } else {
                             None
@@ -654,6 +659,47 @@ impl RealHostBridge {
         });
     }
 
+    fn construct_rebound_host(
+        &self,
+        prev: &BridgeSharedHandles,
+        next_engine: &str,
+        session_id: Option<String>,
+    ) -> Result<HostRuntime, String> {
+        let new_host = HostRuntime::new(HostRuntimeOptions {
+            project_root: prev.project_root.clone(),
+            user_config_dir: prev.user_config_dir.clone(),
+            bundle_dir: self.bundle_dir_override.clone(),
+            engine: next_engine.to_owned(),
+            mcp_config_override: None,
+            mcp_session_id_for_persistence: session_id,
+            max_concurrent_subagents: None,
+        })
+        .map_err(|e| e.message)?;
+        if new_host.load_engine_system_prompt().is_none() {
+            new_host.close();
+            return Err(format!("Unknown or unavailable engine: {next_engine}"));
+        }
+        Ok(new_host)
+    }
+
+    fn install_rebound_host(
+        &mut self,
+        prev: &BridgeSharedHandles,
+        new_host: HostRuntime,
+        session_id: Option<String>,
+    ) {
+        if let Some(ref sid) = session_id {
+            clear_session_web_search_override(sid);
+        }
+        let updated = prev.with_rebound_host(&new_host, session_id);
+        {
+            let mut host = self.turn_host.lock().unwrap_or_else(|e| e.into_inner());
+            host.close();
+            *host = new_host;
+        }
+        *self.shared.write().unwrap_or_else(|e| e.into_inner()) = updated;
+    }
+
     fn rebind_engine(
         &mut self,
         next_engine: &str,
@@ -664,25 +710,8 @@ impl RealHostBridge {
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
-        let new_host = HostRuntime::new(HostRuntimeOptions {
-            project_root: prev.project_root.clone(),
-            user_config_dir: prev.user_config_dir.clone(),
-            bundle_dir: self.bundle_dir_override.clone(),
-            engine: next_engine.to_owned(),
-            mcp_config_override: None,
-            mcp_session_id_for_persistence: session_id.clone(),
-            max_concurrent_subagents: None,
-        })
-        .map_err(|e| e.message)?;
-
-        let updated = prev.with_rebound_host(&new_host, session_id);
-
-        {
-            let mut host = self.turn_host.lock().unwrap_or_else(|e| e.into_inner());
-            host.close();
-            *host = new_host;
-        }
-        *self.shared.write().unwrap_or_else(|e| e.into_inner()) = updated;
+        let new_host = self.construct_rebound_host(&prev, next_engine, session_id.clone())?;
+        self.install_rebound_host(&prev, new_host, session_id);
         Ok(())
     }
 
@@ -719,6 +748,16 @@ impl RealHostBridge {
             .filter_map(|att| self.ingested_attachments.get(&att.id).cloned())
             .collect();
         (!records.is_empty()).then_some(records)
+    }
+
+    fn register_restored_images(&mut self, images: Option<&Value>) {
+        if let Some(arr) = images.and_then(Value::as_array) {
+            for img in arr {
+                if let Some(id) = img["id"].as_str().filter(|s| !s.is_empty()) {
+                    self.ingested_attachments.insert(id.to_owned(), img.clone());
+                }
+            }
+        }
     }
 }
 
@@ -885,6 +924,7 @@ impl TuiHostBridge for RealHostBridge {
                         max_concurrent_subagents: None,
                     }) {
                         Ok(new_host) => {
+                            clear_session_web_search_override(&session_id);
                             let updated =
                                 prev.with_rebound_host(&new_host, Some(session_id.clone()));
                             host.close();
@@ -1045,25 +1085,70 @@ impl TuiHostBridge for RealHostBridge {
             .clone();
         let existing_sid = prev.session_id.clone();
 
-        if let Some(ref sid) = existing_sid {
-            let handoff_text = if summary {
-                let (mut cfg, _) = prev.resolve_adapter_config()?;
+        // Validate and construct the target engine HostRuntime BEFORE generating any
+        // handoff summary or mutating durable session JSONL!
+        let new_host = self.construct_rebound_host(&prev, engine, existing_sid.clone())?;
+
+        let handoff_text = if let Some(ref sid) = existing_sid {
+            let text = if summary {
+                let (mut cfg, _) = match prev.resolve_adapter_config() {
+                    Ok(v) => v,
+                    Err(e) => {
+                        new_host.close();
+                        return Err(e);
+                    }
+                };
                 cfg.streaming = false;
                 cfg.default_web_search = false;
                 cfg.default_reasoning_tier = None;
-                let adapter =
-                    create_core_provider_adapter(cfg.clone()).map_err(|e| e.to_string())?;
+                let adapter = match create_core_provider_adapter(cfg.clone()) {
+                    Ok(a) => a,
+                    Err(e) => {
+                        new_host.close();
+                        return Err(e.to_string());
+                    }
+                };
                 let model_ref = ModelRef {
                     provider: cfg.provider_id,
                     model: cfg.model,
                 };
+                let mut msgs = Vec::new();
+                if let Ok(snapshot) =
+                    load_session_snapshot(&prev.project_root, sid, SnapshotOptions::default())
+                    && let Some(history) = snapshot["messages"].as_array()
+                {
+                    for msg in history {
+                        let role = match msg["role"].as_str() {
+                            Some("user") => MessageRole::User,
+                            Some("assistant") => MessageRole::Assistant,
+                            _ => continue,
+                        };
+                        let content = msg["content"].as_str().unwrap_or("");
+                        if content.is_empty() {
+                            continue;
+                        }
+                        msgs.push(VesicleMessage {
+                            role,
+                            content: content.to_owned(),
+                            kind: None,
+                            reasoning_content: None,
+                            thinking_blocks: None,
+                            tool_call_id: None,
+                            tool_ok: None,
+                            tool_calls: Vec::new(),
+                            provider_state: None,
+                            web_search: None,
+                            images: None,
+                        });
+                    }
+                }
                 let prompt = format!(
-                    "Summarize the session state for handing off from {} to {}. {}",
+                    "Summarize the session state above for handing off from {} to {}. {}",
                     prev.engine,
                     engine,
                     summary_instructions.unwrap_or("")
                 );
-                let msgs = vec![VesicleMessage {
+                msgs.push(VesicleMessage {
                     role: MessageRole::User,
                     content: prompt,
                     kind: None,
@@ -1075,7 +1160,7 @@ impl TuiHostBridge for RealHostBridge {
                     provider_state: None,
                     web_search: None,
                     images: None,
-                }];
+                });
                 let system = vec!["Provide a concise handoff summary.".to_owned()];
                 let req = ProviderRequest {
                     id: "engine-handoff-summary",
@@ -1090,42 +1175,59 @@ impl TuiHostBridge for RealHostBridge {
                     cancel: None,
                     on_retry: None,
                 };
-                let rt = tokio::runtime::Builder::new_current_thread()
+                let rt = match tokio::runtime::Builder::new_current_thread()
                     .enable_all()
                     .build()
-                    .map_err(|e| e.to_string())?;
-                rt.block_on(adapter.complete_async(&req))
-                    .map(|r| r.content)
-                    .map_err(|e| e.to_string())?
+                {
+                    Ok(rt) => rt,
+                    Err(e) => {
+                        new_host.close();
+                        return Err(e.to_string());
+                    }
+                };
+                match rt.block_on(adapter.complete_async(&req)) {
+                    Ok(r) => r.content,
+                    Err(e) => {
+                        new_host.close();
+                        return Err(e.to_string());
+                    }
+                }
             } else {
                 format!("Switched engine from {} to {}.", prev.engine, engine)
             };
+            Some(text)
+        } else {
+            None
+        };
 
-            if let Ok(store) = SessionStore::open(&prev.project_root, sid) {
-                let _ = store.append(json!({
-                    "role": "system",
-                    "content": format!("Engine switched to {engine}."),
-                    "metadata": {
-                        "kind": "engine-switch",
-                        "engine": engine,
-                        "fromEngine": prev.engine,
-                        "targetEngine": engine,
-                        "handoffSummary": handoff_text,
-                    }
-                }));
-                let _ = store.append(json!({
-                    "role": "user",
-                    "content": format!("[Engine Handoff -> {engine}]\n{handoff_text}"),
-                    "metadata": {
-                        "kind": "engine-handoff",
-                        "engine": engine,
-                    }
-                }));
-            }
+        // Install the validated HostRuntime (clears session web-search override and preserves session_id).
+        self.install_rebound_host(&prev, new_host, existing_sid.clone());
+        self.pending_parent_uuid = None;
+
+        if let (Some(sid), Some(handoff_text)) = (existing_sid.as_deref(), handoff_text)
+            && let Ok(store) = SessionStore::open(&prev.project_root, sid)
+        {
+            let _ = store.append(json!({
+                "role": "system",
+                "content": format!("Engine switched to {engine}."),
+                "metadata": {
+                    "kind": "engine-switch",
+                    "engine": engine,
+                    "fromEngine": prev.engine,
+                    "targetEngine": engine,
+                    "handoffSummary": handoff_text,
+                }
+            }));
+            let _ = store.append(json!({
+                "role": "user",
+                "content": format!("[Engine Handoff -> {engine}]\n{handoff_text}"),
+                "metadata": {
+                    "kind": "engine-handoff",
+                    "engine": engine,
+                }
+            }));
         }
 
-        // Preserve existing session_id across engine switch!
-        self.rebind_engine(engine, existing_sid)?;
         let sh = self.shared.read().unwrap_or_else(|e| e.into_inner());
         let snap = sh.build_snapshot(None, None);
         let notice = t_for(
@@ -1338,6 +1440,8 @@ impl TuiHostBridge for RealHostBridge {
                 && let Ok(tier) = tier_str.parse::<ReasoningTier>()
             {
                 sh.effort_override = Some(Some(tier));
+            } else {
+                sh.effort_override = None;
             }
             if let Some(disp) = snapshot["reasoningDisplayMode"].as_str() {
                 sh.reasoning_mode = match disp {
@@ -1345,6 +1449,19 @@ impl TuiHostBridge for RealHostBridge {
                     "expanded" => ReasoningMode::Expanded,
                     _ => ReasoningMode::Collapsed,
                 };
+            } else {
+                sh.reasoning_mode = ReasoningMode::Collapsed;
+            }
+            if !sh.permission.dangerously_skip_permissions {
+                if let Some(mode_str) = snapshot["permissionMode"].as_str()
+                    && let Some(mode) = parse_permission_mode_str(mode_str)
+                {
+                    sh.permission.mode = mode;
+                    sh.permission_mode_override = Some(mode);
+                } else {
+                    sh.permission.mode = sh.default_permission_mode;
+                    sh.permission_mode_override = None;
+                }
             }
         }
 
@@ -1437,6 +1554,7 @@ impl TuiHostBridge for RealHostBridge {
                 let val = serde_json::to_value(&rewound).map_err(|e| e.to_string())?;
                 let parent = val["parentUuid"].as_str().map(str::to_owned);
                 let restored_prompt = val["prompt"].as_str().map(str::to_owned);
+                self.register_restored_images(val.get("images"));
                 let restored_images = project_composer_attachments(val.get("images"));
                 self.pending_parent_uuid = Some(parent);
                 let snap = sh.build_snapshot(None, Some(val["snapshot"].clone()));
@@ -1473,6 +1591,7 @@ impl TuiHostBridge for RealHostBridge {
                 let val = serde_json::to_value(&rewound).map_err(|e| e.to_string())?;
                 let parent = val["parentUuid"].as_str().map(str::to_owned);
                 let restored_prompt = val["prompt"].as_str().map(str::to_owned);
+                self.register_restored_images(val.get("images"));
                 let restored_images = project_composer_attachments(val.get("images"));
                 self.pending_parent_uuid = Some(parent);
                 let snap = sh.build_snapshot(None, Some(val["snapshot"].clone()));

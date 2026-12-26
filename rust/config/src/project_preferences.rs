@@ -34,16 +34,16 @@ pub(super) fn pin_write_directory(path: &Path) -> Result<PreferenceDirectory, Co
         .parent()
         .and_then(Path::parent)
         .unwrap_or_else(|| Path::new("."));
-    let flags = OFlags::PATH;
-    let flags = flags | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-    let root = openat(CWD, project_root, flags, Mode::empty())
+    let root_flags = OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC;
+    let directory_flags = root_flags | OFlags::NOFOLLOW;
+    let root = openat(CWD, project_root, root_flags, Mode::empty())
         .map_err(|_| "config.project_unavailable")?;
     match mkdirat(&root, ".vesicle", Mode::from_raw_mode(0o700)) {
         Ok(()) | Err(Errno::EXIST) => {}
         Err(_) => return Err("config.create_directory_failed".into()),
     }
     let directory =
-        openat(&root, ".vesicle", flags, Mode::empty()).map_err(|error| match error {
+        openat(&root, ".vesicle", directory_flags, Mode::empty()).map_err(|error| match error {
             Errno::LOOP | Errno::NOTDIR => "config.preferences_redirected",
             _ => "config.read_failed",
         })?;

@@ -199,7 +199,9 @@ impl AgentLoop<'_> {
             }
         }
         let mut turn = self.create_turn(store, &id, &snapshot, false);
-        self.pre_turn_compaction(&mut turn, &snapshot, input)?;
+        if parent_uuid.is_none() {
+            self.pre_turn_compaction(&mut turn, &snapshot, input)?;
+        }
         require_no_pending(&snapshot)?;
         turn.round = Some(ExecutionRound::fresh(None)?);
         if parent_uuid.is_none() {
