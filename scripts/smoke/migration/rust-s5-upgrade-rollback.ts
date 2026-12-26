@@ -188,6 +188,18 @@ async function runProcess(
   }
 }
 
+async function readRustToolchainChannel(): Promise<string | null> {
+  try {
+    const raw = await readFile(join(REPO_ROOT, "rust-toolchain.toml"), "utf8");
+    const parsed = Bun.TOML.parse(raw) as { toolchain?: { channel?: unknown } };
+    return typeof parsed.toolchain?.channel === "string" && parsed.toolchain.channel.trim().length > 0
+      ? parsed.toolchain.channel.trim()
+      : null;
+  } catch {
+    return null;
+  }
+}
+
 async function resolveOrBuildProductBinary(binaryOverride: string | null): Promise<string> {
   if (binaryOverride) {
     assert(await fileExists(binaryOverride), `Explicit --binary path does not exist: ${binaryOverride}`);
@@ -197,7 +209,10 @@ async function resolveOrBuildProductBinary(binaryOverride: string | null): Promi
   const targetDir = process.env.CARGO_TARGET_DIR
     ? resolve(REPO_ROOT, process.env.CARGO_TARGET_DIR)
     : resolve(REPO_ROOT, "target");
-  const candidate = join(targetDir, "debug", EXECUTABLE_NAME);
+  const buildTarget = process.env.CARGO_BUILD_TARGET?.trim();
+  const candidate = buildTarget
+    ? join(targetDir, buildTarget, "debug", EXECUTABLE_NAME)
+    : join(targetDir, "debug", EXECUTABLE_NAME);
   if (await fileExists(candidate)) {
     return candidate;
   }
@@ -208,15 +223,18 @@ async function resolveOrBuildProductBinary(binaryOverride: string | null): Promi
     CARGO_PROFILE_DEV_DEBUG: process.env.CARGO_PROFILE_DEV_DEBUG ?? "line-tables-only",
   };
 
-  // Prefer pinned toolchain via rustup when available, falling back to plain cargo.
-  const probe = await runProcess(["rustup", "which", "--toolchain", "1.96.1", "cargo"], {
-    cwd: REPO_ROOT,
-    env: buildEnv,
-    timeoutMs: 10_000,
-  }).catch(() => ({ exit: 1, stdout: "", stderr: "" }));
+  // Prefer pinned toolchain from rust-toolchain.toml via rustup when available, falling back to plain cargo.
+  const channel = await readRustToolchainChannel();
+  const probe = channel
+    ? await runProcess(["rustup", "which", "--toolchain", channel, "cargo"], {
+        cwd: REPO_ROOT,
+        env: buildEnv,
+        timeoutMs: 10_000,
+      }).catch(() => ({ exit: 1, stdout: "", stderr: "" }))
+    : { exit: 1, stdout: "", stderr: "" };
 
-  const buildCmd = probe.exit === 0
-    ? ["rustup", "run", "1.96.1", "cargo", "build", "--bin", "prism-vesicle", "--locked"]
+  const buildCmd = channel && probe.exit === 0
+    ? ["rustup", "run", channel, "cargo", "build", "--bin", "prism-vesicle", "--locked"]
     : ["cargo", "build", "--bin", "prism-vesicle", "--locked"];
 
   const built = await runProcess(buildCmd, {
@@ -553,9 +571,21 @@ async function scenario3ConfirmedMigrationAndTsRead(ctx: DrillContext): Promise<
     await runRust(ctx, ["session", "migrate", ctx.projectDir, PRIMARY_SESSION_ID, "--confirm"]),
     "confirmed migration",
   );
+  assert.equal(
+    migrated.archivePath,
+    `.vesicle/sessions/archive/${PRIMARY_SESSION_ID}.migrated-2.jsonl`,
+    "Expected retry migration to allocate the .migrated-2 archive slot",
+  );
   assert.equal(migrated.archiveTagDegraded, false);
   assert.equal(migrated.record.metadata.kind, "session-migration");
   assert.equal(migrated.record.metadata.archiveSha256, ctx.baselines.primarySession);
+
+  // Scenario 2's fault-injected archive must remain intact alongside the new archive.
+  assert.equal(
+    await sha256File(join(ctx.projectDir, ".vesicle", "sessions", "archive", `${PRIMARY_SESSION_ID}.jsonl`)),
+    ctx.baselines.primarySession,
+    "Fault-injected archive from Scenario 2 was altered by confirmed retry migration",
+  );
 
   const archiveFullPath = join(ctx.projectDir, migrated.archivePath);
   const archiveBytes = await readFile(archiveFullPath);
@@ -654,12 +684,9 @@ async function scenario4RollbackWithNewRustArtifactPreservation(
     "Live migrated session modified on rollback refusal",
   );
 
-  // 4b: Explicitly export/preserve the new Rust artifact before executing clean rollback.
-  const exportedArtifactPath = join(ctx.sandbox, "exported-rust-artifacts", NEW_RUST_ARTIFACT_REL);
-  await mkdir(dirname(exportedArtifactPath), { recursive: true });
-  await copyFile(newArtifactPath, exportedArtifactPath);
-  await rm(newArtifactPath);
-
+  // 4b: Keep the new Rust artifact IN-PLACE inside projectDir and execute clean rollback
+  // with an absent --protect-path guard, proving rollback restores the TS session JSONL
+  // byte-for-byte without touching the in-place Rust artifact or separate Rust session.
   const rollback = expectJsonOk<RollbackOutput>(
     await runRust(ctx, [
       "session",
@@ -668,7 +695,7 @@ async function scenario4RollbackWithNewRustArtifactPreservation(
       PRIMARY_SESSION_ID,
       committedArchivePath,
       "--protect-path",
-      NEW_RUST_ARTIFACT_REL,
+      "workspace/characters/absent-guard.md",
     ]),
     "clean migration rollback",
   );
@@ -685,14 +712,15 @@ async function scenario4RollbackWithNewRustArtifactPreservation(
   assert.equal(tsRolledBack.messages.length, 1);
   assert.equal(tsRolledBack.messages[0]?.content, "inspect image");
 
-  // New Rust session and exported Rust artifact MUST remain byte-for-byte preserved.
+  // New Rust artifact in-place AND separate new Rust session MUST remain byte-for-byte intact.
+  assert(await fileExists(newArtifactPath), "In-place Rust artifact was deleted during rollback");
+  assert.equal(await sha256File(newArtifactPath), newArtifactSha, "In-place Rust artifact was altered during rollback");
   assert.equal(await sha256File(newRustSessionPath), newRustSessionSha, "Separate new Rust session was altered during rollback");
-  assert.equal(await sha256File(exportedArtifactPath), newArtifactSha, "Exported Rust artifact was altered during rollback");
   const tsNewSession = await loadSessionSnapshot(ctx.projectDir, NEW_RUST_SESSION_ID);
   assert.equal(tsNewSession.messages.length, 2);
 
   await assertPreExistingProjectAssetsUnchanged(ctx, "Scenario 4 (rollback preservation)");
-  console.log("[PASS] Scenario 4: Rollback refuses protected artifact, restores TS session byte-for-byte, and preserves exported Rust artifact + new Rust session");
+  console.log("[PASS] Scenario 4: Rollback refuses protected artifact, restores TS session byte-for-byte, and preserves in-place Rust artifact + new Rust session");
 }
 
 async function scenario5NewerRecordRollbackGuard(ctx: DrillContext): Promise<void> {
@@ -780,7 +808,12 @@ async function main(): Promise<void> {
     console.log("S5 upgrade/rollback preservation drill passed (all 6 scenarios verified, 0 provider requests).");
   } finally {
     loopbackServer.stop(true);
-    await rm(sandbox, { recursive: true, force: true });
+    await rm(sandbox, {
+      recursive: true,
+      force: true,
+      maxRetries: IS_WINDOWS ? 5 : 0,
+      retryDelay: 100,
+    });
   }
 }
 

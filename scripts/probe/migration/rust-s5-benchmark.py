@@ -61,6 +61,14 @@ LARGE_DRAFT_TARGET_BYTES = 200 * 1024
 SYNTHETIC_TURNS = 100
 BENCH_SESSION_ID = "bench-100-turns"
 
+# Compact brand mark rows rendered by both TS <Splash> and Rust render_splash at 80x24.
+SPLASH_MARKERS = (
+    "prism vesicle",
+    ":-====-:",
+    ".+**=----=**+.",
+    "etl",
+)
+
 SHARED_CLI_COMMANDS: list[tuple[str, list[str]]] = [
     ("version", ["--version"]),
     ("doctor", ["doctor"]),
@@ -172,6 +180,21 @@ def process_tree(root_pid: int) -> list[dict[str, object]]:
             break
         selected = expanded
     return [rows[p] for p in sorted(selected) if p in rows]
+
+
+def kill_process_tree(root_pid: int, errors: list[str] | None = None) -> None:
+    """Send SIGKILL to every PID in root_pid's process tree (descendants first)."""
+    rows = process_tree(root_pid)
+    # Kill descendants before ancestors so child processes are not orphaned.
+    for row in reversed(rows):
+        pid = int(row["pid"])
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        except OSError as exc:
+            if errors is not None:
+                errors.append(f"SIGKILL pid {pid}: {exc}")
 
 
 def collect_host_metadata(repo_root: Path) -> dict[str, object]:
@@ -385,6 +408,7 @@ def run_cli_command_once(binary: Path, args: list[str], cwd: Path, env: dict[str
         "wallMs": wall_ms,
         "exitCode": completed.returncode,
         "stdoutBytes": len(completed.stdout),
+        "stdoutText": completed.stdout.decode("utf-8", errors="replace"),
     }
 
 
@@ -394,13 +418,13 @@ def benchmark_cli_command(
     cwd: Path,
     env: dict[str, str],
     warm_runs: int,
-) -> dict[str, object]:
-    cold = run_cli_command_once(binary, args, cwd, env)
+) -> tuple[dict[str, object], str]:
+    first = run_cli_command_once(binary, args, cwd, env)
     warm_raw = [run_cli_command_once(binary, args, cwd, env) for _ in range(warm_runs)]
     warm_ms = [float(sample["wallMs"]) for sample in warm_raw]
-    return {
+    result = {
         "args": args,
-        "coldMs": round(float(cold["wallMs"]), 3),
+        "firstRunMs": round(float(first["wallMs"]), 3),
         "warmRuns": warm_runs,
         "warmSamplesMs": [round(val, 3) for val in warm_ms],
         "warmMedianMs": round(statistics.median(warm_ms), 3),
@@ -408,13 +432,21 @@ def benchmark_cli_command(
         "warmMinMs": round(min(warm_ms), 3),
         "warmMaxMs": round(max(warm_ms), 3),
         "warmMeanMs": round(statistics.mean(warm_ms), 3),
-        "stdoutBytes": int(cold["stdoutBytes"]),
+        "stdoutBytes": int(first["stdoutBytes"]),
     }
+    return result, str(first["stdoutText"])
 
 
-def sample_cli_peak_memory(binary: Path, args: list[str], cwd: Path, env: dict[str, str]) -> dict[str, object]:
+def sample_cli_peak_memory(
+    binary: Path,
+    args: list[str],
+    cwd: Path,
+    env: dict[str, str],
+    timeout_sec: float = 30.0,
+) -> dict[str, object]:
     """Sample peak VmRSS/VmHWM via /proc while running a CLI command once."""
     started = time.monotonic()
+    deadline = started + timeout_sec
     proc = subprocess.Popen(
         [str(binary), *args],
         cwd=str(cwd),
@@ -425,16 +457,35 @@ def sample_cli_peak_memory(binary: Path, args: list[str], cwd: Path, env: dict[s
     peak_rss = 0
     peak_hwm = 0
     samples = 0
-    while proc.poll() is None:
-        rows = process_tree(proc.pid)
-        if rows:
-            rss = sum(int(row["rssKiB"]) for row in rows)
-            hwm = sum(int(row["hwmKiB"]) for row in rows)
-            peak_rss = max(peak_rss, rss)
-            peak_hwm = max(peak_hwm, hwm)
-            samples += 1
-        time.sleep(0.01)
-    stdout_bytes, stderr_bytes = proc.communicate(timeout=15)
+    try:
+        while proc.poll() is None:
+            if time.monotonic() > deadline:
+                kill_process_tree(proc.pid)
+                proc.kill()
+                proc.wait(timeout=5)
+                raise TimeoutError(
+                    f"CLI memory probe timed out after {timeout_sec}s: {binary.name} {' '.join(args)}"
+                )
+            rows = process_tree(proc.pid)
+            if rows:
+                rss = sum(int(row["rssKiB"]) for row in rows)
+                hwm = sum(int(row["hwmKiB"]) for row in rows)
+                peak_rss = max(peak_rss, rss)
+                peak_hwm = max(peak_hwm, hwm)
+                samples += 1
+            time.sleep(0.01)
+        remaining = max(0.5, deadline - time.monotonic())
+        stdout_bytes, stderr_bytes = proc.communicate(timeout=remaining)
+    finally:
+        if proc.poll() is None:
+            kill_process_tree(proc.pid)
+            proc.kill()
+            proc.wait(timeout=5)
+        if proc.stdout is not None:
+            proc.stdout.close()
+        if proc.stderr is not None:
+            proc.stderr.close()
+
     wall_ms = (time.monotonic() - started) * 1000.0
     if proc.returncode != 0:
         raise RuntimeError(
@@ -445,8 +496,8 @@ def sample_cli_peak_memory(binary: Path, args: list[str], cwd: Path, env: dict[s
         "wallMs": round(wall_ms, 3),
         "stdoutBytes": len(stdout_bytes),
         "samples": samples,
-        "maxTreeRssKiB": peak_rss,
-        "maxTreeHwmKiB": peak_hwm,
+        "maxTreeRssKiB": peak_rss if samples > 0 else None,
+        "maxTreeHwmKiB": peak_hwm if samples > 0 else None,
     }
 
 
@@ -458,21 +509,38 @@ class PtyBenchSession:
         self.phase = "startup"
         self.started = time.monotonic()
         self.last_sample = 0.0
+        self.master: int | None = None
+        self.child: subprocess.Popen[bytes] | None = None
+        self._closed = False
+        self._close_result: dict[str, object] | None = None
 
-        self.master, slave = pty.openpty()
-        fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", PTY_ROWS, PTY_COLS, 0, 0))
-        # setsid acquires the controlling PTY without Python preexec_fn (unsafe with threads).
-        self.child = subprocess.Popen(
-            ["setsid", "--ctty", "--wait", str(binary), str(project)],
-            cwd=str(project),
-            stdin=slave,
-            stdout=slave,
-            stderr=slave,
-            env=env,
-        )
-        os.close(slave)
+        master, slave = pty.openpty()
+        self.master = master
+        try:
+            try:
+                fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", PTY_ROWS, PTY_COLS, 0, 0))
+                # Launch bare binary with cwd=project so BOTH TS and Rust run in-process
+                # (passing a positional project arg makes TS spawn a second Bun process).
+                # setsid acquires the controlling PTY without Python preexec_fn (unsafe with threads).
+                self.child = subprocess.Popen(
+                    ["setsid", "--ctty", "--wait", str(binary)],
+                    cwd=str(project),
+                    stdin=slave,
+                    stdout=slave,
+                    stderr=slave,
+                    env=env,
+                )
+            finally:
+                os.close(slave)
+        except BaseException:
+            if self.master is not None:
+                os.close(self.master)
+                self.master = None
+            raise
 
     def tick(self) -> None:
+        if self.master is None or self.child is None:
+            return
         if select.select([self.master], [], [], 0.02)[0]:
             try:
                 chunk = os.read(self.master, 65536)
@@ -496,6 +564,7 @@ class PtyBenchSession:
             self.last_sample = now
 
     def wait_until(self, predicate, timeout: float = 20.0, label: str = "marker") -> float:
+        assert self.child is not None
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             self.tick()
@@ -514,6 +583,7 @@ class PtyBenchSession:
         )
 
     def hold(self, seconds: float) -> None:
+        assert self.child is not None
         deadline = time.monotonic() + seconds
         while time.monotonic() < deadline:
             self.tick()
@@ -525,10 +595,11 @@ class PtyBenchSession:
                 )
 
     def send(self, data: str) -> None:
+        assert self.master is not None
         os.write(self.master, data.encode("utf-8"))
 
     def wait_input_ready(self) -> None:
-        """Confirm the TUI composer accepts live keystrokes before submitting slash commands."""
+        """Confirm the TUI composer accepts live keystrokes before submitting prompts/commands."""
         before = len(self.raw)
         self.send("Z")
         self.wait_until(
@@ -548,8 +619,9 @@ class PtyBenchSession:
         return submit_started, before_submit
 
     def wait_startup_and_ready(self) -> dict[str, float]:
+        assert self.master is not None
         first_frame_ms = self.wait_until(
-            lambda: has_marker(self.raw, "prism vesicle") or has_marker(self.raw, "etl"),
+            lambda: any(has_marker(self.raw, marker) for marker in SPLASH_MARKERS),
             timeout=20.0,
             label="first frame",
         )
@@ -558,41 +630,41 @@ class PtyBenchSession:
             timeout=10.0,
             label="raw-mode terminal setup",
         )
-        if self.runtime_kind == "rust":
+        # Symmetrically dismiss splash on BOTH TS and Rust whenever the main
+        # Chat header ("etl") has not yet appeared.
+        if not has_marker(self.raw, "etl"):
             after_splash = len(self.raw)
             self.send(" ")
             ready_ms = self.wait_until(
-                lambda: has_marker(self.raw, "fixture/fixture-model", since=after_splash)
-                or has_marker(self.raw, "etl", since=after_splash),
+                lambda: has_marker(self.raw, "etl", since=after_splash)
+                or has_marker(self.raw, "fixture/fixture-model", since=after_splash),
                 timeout=10.0,
-                label="Rust main screen after splash dismiss",
+                label=f"{self.runtime_kind} main screen after splash dismiss",
             )
         else:
-            ready_ms = self.wait_until(
-                lambda: has_marker(self.raw, "etl"),
-                timeout=10.0,
-                label="TS main screen ready",
-            )
+            ready_ms = (time.monotonic() - self.started) * 1000.0
         return {
             "firstFrameMs": round(first_frame_ms, 3),
             "readyMs": round(ready_ms, 3),
         }
 
     def close(self) -> dict[str, object]:
+        if self._closed and self._close_result is not None:
+            return self._close_result
+
         self.phase = "exit"
         exit_started = time.monotonic()
         errors: list[str] = []
         forced = False
-        code = self.child.poll()
+        code = self.child.poll() if self.child is not None else None
         try:
-            if code is None:
+            if self.child is not None and code is None and self.master is not None:
                 if self.runtime_kind == "ts":
                     self.send("\x11")  # Ctrl+Q cleanly exits TS TUI
                     deadline = time.monotonic() + 1.0
                     while self.child.poll() is None and time.monotonic() < deadline:
                         self.tick()
                     if self.child.poll() is None:
-                        # Fallback to double Ctrl+C if TS prompt/surface intercepted Ctrl+Q.
                         self.send("\x03")
                         self.hold_exit_wait(0.35)
                         if self.child.poll() is None:
@@ -615,30 +687,36 @@ class PtyBenchSession:
         except BaseException as exc:
             errors.append(f"{type(exc).__name__}: {exc}")
         finally:
-            forced = self.child.poll() is None
-            if forced:
+            if self.child is not None:
+                forced = self.child.poll() is None
+                if forced:
+                    kill_process_tree(self.child.pid, errors)
+                    try:
+                        self.child.kill()
+                    except OSError as exc:
+                        errors.append(str(exc))
                 try:
-                    os.killpg(self.child.pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
+                    code = self.child.wait(timeout=5)
+                except BaseException as exc:
+                    errors.append(f"{type(exc).__name__}: {exc}")
+            if self.master is not None:
+                try:
+                    os.close(self.master)
                 except OSError as exc:
                     errors.append(str(exc))
-                    self.child.kill()
-            try:
-                code = self.child.wait(timeout=5)
-            except BaseException as exc:
-                errors.append(f"{type(exc).__name__}: {exc}")
-            finally:
-                os.close(self.master)
+                self.master = None
 
-        return {
+        self._closed = True
+        self._close_result = {
             "exitCode": code,
             "forcedCleanup": forced,
             "cleanupErrors": errors,
             "exitMs": round((time.monotonic() - exit_started) * 1000.0, 3),
         }
+        return self._close_result
 
     def hold_exit_wait(self, seconds: float) -> None:
+        assert self.child is not None
         deadline = time.monotonic() + seconds
         while self.child.poll() is None and time.monotonic() < deadline:
             self.tick()
@@ -668,9 +746,8 @@ def run_pty_fresh_idle(binary: Path, project: Path, env: dict[str, str], runtime
         session.phase = "idle"
         session.hold(1.5)
         teardown = session.close()
-    except BaseException:
+    finally:
         session.close()
-        raise
 
     if teardown["forcedCleanup"] or teardown["exitCode"] != 0:
         raise RuntimeError(f"{runtime_kind} fresh-idle TUI did not exit cleanly: {teardown}")
@@ -682,6 +759,96 @@ def run_pty_fresh_idle(binary: Path, project: Path, env: dict[str, str], runtime
         "idleMedianTreeRssKiB": mem["phaseMedianTreeRssKiB"],
         "maxTreeRssKiB": mem["maxTreeRssKiB"],
         "maxTreeHwmKiB": mem["maxTreeHwmKiB"],
+        "teardown": teardown,
+        "samples": session.samples,
+    }
+
+
+def run_pty_stream_and_cancel(
+    binary: Path,
+    project: Path,
+    config_dir: Path,
+    runtime_kind: str,
+) -> dict[str, object]:
+    """Measure live SSE streaming and Esc cancellation against a fresh local_provider.Provider."""
+    project.mkdir(parents=True, exist_ok=True)
+    stream_provider = Provider()
+    try:
+        stream_env = build_isolated_env(config_dir, stream_provider.port)
+        session = PtyBenchSession(binary, project, stream_env, runtime_kind)
+        try:
+            startup = session.wait_startup_and_ready()
+            session.wait_input_ready()
+
+            session.phase = "stream"
+            stream_started, before_stream = session.send_command("stream-probe")
+            session.wait_until(
+                lambda: has_marker(session.raw, "STREAM_BEGIN", since=before_stream),
+                timeout=20.0,
+                label="STREAM_BEGIN",
+            )
+            stream_first_ms = (time.monotonic() - stream_started) * 1000.0
+            session.wait_until(
+                lambda: has_marker(session.raw, "STREAM_END", since=before_stream),
+                timeout=20.0,
+                label="STREAM_END",
+            )
+            stream_completed_ms = (time.monotonic() - stream_started) * 1000.0
+            session.hold(0.5)
+
+            session.phase = "cancel"
+            _, before_cancel = session.send_command("cancel-probe")
+            session.wait_until(
+                lambda: has_marker(session.raw, "CANCEL_BEGIN", since=before_cancel),
+                timeout=20.0,
+                label="CANCEL_BEGIN",
+            )
+            cancel_started = time.monotonic()
+            session.send("\x1b")  # Esc cancels active stream
+            session.wait_until(
+                stream_provider.cancel_closed.is_set,
+                timeout=10.0,
+                label="provider SSE disconnect after Esc",
+            )
+            cancel_conn_closed_ms = (time.monotonic() - cancel_started) * 1000.0
+
+            before_ready_input = len(session.raw)
+            session.send("CANCEL_INPUT_READY")
+            session.wait_until(
+                lambda: has_marker(session.raw, "CANCEL_INPUT_READY", since=before_ready_input),
+                timeout=10.0,
+                label="CANCEL_INPUT_READY echo after cancel",
+            )
+            cancel_input_ms = (time.monotonic() - cancel_started) * 1000.0
+            session.send("\x7f" * len("CANCEL_INPUT_READY"))
+            session.hold(0.5)
+            teardown = session.close()
+        finally:
+            session.close()
+    finally:
+        stream_provider.close()
+
+    if stream_provider.errors or len(stream_provider.requests) != 2:
+        raise RuntimeError(
+            f"{runtime_kind} stream/cancel provider contract failed: "
+            f"requests={len(stream_provider.requests)}, errors={stream_provider.errors}"
+        )
+    if teardown["forcedCleanup"] or teardown["exitCode"] != 0:
+        raise RuntimeError(f"{runtime_kind} stream/cancel TUI did not exit cleanly: {teardown}")
+
+    stream_mem = summarize_pty_samples(session.samples, phase_filter="stream")
+    cancel_mem = summarize_pty_samples(session.samples, phase_filter="cancel")
+    return {
+        "startup": startup,
+        "providerRequests": len(stream_provider.requests),
+        "streamFirstObservedMs": round(stream_first_ms, 3),
+        "streamCompletedMs": round(stream_completed_ms, 3),
+        "cancelConnectionClosedMs": round(cancel_conn_closed_ms, 3),
+        "cancelInputObservedMs": round(cancel_input_ms, 3),
+        "streamMedianTreeRssKiB": stream_mem["phaseMedianTreeRssKiB"],
+        "cancelMedianTreeRssKiB": cancel_mem["phaseMedianTreeRssKiB"],
+        "maxTreeRssKiB": stream_mem["maxTreeRssKiB"],
+        "maxTreeHwmKiB": stream_mem["maxTreeHwmKiB"],
         "teardown": teardown,
         "samples": session.samples,
     }
@@ -711,9 +878,8 @@ def run_pty_100_turn_resume(
         session.phase = "post_resume_idle"
         session.hold(1.5)
         teardown = session.close()
-    except BaseException:
+    finally:
         session.close()
-        raise
 
     if teardown["forcedCleanup"] or teardown["exitCode"] != 0:
         raise RuntimeError(f"{runtime_kind} 100-turn resume TUI did not exit cleanly: {teardown}")
@@ -749,9 +915,8 @@ def run_pty_large_workspace(binary: Path, project: Path, env: dict[str, str], ru
         session.phase = "post_load_idle"
         session.hold(1.0)
         teardown = session.close()
-    except BaseException:
+    finally:
         session.close()
-        raise
 
     if teardown["forcedCleanup"] or teardown["exitCode"] != 0:
         raise RuntimeError(f"{runtime_kind} large-workspace TUI did not exit cleanly: {teardown}")
@@ -814,7 +979,7 @@ def build_summary(raw: dict[str, object]) -> dict[str, object]:
         rs_cmd = rs["cli"][key]
         cli_summary[key] = {
             "args": ts_cmd["args"],
-            "coldMs": ratio_and_delta(ts_cmd["coldMs"], rs_cmd["coldMs"]),
+            "firstRunMs": ratio_and_delta(ts_cmd["firstRunMs"], rs_cmd["firstRunMs"]),
             "warmMedianMs": ratio_and_delta(ts_cmd["warmMedianMs"], rs_cmd["warmMedianMs"]),
             "warmP95Ms": ratio_and_delta(ts_cmd["warmP95Ms"], rs_cmd["warmP95Ms"]),
         }
@@ -842,6 +1007,40 @@ def build_summary(raw: dict[str, object]) -> dict[str, object]:
                 ),
                 "maxTreeRssKiB": ratio_and_delta(ts["pty"]["freshIdle"]["maxTreeRssKiB"], rs["pty"]["freshIdle"]["maxTreeRssKiB"]),
                 "maxTreeHwmKiB": ratio_and_delta(ts["pty"]["freshIdle"]["maxTreeHwmKiB"], rs["pty"]["freshIdle"]["maxTreeHwmKiB"]),
+            },
+            "streamAndCancel": {
+                "streamFirstObservedMs": ratio_and_delta(
+                    ts["pty"]["streamAndCancel"]["streamFirstObservedMs"],
+                    rs["pty"]["streamAndCancel"]["streamFirstObservedMs"],
+                ),
+                "streamCompletedMs": ratio_and_delta(
+                    ts["pty"]["streamAndCancel"]["streamCompletedMs"],
+                    rs["pty"]["streamAndCancel"]["streamCompletedMs"],
+                ),
+                "cancelConnectionClosedMs": ratio_and_delta(
+                    ts["pty"]["streamAndCancel"]["cancelConnectionClosedMs"],
+                    rs["pty"]["streamAndCancel"]["cancelConnectionClosedMs"],
+                ),
+                "cancelInputObservedMs": ratio_and_delta(
+                    ts["pty"]["streamAndCancel"]["cancelInputObservedMs"],
+                    rs["pty"]["streamAndCancel"]["cancelInputObservedMs"],
+                ),
+                "streamMedianTreeRssKiB": ratio_and_delta(
+                    ts["pty"]["streamAndCancel"]["streamMedianTreeRssKiB"],
+                    rs["pty"]["streamAndCancel"]["streamMedianTreeRssKiB"],
+                ),
+                "cancelMedianTreeRssKiB": ratio_and_delta(
+                    ts["pty"]["streamAndCancel"]["cancelMedianTreeRssKiB"],
+                    rs["pty"]["streamAndCancel"]["cancelMedianTreeRssKiB"],
+                ),
+                "maxTreeRssKiB": ratio_and_delta(
+                    ts["pty"]["streamAndCancel"]["maxTreeRssKiB"],
+                    rs["pty"]["streamAndCancel"]["maxTreeRssKiB"],
+                ),
+                "maxTreeHwmKiB": ratio_and_delta(
+                    ts["pty"]["streamAndCancel"]["maxTreeHwmKiB"],
+                    rs["pty"]["streamAndCancel"]["maxTreeHwmKiB"],
+                ),
             },
             "resume100Turns": {
                 "turns": SYNTHETIC_TURNS,
@@ -882,7 +1081,7 @@ def build_summary(raw: dict[str, object]) -> dict[str, object]:
             "ts": ts["cliArtifactPreview200k"],
             "rust": rs["cliArtifactPreview200k"],
         },
-        "providerRequests": raw["providerRequests"],
+        "offlineProviderRequests": raw["offlineProviderRequests"],
     }
 
 
@@ -892,6 +1091,7 @@ def render_markdown(summary: dict[str, object]) -> str:
     bundle = summary["sharedBundle"]
     cli = summary["cli"]
     pty_s = summary["pty"]
+    sc = pty_s["streamAndCancel"]
     rs_preview = summary["cliArtifactPreview200k"]["rust"]
 
     lines = [
@@ -910,7 +1110,7 @@ def render_markdown(summary: dict[str, object]) -> str:
         f"| Rust Binary | `{fp['rustVersion']}` (`{fp['rustBinarySha256'][:16]}…`) |",
         f"| Shared Harness Manifest | `{bundle['manifestSha256'][:16]}…` ({bundle['fileCount']} files) |",
         f"| Warm CLI Runs (`--runs`) | `{summary['warmRuns']}` |",
-        f"| External Provider Calls | `{summary['providerRequests']}` (loopback only) |",
+        f"| Offline Scenario Provider Calls | `{summary['offlineProviderRequests']}` (loopback only) |",
         "",
         "## 1. Artifact Footprint",
         "",
@@ -920,9 +1120,9 @@ def render_markdown(summary: dict[str, object]) -> str:
         f"| Standalone binary (gzip) | {fmt_mb(fp['binaryGzipBytes']['ts'])} | {fmt_mb(fp['binaryGzipBytes']['rust'])} | {fmt_ratio(fp['binaryGzipBytes']['rustToTsRatio'])} |",
         f"| Shared bundle (`assets` + `host-assets` + manifest zip) | {fmt_mb(bundle['zipBytes'])} | {fmt_mb(bundle['zipBytes'])} | 1.00x (identical) |",
         "",
-        "## 2. CLI Latency (Cold First Run vs Warm Median / P95)",
+        "## 2. CLI Latency (First Run [process-cold, page cache warm after staging] vs Warm Median / P95)",
         "",
-        "| Command | TS Cold | Rust Cold | Cold Ratio | TS Warm Median | Rust Warm Median | Warm Ratio | TS Warm P95 | Rust Warm P95 |",
+        "| Command | TS First Run (process-cold, page cache warm after staging) | Rust First Run (process-cold, page cache warm after staging) | First-Run Ratio | TS Warm Median | Rust Warm Median | Warm Ratio | TS Warm P95 | Rust Warm P95 |",
         "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
     ]
 
@@ -931,9 +1131,9 @@ def render_markdown(summary: dict[str, object]) -> str:
         cmd_label = "`" + " ".join(item["args"]) + "`"
         lines.append(
             f"| {cmd_label} "
-            f"| {fmt_ms(item['coldMs']['ts'])} "
-            f"| {fmt_ms(item['coldMs']['rust'])} "
-            f"| {fmt_ratio(item['coldMs']['rustToTsRatio'])} "
+            f"| {fmt_ms(item['firstRunMs']['ts'])} "
+            f"| {fmt_ms(item['firstRunMs']['rust'])} "
+            f"| {fmt_ratio(item['firstRunMs']['rustToTsRatio'])} "
             f"| {fmt_ms(item['warmMedianMs']['ts'])} "
             f"| {fmt_ms(item['warmMedianMs']['rust'])} "
             f"| {fmt_ratio(item['warmMedianMs']['rustToTsRatio'])} "
@@ -946,18 +1146,26 @@ def render_markdown(summary: dict[str, object]) -> str:
             "",
             "### 200 KiB Workspace File CLI Preview (`artifact preview workspace/large-draft.md`)",
             "",
-            f"- **TS**: Not exposed as a standalone CLI subcommand in TS (`src/cli/main.ts`); interactive `/artifact` loading is measured head-to-head in Section 3 below.",
-            f"- **Rust**: cold `{fmt_ms(rs_preview['latency']['coldMs'])}`, warm median `{fmt_ms(rs_preview['latency']['warmMedianMs'])}`, warm p95 `{fmt_ms(rs_preview['latency']['warmP95Ms'])}`, sampled peak tree RSS `{fmt_kib(rs_preview['memoryProbe']['maxTreeRssKiB'])}`, peak tree VmHWM `{fmt_kib(rs_preview['memoryProbe']['maxTreeHwmKiB'])}`.",
+            "- **TS**: Not exposed as a standalone CLI subcommand in TS (`src/cli/main.ts`); interactive `/artifact` loading is measured head-to-head in Section 3 below.",
+            f"- **Rust**: first run `{fmt_ms(rs_preview['latency']['firstRunMs'])}`, warm median `{fmt_ms(rs_preview['latency']['warmMedianMs'])}`, warm p95 `{fmt_ms(rs_preview['latency']['warmP95Ms'])}`, sampled peak tree RSS `{fmt_kib(rs_preview['memoryProbe']['maxTreeRssKiB'])}`, peak tree VmHWM `{fmt_kib(rs_preview['memoryProbe']['maxTreeHwmKiB'])}`.",
             "",
             "## 3. Live 80x24 PTY Interactive Resource Profile",
             "",
             "| Scenario & Metric | TS | Rust | Rust / TS |",
             "| --- | ---: | ---: | ---: |",
             f"| Fresh startup: first frame | {fmt_ms(pty_s['freshIdle']['firstFrameMs']['ts'])} | {fmt_ms(pty_s['freshIdle']['firstFrameMs']['rust'])} | {fmt_ratio(pty_s['freshIdle']['firstFrameMs']['rustToTsRatio'])} |",
-            f"| Fresh startup: ready (post-splash for Rust) | {fmt_ms(pty_s['freshIdle']['readyMs']['ts'])} | {fmt_ms(pty_s['freshIdle']['readyMs']['rust'])} | {fmt_ratio(pty_s['freshIdle']['readyMs']['rustToTsRatio'])} |",
+            f"| Fresh startup: ready (main Chat view) | {fmt_ms(pty_s['freshIdle']['readyMs']['ts'])} | {fmt_ms(pty_s['freshIdle']['readyMs']['rust'])} | {fmt_ratio(pty_s['freshIdle']['readyMs']['rustToTsRatio'])} |",
             f"| Fresh startup + 1.5s idle: median tree RSS | {fmt_kib(pty_s['freshIdle']['idleMedianTreeRssKiB']['ts'])} | {fmt_kib(pty_s['freshIdle']['idleMedianTreeRssKiB']['rust'])} | {fmt_ratio(pty_s['freshIdle']['idleMedianTreeRssKiB']['rustToTsRatio'])} |",
             f"| Fresh startup + 1.5s idle: peak tree RSS | {fmt_kib(pty_s['freshIdle']['maxTreeRssKiB']['ts'])} | {fmt_kib(pty_s['freshIdle']['maxTreeRssKiB']['rust'])} | {fmt_ratio(pty_s['freshIdle']['maxTreeRssKiB']['rustToTsRatio'])} |",
             f"| Fresh startup + 1.5s idle: peak tree VmHWM | {fmt_kib(pty_s['freshIdle']['maxTreeHwmKiB']['ts'])} | {fmt_kib(pty_s['freshIdle']['maxTreeHwmKiB']['rust'])} | {fmt_ratio(pty_s['freshIdle']['maxTreeHwmKiB']['rustToTsRatio'])} |",
+            f"| SSE stream (`stream-probe`): first token observed | {fmt_ms(sc['streamFirstObservedMs']['ts'])} | {fmt_ms(sc['streamFirstObservedMs']['rust'])} | {fmt_ratio(sc['streamFirstObservedMs']['rustToTsRatio'])} |",
+            f"| SSE stream (`stream-probe`): completed (80 chunks) | {fmt_ms(sc['streamCompletedMs']['ts'])} | {fmt_ms(sc['streamCompletedMs']['rust'])} | {fmt_ratio(sc['streamCompletedMs']['rustToTsRatio'])} |",
+            f"| SSE cancel (`Esc` on `cancel-probe`): provider disconnect | {fmt_ms(sc['cancelConnectionClosedMs']['ts'])} | {fmt_ms(sc['cancelConnectionClosedMs']['rust'])} | {fmt_ratio(sc['cancelConnectionClosedMs']['rustToTsRatio'])} |",
+            f"| SSE cancel (`Esc` on `cancel-probe`): composer input ready | {fmt_ms(sc['cancelInputObservedMs']['ts'])} | {fmt_ms(sc['cancelInputObservedMs']['rust'])} | {fmt_ratio(sc['cancelInputObservedMs']['rustToTsRatio'])} |",
+            f"| SSE stream/cancel: stream median tree RSS | {fmt_kib(sc['streamMedianTreeRssKiB']['ts'])} | {fmt_kib(sc['streamMedianTreeRssKiB']['rust'])} | {fmt_ratio(sc['streamMedianTreeRssKiB']['rustToTsRatio'])} |",
+            f"| SSE stream/cancel: cancel median tree RSS | {fmt_kib(sc['cancelMedianTreeRssKiB']['ts'])} | {fmt_kib(sc['cancelMedianTreeRssKiB']['rust'])} | {fmt_ratio(sc['cancelMedianTreeRssKiB']['rustToTsRatio'])} |",
+            f"| SSE stream/cancel: peak tree RSS | {fmt_kib(sc['maxTreeRssKiB']['ts'])} | {fmt_kib(sc['maxTreeRssKiB']['rust'])} | {fmt_ratio(sc['maxTreeRssKiB']['rustToTsRatio'])} |",
+            f"| SSE stream/cancel: peak tree VmHWM | {fmt_kib(sc['maxTreeHwmKiB']['ts'])} | {fmt_kib(sc['maxTreeHwmKiB']['rust'])} | {fmt_ratio(sc['maxTreeHwmKiB']['rustToTsRatio'])} |",
             f"| 100-turn (200-msg) resume: observed latency | {fmt_ms(pty_s['resume100Turns']['resumeObservedMs']['ts'])} | {fmt_ms(pty_s['resume100Turns']['resumeObservedMs']['rust'])} | {fmt_ratio(pty_s['resume100Turns']['resumeObservedMs']['rustToTsRatio'])} |",
             f"| 100-turn resume: post-resume median tree RSS | {fmt_kib(pty_s['resume100Turns']['postResumeMedianTreeRssKiB']['ts'])} | {fmt_kib(pty_s['resume100Turns']['postResumeMedianTreeRssKiB']['rust'])} | {fmt_ratio(pty_s['resume100Turns']['postResumeMedianTreeRssKiB']['rustToTsRatio'])} |",
             f"| 100-turn resume: peak tree RSS | {fmt_kib(pty_s['resume100Turns']['maxTreeRssKiB']['ts'])} | {fmt_kib(pty_s['resume100Turns']['maxTreeRssKiB']['rust'])} | {fmt_ratio(pty_s['resume100Turns']['maxTreeRssKiB']['rustToTsRatio'])} |",
@@ -969,8 +1177,10 @@ def render_markdown(summary: dict[str, object]) -> str:
             "",
             "## Methodology & Caveats",
             "",
-            "- Both binaries were staged into identical isolated portable directories containing the exact same bundled `assets/`, `host-assets/`, and `harness-manifest.json`, with `VESICLE_CONFIG_DIR` isolated to a loopback provider (`local_provider.Provider`) and zero external network traffic.",
-            "- Cold CLI numbers reflect the first invocation of the staged binary copy without root-level OS page-cache flushing (`drop_caches`); warm numbers summarize the subsequent `--runs` consecutive invocations using median and linear-interpolated P95.",
+            "- Both binaries were staged into identical isolated portable directories containing the exact same bundled `assets/`, `host-assets/`, and `harness-manifest.json`, with `VESICLE_CONFIG_DIR` isolated to local loopback HTTP servers (`local_provider.Provider`) and zero external network traffic.",
+            "- Both TUI binaries were launched in-process via bare `setsid --ctty --wait <binary>` with `cwd=<project>` so neither runtime incurred an extra wrapper subprocess.",
+            "- First-run CLI timings are process-cold (no binary hash/gzip pre-read runs beforehand), while OS page cache remains warm after staging because root-level `drop_caches` is not performed; warm numbers summarize the subsequent `--runs` consecutive invocations using median and linear-interpolated P95.",
+            "- Streaming and cancellation runs use a dedicated fresh `local_provider.Provider` per runtime (exactly 2 loopback requests: 1 `stream-probe` + 1 `cancel-probe`), while non-streaming CLI and PTY scenarios assert 0 loopback requests.",
             "- Process-tree memory sums `VmRSS` and `VmHWM` from `/proc/<pid>/status` across the full process tree rooted at `setsid` every 50 ms; summing `VmRSS` across child processes can double-count shared pages compared with PSS, and `VmHWM` captures kernel-observed peak resident memory per process.",
             "- PTY frame and command-completion timings are external terminal-stream observations (ANSI-stripped, whitespace-collapsed for Ratatui differential rendering) rather than internal render instrumentation.",
             "- Measurement scope is Linux/WSL POSIX PTY only; native Windows ConPTY startup and resource measurements remain a separate platform lane.",
@@ -996,11 +1206,22 @@ def benchmark_runtime(
     runtime_kind: str,
     staged_binary: Path,
     work_root: Path,
-    env: dict[str, str],
+    offline_env: dict[str, str],
     harness_identity: dict[str, str],
     warm_runs: int,
 ) -> dict[str, object]:
-    version_out = subprocess.check_output([str(staged_binary), "--version"], env=env, text=True, timeout=15).strip()
+    # Run CLI commands BEFORE hashing/gzipping the staged binary so the first run
+    # is not pre-warmed by footprint I/O.
+    cli_project = work_root / f"{runtime_kind}-cli-project"
+    cli_project.mkdir(parents=True, exist_ok=True)
+    cli_results: dict[str, object] = {}
+    version_out = ""
+    for key, cmd_args in SHARED_CLI_COMMANDS:
+        cmd_res, first_stdout = benchmark_cli_command(staged_binary, cmd_args, cli_project, offline_env, warm_runs)
+        cli_results[key] = cmd_res
+        if key == "version":
+            version_out = first_stdout.strip()
+
     footprint = {
         "binaryBytes": staged_binary.stat().st_size,
         "binaryGzipBytes": gzip_size_bytes(staged_binary),
@@ -1008,31 +1229,26 @@ def benchmark_runtime(
         "version": version_out,
     }
 
-    cli_project = work_root / f"{runtime_kind}-cli-project"
-    cli_project.mkdir(parents=True, exist_ok=True)
-    cli_results: dict[str, object] = {}
-    for key, cmd_args in SHARED_CLI_COMMANDS:
-        cli_results[key] = benchmark_cli_command(staged_binary, cmd_args, cli_project, env, warm_runs)
-
     # Large-workspace CLI preview (Rust only; TS exposes /artifact interactively only).
     if runtime_kind == "rust":
         cli_large_project = work_root / "rust-cli-large-project"
         file_meta = seed_large_workspace_file(cli_large_project)
+        preview_latency, _ = benchmark_cli_command(
+            staged_binary,
+            ["artifact", "preview", "workspace/large-draft.md"],
+            cli_large_project,
+            offline_env,
+            warm_runs,
+        )
         cli_artifact_preview: dict[str, object] = {
             "available": True,
             **file_meta,
-            "latency": benchmark_cli_command(
-                staged_binary,
-                ["artifact", "preview", "workspace/large-draft.md"],
-                cli_large_project,
-                env,
-                warm_runs,
-            ),
+            "latency": preview_latency,
             "memoryProbe": sample_cli_peak_memory(
                 staged_binary,
                 ["artifact", "preview", "workspace/large-draft.md"],
                 cli_large_project,
-                env,
+                offline_env,
             ),
         }
     else:
@@ -1041,18 +1257,24 @@ def benchmark_runtime(
             "reason": "TS CLI does not expose a standalone `artifact preview` subcommand; interactive `/artifact` loading is measured in PTY.",
         }
 
-    pty_fresh = run_pty_fresh_idle(staged_binary, work_root / f"{runtime_kind}-pty-fresh", env, runtime_kind)
+    pty_fresh = run_pty_fresh_idle(staged_binary, work_root / f"{runtime_kind}-pty-fresh", offline_env, runtime_kind)
+    pty_stream_cancel = run_pty_stream_and_cancel(
+        staged_binary,
+        work_root / f"{runtime_kind}-pty-stream-cancel",
+        work_root / f"{runtime_kind}-stream-config",
+        runtime_kind,
+    )
     pty_resume = run_pty_100_turn_resume(
         staged_binary,
         work_root / f"{runtime_kind}-pty-resume",
-        env,
+        offline_env,
         runtime_kind,
         harness_identity,
     )
     pty_large = run_pty_large_workspace(
         staged_binary,
         work_root / f"{runtime_kind}-pty-large-ws",
-        env,
+        offline_env,
         runtime_kind,
     )
 
@@ -1062,6 +1284,7 @@ def benchmark_runtime(
         "cliArtifactPreview200k": cli_artifact_preview,
         "pty": {
             "freshIdle": pty_fresh,
+            "streamAndCancel": pty_stream_cancel,
             "resume100Turns": pty_resume,
             "largeWorkspace200k": pty_large,
         },
@@ -1093,24 +1316,25 @@ def main(argv: list[str] | None = None) -> int:
     harness_identity = active_harness_identity(REPO_ROOT)
     host = collect_host_metadata(REPO_ROOT)
 
-    provider = Provider()
+    offline_provider = Provider()
     try:
         with tempfile.TemporaryDirectory(prefix="vesicle-s5-bench-") as tmp:
             work_root = Path(tmp)
-            env = build_isolated_env(work_root / "config", provider.port)
+            offline_env = build_isolated_env(work_root / "offline-config", offline_provider.port)
             ts_staged = stage_portable_bundle(work_root / "ts-release", ts_source, REPO_ROOT)
             rust_staged = stage_portable_bundle(work_root / "rust-release", rust_source, REPO_ROOT)
 
             print("Benchmarking TS release binary...")
-            ts_results = benchmark_runtime("ts", ts_staged, work_root, env, harness_identity, args.runs)
+            ts_results = benchmark_runtime("ts", ts_staged, work_root, offline_env, harness_identity, args.runs)
             print("Benchmarking Rust release binary...")
-            rust_results = benchmark_runtime("rust", rust_staged, work_root, env, harness_identity, args.runs)
+            rust_results = benchmark_runtime("rust", rust_staged, work_root, offline_env, harness_identity, args.runs)
     finally:
-        provider.close()
+        offline_provider.close()
 
-    if provider.errors or len(provider.requests) != 0:
+    if offline_provider.errors or len(offline_provider.requests) != 0:
         raise RuntimeError(
-            f"Unexpected provider traffic during offline benchmark: count={len(provider.requests)}, errors={provider.errors}"
+            f"Unexpected provider traffic during offline benchmark scenarios: "
+            f"count={len(offline_provider.requests)}, errors={offline_provider.errors}"
         )
 
     raw_payload: dict[str, object] = {
@@ -1120,7 +1344,7 @@ def main(argv: list[str] | None = None) -> int:
         "ptyGeometry": {"cols": PTY_COLS, "rows": PTY_ROWS},
         "sampleIntervalMs": int(SAMPLE_INTERVAL_SEC * 1000),
         "sharedBundle": bundle_stats,
-        "providerRequests": len(provider.requests),
+        "offlineProviderRequests": len(offline_provider.requests),
         "runtimes": {
             "ts": ts_results,
             "rust": rust_results,
