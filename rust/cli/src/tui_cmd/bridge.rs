@@ -32,7 +32,7 @@ use vesicle_config::{
     set_project_preference_at, unset_project_preference_at, user_directory,
     write_experimental_quality_settings,
 };
-use vesicle_harness::{AssetStack, Selection, bundled_root};
+use vesicle_harness::{AssetStack, Selection};
 use vesicle_i18n::{Locale, MessageKey, t_for};
 use vesicle_instructions::{
     InstructionEngine, InstructionRoots, generate_project_instructions, resolve_effective_selection,
@@ -2178,16 +2178,10 @@ impl TuiHostBridge for RealHostBridge {
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
-        let bundle_dir = match self.bundle_dir_override.clone() {
-            Some(dir) => dir,
-            None => {
-                if sh.project_root.join("harness-manifest.json").is_file() {
-                    sh.project_root.clone()
-                } else {
-                    bundled_root().map_err(|c| c.to_owned())?
-                }
-            }
-        };
+        let bundle_dir = self
+            .bundle_dir_override
+            .clone()
+            .unwrap_or_else(|| sh.bundle_dir.clone());
         let (provider_id, model_id) = sh
             .load_registry()
             .ok()

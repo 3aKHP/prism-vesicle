@@ -8,7 +8,6 @@ pub mod executor;
 pub mod surface;
 
 use std::{
-    env,
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
@@ -161,10 +160,7 @@ impl HostRuntime {
             Some(dir) => dir,
             None => resolve_bundle_root(&options.project_root)?,
         };
-        let host_assets_dir = env::var_os("VESICLE_HOST_ASSETS_DIR")
-            .filter(|value| !value.is_empty())
-            .map(PathBuf::from)
-            .unwrap_or_else(|| bundle_dir.join("host-assets"));
+        let host_assets_dir = crate::runtime_paths::resolve_host_assets_dir(&bundle_dir);
 
         let selection =
             load_selection(&options.project_root, &options.user_config_dir, &bundle_dir).map_err(
@@ -1201,8 +1197,61 @@ fn effective_permission_options(
 }
 
 fn resolve_bundle_root(project_root: &Path) -> Result<PathBuf, SessionError> {
-    if project_root.join("harness-manifest.json").is_file() {
-        return Ok(project_root.to_path_buf());
+    select_bundle_root(
+        bundled_root(),
+        crate::runtime_paths::has_explicit_bundle_dir(),
+        project_root,
+    )
+}
+
+fn select_bundle_root(
+    bundled: Result<PathBuf, &'static str>,
+    explicit_bundle_env: bool,
+    project_root: &Path,
+) -> Result<PathBuf, SessionError> {
+    match bundled {
+        Ok(root) => Ok(root),
+        Err(code) => {
+            if !explicit_bundle_env && project_root.join("harness-manifest.json").is_file() {
+                return Ok(project_root.to_path_buf());
+            }
+            Err(SessionError::new(
+                code,
+                "Bundled Harness root is unavailable.",
+            ))
+        }
     }
-    bundled_root().map_err(|code| SessionError::new(code, "Bundled Harness root is unavailable."))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::select_bundle_root;
+    use std::fs;
+    use std::path::PathBuf;
+
+    #[test]
+    fn bundled_root_always_takes_precedence_over_untrusted_project_manifest() {
+        let project = tempfile::tempdir().unwrap();
+        fs::write(
+            project.path().join("harness-manifest.json"),
+            "{ untrusted }",
+        )
+        .unwrap();
+        let shipped = PathBuf::from("/shipped/release/bundle");
+
+        // Shipped binary's sibling bundle must never be hijacked by project_root/harness-manifest.json.
+        let resolved = select_bundle_root(Ok(shipped.clone()), false, project.path()).unwrap();
+        assert_eq!(resolved, shipped);
+
+        // Explicit VESICLE_BUNDLE_DIR failing must fail closed even if project_root has a manifest.
+        let err = select_bundle_root(Err("harness.bundle_unavailable"), true, project.path())
+            .unwrap_err();
+        assert_eq!(err.code, "harness.bundle_unavailable");
+
+        // Only when bundled_root() is unavailable AND no explicit override is set (e.g. cargo test deps)
+        // may project_root/harness-manifest.json act as a fallback.
+        let fallback =
+            select_bundle_root(Err("harness.bundle_unavailable"), false, project.path()).unwrap();
+        assert_eq!(fallback, project.path());
+    }
 }

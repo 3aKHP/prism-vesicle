@@ -63,6 +63,16 @@ pub struct Selection {
 }
 
 pub fn bundled_root() -> Result<PathBuf, &'static str> {
+    if let Some(bundle_dir) = env::var_os("VESICLE_BUNDLE_DIR").filter(|value| !value.is_empty()) {
+        let candidate = PathBuf::from(bundle_dir);
+        return candidate
+            .join("harness-manifest.json")
+            .try_exists()
+            .ok()
+            .filter(|&exists| exists)
+            .map(|_| candidate)
+            .ok_or("harness.bundle_unavailable");
+    }
     let executable = env::current_exe().map_err(|_| "harness.bundle_unavailable")?;
     let directory = executable.parent().ok_or("harness.bundle_unavailable")?;
     // The shipped layout is beside the executable. Cargo's development
@@ -80,6 +90,16 @@ pub fn bundled_root() -> Result<PathBuf, &'static str> {
         }
     }
     Err("harness.bundle_unavailable")
+}
+
+/// Resolve the package-owned `host-assets/` directory for a bundle root:
+/// 1. Explicit non-empty `VESICLE_HOST_ASSETS_DIR` environment override.
+/// 2. Sibling `host-assets/` beneath `bundle`.
+pub fn host_assets_dir(bundle: &Path) -> PathBuf {
+    env::var_os("VESICLE_HOST_ASSETS_DIR")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| bundle.join("host-assets"))
 }
 
 pub fn load_selection(

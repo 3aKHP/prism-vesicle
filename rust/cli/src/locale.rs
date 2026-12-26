@@ -106,6 +106,18 @@ pub fn localized_setup_help(locale: Locale) -> String {
     t_for(locale, MessageKey::CliSetupHelp, &[])
 }
 
+pub fn localized_product_help(locale: Locale) -> String {
+    t_for(locale, MessageKey::CliProductHelp, &[])
+}
+
+pub fn localized_product_tui_help(locale: Locale) -> String {
+    t_for(locale, MessageKey::CliProductTuiHelp, &[])
+}
+
+pub fn localized_product_setup_help(locale: Locale) -> String {
+    t_for(locale, MessageKey::CliProductSetupHelp, &[])
+}
+
 pub fn localized_unsupported_args(locale: Locale) -> String {
     t_for(locale, MessageKey::CliUnsupportedArguments, &[])
 }

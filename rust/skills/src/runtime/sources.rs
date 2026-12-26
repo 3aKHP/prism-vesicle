@@ -4,7 +4,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use vesicle_harness::{AssetStack, bundled_root, load_selection};
+use vesicle_harness::{AssetStack, bundled_root, host_assets_dir, load_selection};
 
 use crate::{
     catalog::{BuildCatalogOptions, build_catalog},
@@ -81,7 +81,7 @@ fn resolve_host_skill_roots(options: &ResolveFilesystemSkillsOptions<'_>) -> Vec
     } else if let Some(env_dir) = env::var_os("VESICLE_HOST_ASSETS_DIR").filter(|v| !v.is_empty()) {
         Some(PathBuf::from(env_dir))
     } else {
-        bundled_root().ok().map(|root| root.join("host-assets"))
+        bundled_root().ok().map(|root| host_assets_dir(&root))
     };
     match host_dir {
         Some(dir) => list_child_skill_roots(&dir.join("skills"), SKILL_FILE_NAME),

@@ -21,7 +21,7 @@ use crate::locale::{localized_tty_required, localized_tui_help, localized_unsupp
 
 pub use bridge::{RealHostBridge, RealHostBridgeOptions};
 
-/// Parsed options for `vesicle-rust-dev tui`.
+/// Parsed options for `vesicle-rust-dev tui` and `prism-vesicle`.
 #[derive(Clone, Debug)]
 pub struct TuiLaunchOptions {
     pub project_root: PathBuf,
@@ -29,6 +29,7 @@ pub struct TuiLaunchOptions {
     pub provider: Option<String>,
     pub model: Option<String>,
     pub resume_session_id: Option<String>,
+    pub open_resume_picker: bool,
     pub theme: Option<ThemeMode>,
     pub locale: Locale,
     pub dangerously_skip_permissions: bool,
@@ -42,6 +43,7 @@ impl Default for TuiLaunchOptions {
             provider: None,
             model: None,
             resume_session_id: None,
+            open_resume_picker: false,
             theme: None,
             locale: Locale::En,
             dangerously_skip_permissions: false,
@@ -100,6 +102,7 @@ pub fn run_with_options(opts: TuiLaunchOptions) -> ExitCode {
     let config = TuiAppConfig {
         cli_theme: opts.theme,
         locale: opts.locale,
+        open_resume_picker: opts.open_resume_picker,
         ..TuiAppConfig::default()
     };
 

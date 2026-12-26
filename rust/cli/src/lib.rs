@@ -20,9 +20,11 @@ pub mod locale;
 mod mcp_cmd;
 mod migration;
 mod process;
+mod product_cli;
 mod prompt;
 mod provider_cmd;
 mod quality_cmd;
+pub mod runtime_paths;
 mod scripted_loop;
 mod session;
 mod session_compaction;
@@ -35,7 +37,14 @@ mod tools;
 pub mod tui_cmd;
 mod workbench;
 
+pub use product_cli::run_product_cli;
+pub use runtime_paths::resolve_host_assets_dir;
+
 const VERSION: &str = concat!("vesicle-rust-dev ", env!("CARGO_PKG_VERSION"), "\n");
+
+pub(crate) fn config_dispatch(args: &[OsString]) -> Option<Result<String, ConfigError>> {
+    config(args)
+}
 
 fn config(args: &[OsString]) -> Option<Result<String, ConfigError>> {
     let edit = match args {
@@ -380,14 +389,14 @@ fn run_session(args: &[OsString]) -> ExitCode {
     write_session_result(session::run(args))
 }
 
-fn write_output(output: impl std::fmt::Display) -> ExitCode {
+pub(crate) fn write_output(output: impl std::fmt::Display) -> ExitCode {
     match writeln!(io::stdout().lock(), "{output}") {
         Ok(()) => ExitCode::SUCCESS,
         Err(_) => ExitCode::FAILURE,
     }
 }
 
-fn write_session_result(
+pub(crate) fn write_session_result(
     result: Result<serde_json::Value, vesicle_session::SessionError>,
 ) -> ExitCode {
     match result {
@@ -419,7 +428,7 @@ fn write_session_error(
     ExitCode::FAILURE
 }
 
-fn run_debug_markdown_runtime() -> ExitCode {
+pub(crate) fn run_debug_markdown_runtime() -> ExitCode {
     let diagnostic = vesicle_tui::markdown::markdown_runtime_diagnostic();
     let mut stdout = io::stdout().lock();
     if serde_json::to_writer_pretty(&mut stdout, &diagnostic).is_err()
@@ -432,7 +441,7 @@ fn run_debug_markdown_runtime() -> ExitCode {
     }
 }
 
-fn run_validation() -> ExitCode {
+pub(crate) fn run_validation() -> ExitCode {
     let validation = match validate_configuration() {
         Ok(validation) => validation,
         Err(error) => {

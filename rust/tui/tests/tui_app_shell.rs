@@ -1522,3 +1522,35 @@ fn ctrl_c_copies_selection_or_enforces_3000ms_double_press_exit_and_splash_consu
     );
     assert!(app.should_quit());
 }
+
+#[test]
+fn startup_open_resume_picker_opens_session_picker_from_config() {
+    let dir = TempDir::new().unwrap();
+    let mut bridge = MockBridge::new(dir.path().to_path_buf());
+
+    // Default config keeps the session picker closed on startup.
+    let mut default_app = TuiApp::new(
+        TuiAppConfig::default(),
+        bridge.initial_snapshot().unwrap(),
+        None,
+    );
+    default_app.apply_startup_actions(&mut bridge);
+    assert!(default_app.bottom_surface.session.is_none());
+
+    // `-r` / `--resume` sets `open_resume_picker: true` -> opens session picker on startup.
+    let cfg = TuiAppConfig {
+        open_resume_picker: true,
+        ..TuiAppConfig::default()
+    };
+    let mut resume_app = TuiApp::new(cfg, bridge.initial_snapshot().unwrap(), None);
+    resume_app.apply_startup_actions(&mut bridge);
+    assert!(
+        resume_app.bottom_surface.session.is_some(),
+        "open_resume_picker must open the session picker on startup"
+    );
+    resume_app.handle_event(press(KeyCode::Enter, KeyModifiers::NONE), &mut bridge);
+    assert!(
+        bridge.actions.iter().any(|a| a == "resume:sess-prev"),
+        "Enter on startup session picker must resume the selected session"
+    );
+}

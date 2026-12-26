@@ -17,7 +17,9 @@ use crate::{
 };
 
 pub fn run(args: &[OsString], locale: Locale) -> ExitCode {
-    let mut theme_preference: Option<ThemeMode> = None;
+    let mut dark = false;
+    let mut light = false;
+    let mut dangerously_skip_permissions = false;
 
     for arg in args {
         match arg.to_str() {
@@ -27,14 +29,30 @@ pub fn run(args: &[OsString], locale: Locale) -> ExitCode {
                     .write_all(localized_setup_help(locale).as_bytes());
                 return ExitCode::SUCCESS;
             }
-            Some("--dark") => theme_preference = Some(ThemeMode::Dark),
-            Some("--light") => theme_preference = Some(ThemeMode::Light),
+            Some("--dark") => dark = true,
+            Some("--light") => light = true,
+            Some("--dangerously-skip-permissions") => dangerously_skip_permissions = true,
             _ => {
                 let _ = writeln!(io::stderr(), "{}", localized_unsupported_args(locale));
                 return ExitCode::from(2);
             }
         }
     }
+
+    if dark && light {
+        let _ = writeln!(
+            io::stderr(),
+            "`--dark` and `--light` are mutually exclusive; pick one."
+        );
+        return ExitCode::from(2);
+    }
+    let theme_preference = if dark {
+        Some(ThemeMode::Dark)
+    } else if light {
+        Some(ThemeMode::Light)
+    } else {
+        None
+    };
 
     if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
         let _ = writeln!(io::stderr(), "{}", localized_tty_required(locale));
@@ -77,6 +95,7 @@ pub fn run(args: &[OsString], locale: Locale) -> ExitCode {
             }),
             theme: theme_preference,
             locale: current_locale(),
+            dangerously_skip_permissions,
             ..TuiLaunchOptions::default()
         };
         return run_with_options(launch_opts);

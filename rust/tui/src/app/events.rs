@@ -26,7 +26,7 @@ use crate::{
         PermissionPromptOutcome, QualityDecisionOutcome, QualityJudgeCandidate,
         QualityPickerOutcome, QualityPickerState, QualityRewriteConfirmState,
         QuestionPromptOutcome, RewindPickerOutcome, RewindPickerState, RewindRestoreOption,
-        SessionPickerOutcome, SessionPickerState, ShellPage, SkillPickerOutcome, SkillPickerState,
+        SessionPickerOutcome, ShellPage, SkillPickerOutcome, SkillPickerState,
         TwoStageConfirmOutcome, YoloPromptState, dispatch_bottom_surface_key, is_altgr_printable,
         is_page_switch_key, pending_decision_kind, rewind_restore_options,
     },
@@ -1186,20 +1186,7 @@ impl TuiApp {
                 Err(err) => self.push_system_notice(err, true),
             },
             HostCommandAction::Resume(resume_action) => match resume_action {
-                ResumeAction::OpenPicker => match bridge.list_sessions() {
-                    Ok(sessions) => {
-                        self.cached_sessions = sessions
-                            .iter()
-                            .map(|s| crate::commands::SessionCandidate {
-                                session_id: s.session_id.clone(),
-                                preview: s.title.clone().unwrap_or_else(|| s.preview.clone()),
-                            })
-                            .collect();
-                        self.bottom_surface.session = Some(SessionPickerState::new(sessions));
-                        self.sync_reader();
-                    }
-                    Err(err) => self.push_system_notice(err, true),
-                },
+                ResumeAction::OpenPicker => self.open_resume_picker(bridge),
                 ResumeAction::Target(id) => self.commit_resume_session(&id, bridge),
             },
             HostCommandAction::Quality(q_action) => match q_action {

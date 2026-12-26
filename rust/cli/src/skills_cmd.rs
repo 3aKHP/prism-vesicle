@@ -25,11 +25,11 @@ use vesicle_skills::{
 };
 use vesicle_tools::roots::PROJECT_CONTENT_ROOTS;
 
-const USAGE: &str = "Usage:
-  vesicle-rust-dev skills list
+const DEV_USAGE: &str = "Usage:
+  vesicle-rust-dev skills list [--json]
   vesicle-rust-dev skills validate <skill-directory> [--draft --json [--quiet-success]]
   vesicle-rust-dev skills publish-draft <draft-directory> --target project|installed --json
-  vesicle-rust-dev skills inspect <name>
+  vesicle-rust-dev skills inspect <name> [--json]
   vesicle-rust-dev skills create <name> [--scope user|project] [--force]
   vesicle-rust-dev skills enable <name>
   vesicle-rust-dev skills disable <name>
@@ -39,7 +39,29 @@ const USAGE: &str = "Usage:
   vesicle-rust-dev skills rollback <name>
   vesicle-rust-dev skills uninstall <name>";
 
+const PRODUCT_USAGE: &str = "Usage:
+  vesicle skills list [--json]
+  vesicle skills validate <skill-directory> [--draft --json [--quiet-success]]
+  vesicle skills publish-draft <draft-directory> --target project|installed --json
+  vesicle skills inspect <name> [--json]
+  vesicle skills create <name> [--scope user|project] [--force]
+  vesicle skills enable <name>
+  vesicle skills disable <name>
+  vesicle skills copy-template <skill-name> <resource-path> <dest-path>
+  vesicle skills install <path-or-url> [--ref <ref>] [--path <root>] [--all] [--include-worktree]
+  vesicle skills update <name>
+  vesicle skills rollback <name>
+  vesicle skills uninstall <name>";
+
 pub(super) fn run(args: &[OsString]) -> ExitCode {
+    run_with_usage(args, DEV_USAGE)
+}
+
+pub(super) fn run_for_product(args: &[OsString]) -> ExitCode {
+    run_with_usage(args, PRODUCT_USAGE)
+}
+
+fn run_with_usage(args: &[OsString], usage: &str) -> ExitCode {
     let str_args: Vec<String> = match args
         .iter()
         .map(|arg| arg.to_str().map(str::to_owned))
@@ -53,19 +75,26 @@ pub(super) fn run(args: &[OsString]) -> ExitCode {
     };
 
     let Some((command, rest)) = str_args.split_first() else {
-        eprintln!("{USAGE}");
+        eprintln!("{usage}");
         return ExitCode::FAILURE;
     };
 
     match command.as_str() {
         "-h" | "--help" => {
-            println!("{USAGE}");
+            println!("{usage}");
             ExitCode::SUCCESS
         }
-        "list" if rest.is_empty() => run_list(),
+        "list" if rest.is_empty() => run_list(false),
+        "list" if matches!(rest, [flag] if flag == "--json") => run_list(true),
         "validate" => run_validate(rest),
         "publish-draft" => run_publish_draft(rest),
-        "inspect" if rest.len() == 1 => run_inspect(&rest[0]),
+        "inspect" if rest.len() == 1 && !rest[0].starts_with("--") => run_inspect(&rest[0], false),
+        "inspect" if rest.len() == 2 && rest[1] == "--json" && !rest[0].starts_with("--") => {
+            run_inspect(&rest[0], true)
+        }
+        "inspect" if rest.len() == 2 && rest[0] == "--json" && !rest[1].starts_with("--") => {
+            run_inspect(&rest[1], true)
+        }
         "install" if !rest.is_empty() => run_install(rest),
         "update" if rest.len() == 1 => run_update(&rest[0]),
         "rollback" if rest.len() == 1 => run_rollback(&rest[0]),
@@ -75,10 +104,14 @@ pub(super) fn run(args: &[OsString]) -> ExitCode {
         "disable" if rest.len() == 1 => run_enable_disable(&rest[0], false),
         "copy-template" if rest.len() >= 3 => run_copy_template(rest),
         _ => {
-            eprintln!("{USAGE}");
+            eprintln!("{usage}");
             ExitCode::FAILURE
         }
     }
+}
+
+fn discover_cli_skills(project: &Path, user: &Path) -> vesicle_skills::FilesystemSkillInspection {
+    resolve_filesystem_skills(project, user, &ResolveFilesystemSkillsOptions::default())
 }
 
 fn dirs() -> Result<(std::path::PathBuf, std::path::PathBuf), String> {
@@ -89,7 +122,7 @@ fn dirs() -> Result<(std::path::PathBuf, std::path::PathBuf), String> {
     Ok((project, std::path::PathBuf::from(user)))
 }
 
-fn run_list() -> ExitCode {
+fn run_list(json_mode: bool) -> ExitCode {
     let (project, user) = match dirs() {
         Ok(paths) => paths,
         Err(message) => {
@@ -97,8 +130,7 @@ fn run_list() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let inspection =
-        resolve_filesystem_skills(&project, &user, &ResolveFilesystemSkillsOptions::default());
+    let inspection = discover_cli_skills(&project, &user);
     let result = inspection.result;
     let shadowed = result
         .diagnostics
@@ -111,6 +143,66 @@ fn run_list() -> ExitCode {
         Err(error) => (Vec::new(), format!(" (installed unavailable: {error})")),
     };
 
+    let user_disabled = read_disabled_names(&user_disabled_path(&user)).unwrap_or_default();
+    let project_disabled =
+        read_disabled_names(&project_disabled_path(&project)).unwrap_or_default();
+
+    if json_mode {
+        let skills_json: Vec<Value> = result
+            .skills
+            .iter()
+            .map(|skill| {
+                let description = skill
+                    .parsed
+                    .ok()
+                    .map(|parsed| parsed.metadata.description.as_str())
+                    .unwrap_or("");
+                let disabled = match skill.scope {
+                    SkillScope::User | SkillScope::Host => user_disabled.contains(&skill.name),
+                    SkillScope::Project => project_disabled.contains(&skill.name),
+                    _ => false,
+                };
+                json!({
+                    "name": skill.name,
+                    "scope": skill.scope.to_string(),
+                    "path": skill.root_directory.display().to_string(),
+                    "description": description,
+                    "disabled": disabled,
+                })
+            })
+            .collect();
+        let invalid_json: Vec<Value> = result
+            .invalid
+            .iter()
+            .map(|skill| {
+                json!({
+                    "name": skill.name,
+                    "scope": skill.scope.to_string(),
+                    "path": skill.root_directory.display().to_string(),
+                    "message": skill.parsed.diagnostics().first().map(|d| d.message.as_str()).unwrap_or("invalid"),
+                })
+            })
+            .collect();
+        let installed_json: Vec<Value> = installed
+            .iter()
+            .map(|skill| {
+                json!({
+                    "name": skill.name,
+                    "version": skill.version,
+                    "enabled": skill.enabled,
+                    "sourceKind": skill.source_kind,
+                })
+            })
+            .collect();
+        print_json(&json!({
+            "skills": skills_json,
+            "invalid": invalid_json,
+            "shadowed": shadowed,
+            "installed": installed_json,
+        }));
+        return ExitCode::SUCCESS;
+    }
+
     println!("Prism Vesicle Skills");
     if result.skills.is_empty()
         && result.invalid.is_empty()
@@ -120,10 +212,6 @@ fn run_list() -> ExitCode {
         println!("No skills discovered or installed.");
         return ExitCode::SUCCESS;
     }
-
-    let user_disabled = read_disabled_names(&user_disabled_path(&user)).unwrap_or_default();
-    let project_disabled =
-        read_disabled_names(&project_disabled_path(&project)).unwrap_or_default();
 
     for skill in &result.skills {
         let description = skill
@@ -183,7 +271,7 @@ fn run_list() -> ExitCode {
     ExitCode::SUCCESS
 }
 
-fn run_inspect(name: &str) -> ExitCode {
+fn run_inspect(name: &str, json_mode: bool) -> ExitCode {
     let (project, user) = match dirs() {
         Ok(paths) => paths,
         Err(message) => {
@@ -191,8 +279,7 @@ fn run_inspect(name: &str) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let inspection =
-        resolve_filesystem_skills(&project, &user, &ResolveFilesystemSkillsOptions::default());
+    let inspection = discover_cli_skills(&project, &user);
     let skill = inspection
         .result
         .skills
@@ -200,8 +287,44 @@ fn run_inspect(name: &str) -> ExitCode {
         .chain(inspection.result.invalid.iter())
         .find(|entry| entry.name == name);
     if let Some(skill) = skill {
+        if json_mode {
+            if let Some(parsed) = skill.parsed.ok() {
+                let resources: Vec<Value> = parsed
+                    .resources
+                    .iter()
+                    .map(|resource| {
+                        json!({
+                            "path": resource.path,
+                            "kind": resource.kind.to_string(),
+                            "bytes": resource.bytes,
+                        })
+                    })
+                    .collect();
+                print_json(&json!({
+                    "name": skill.name,
+                    "scope": skill.scope.to_string(),
+                    "path": skill.root_directory.display().to_string(),
+                    "description": parsed.metadata.description,
+                    "resources": resources,
+                    "valid": true,
+                }));
+                return ExitCode::SUCCESS;
+            }
+            print_json(&json!({
+                "name": skill.name,
+                "scope": skill.scope.to_string(),
+                "path": skill.root_directory.display().to_string(),
+                "valid": false,
+                "diagnostics": skill.parsed.diagnostics().iter().map(|d| json!({
+                    "kind": d.kind.to_string(),
+                    "message": d.message,
+                })).collect::<Vec<_>>(),
+            }));
+            return ExitCode::FAILURE;
+        }
         println!("Name: {}", skill.name);
         println!("Scope: {}", skill.scope);
+        println!("Path: {}", skill.root_directory.display());
         if let Some(parsed) = skill.parsed.ok() {
             println!("Description: {}", parsed.metadata.description);
             print_extra_metadata(&parsed.metadata);
@@ -226,7 +349,7 @@ fn run_inspect(name: &str) -> ExitCode {
     match read_active_index(&user) {
         Ok(index) => {
             if let Some(entry) = index.entries.iter().find(|item| item.name == name) {
-                return print_installed_inspection(&user, &entry.name, &entry.version);
+                return print_installed_inspection(&user, &entry.name, &entry.version, json_mode);
             }
         }
         Err(error) => {
@@ -560,8 +683,7 @@ fn run_enable_disable(name: &str, enabled: bool) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let inspection =
-        resolve_filesystem_skills(&project, &user, &ResolveFilesystemSkillsOptions::default());
+    let inspection = discover_cli_skills(&project, &user);
     let discovered = inspection
         .result
         .skills
@@ -849,7 +971,7 @@ fn list_installed_skills(user: &Path) -> Result<Vec<InstalledSkillView>, String>
     Ok(views)
 }
 
-fn print_installed_inspection(user: &Path, name: &str, version: &str) -> ExitCode {
+fn print_installed_inspection(user: &Path, name: &str, version: &str, json_mode: bool) -> ExitCode {
     let provenance = match read_provenance(user, name, version) {
         Ok(Some(provenance)) => provenance,
         _ => {
@@ -857,6 +979,22 @@ fn print_installed_inspection(user: &Path, name: &str, version: &str) -> ExitCod
             return ExitCode::FAILURE;
         }
     };
+    if json_mode {
+        print_json(&json!({
+            "name": provenance.name,
+            "scope": "installed",
+            "version": provenance.version,
+            "source": provenance.source_kind.as_str(),
+            "sourceIdentity": provenance.source_identity,
+            "requestedRef": provenance.requested_ref,
+            "resolvedCommit": provenance.resolved_commit,
+            "dirtySource": provenance.dirty_source,
+            "skillRoot": provenance.skill_root,
+            "bundleSha256": provenance.bundle_sha256,
+            "files": provenance.file_inventory.len(),
+        }));
+        return ExitCode::SUCCESS;
+    }
     println!("Name: {}", provenance.name);
     println!("Scope: installed");
     println!("Version: {}", provenance.version);
@@ -880,8 +1018,7 @@ fn print_installed_inspection(user: &Path, name: &str, version: &str) -> ExitCod
 }
 
 fn resolve_skill_by_name(project: &Path, user: &Path, name: &str) -> Option<LoadedSkill> {
-    let inspection =
-        resolve_filesystem_skills(project, user, &ResolveFilesystemSkillsOptions::default());
+    let inspection = discover_cli_skills(project, user);
     if let Some(discovered) = inspection
         .result
         .skills

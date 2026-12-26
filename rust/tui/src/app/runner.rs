@@ -269,6 +269,7 @@ pub fn run_tui_app(mut config: TuiAppConfig, bridge: &mut dyn TuiHostBridge) -> 
         snapshot,
         Some(DynTitleWriter::new(CrosstermTitleWriter)),
     );
+    app.apply_startup_actions(bridge);
 
     let mut last_tick = Instant::now();
     let result = (|| -> io::Result<()> {

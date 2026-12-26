@@ -83,7 +83,7 @@ impl<'a> AssetStack<'a> {
             selection,
             project,
             configuration,
-            host: bundle.join("host-assets"),
+            host: crate::host_assets_dir(bundle),
         }
     }
 

@@ -242,11 +242,17 @@ fn external_assets(
     if inventory.manifest().external_host_assets.is_empty() {
         return Ok(assets);
     }
-    let host = match layout {
-        Layout::Bundled => root.to_owned(),
-        Layout::Managed => bundled_root()?,
-    }
-    .join("host-assets");
+    let host = if let Some(dir) =
+        std::env::var_os("VESICLE_HOST_ASSETS_DIR").filter(|value| !value.is_empty())
+    {
+        std::path::PathBuf::from(dir)
+    } else {
+        let base = match layout {
+            Layout::Bundled => root.to_owned(),
+            Layout::Managed => bundled_root()?,
+        };
+        crate::host_assets_dir(&base)
+    };
     let mut remaining = super::INVENTORY_LIMIT;
     for name in &inventory.manifest().external_host_assets {
         let relative = normalize(name, false)?;

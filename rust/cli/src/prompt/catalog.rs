@@ -1,6 +1,5 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
-    env,
     fmt::Write,
     fs,
     path::Path,
@@ -106,8 +105,7 @@ pub(crate) fn resolve(
     if engine == "stage" {
         return Catalog::default();
     }
-    let host = env::var_os("VESICLE_HOST_ASSETS_DIR")
-        .map_or_else(|| bundle.join("host-assets"), std::path::PathBuf::from);
+    let host = crate::runtime_paths::resolve_host_assets_dir(bundle);
     let mut entries = BTreeMap::new();
     let mut discovered = BTreeSet::new();
     let mut diagnostics = 0;

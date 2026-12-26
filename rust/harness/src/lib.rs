@@ -6,8 +6,8 @@ mod profile;
 mod quality;
 
 pub use lifecycle::{
-    PackIdentity, Selection, activate_pack, bundled_root, install_pack, load_selection,
-    rollback_pack,
+    PackIdentity, Selection, activate_pack, bundled_root, host_assets_dir, install_pack,
+    load_selection, rollback_pack,
 };
 pub use overlays::{Asset, AssetMetadata, AssetSource, AssetStack, LayerStatus};
 pub use profile::{AgentProfile, EngineProfile, VerifiedPack, parse_engine_profile, verify_pack};
