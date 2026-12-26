@@ -38,6 +38,7 @@ vesicle-skills = { path = "../skills" }
 vesicle-subagents = { path = "../subagents" }
 vesicle-quality = { path = "../quality" }
 vesicle-stage = { path = "../stage" }
+vesicle-tui = { path = "../tui" }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "io-util", "sync"] }

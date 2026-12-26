@@ -184,52 +184,77 @@ fn shell_available(interpreter: &str) -> bool {
     }
 }
 
-pub(super) fn settings(source: &str) -> Result<String, ConfigError> {
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UserSettings {
+    pub editor: Option<String>,
+    pub session_title: String,
+    pub language: Option<String>,
+}
+
+impl Default for UserSettings {
+    fn default() -> Self {
+        Self {
+            editor: None,
+            session_title: "auto".into(),
+            language: None,
+        }
+    }
+}
+
+pub fn user_settings() -> Result<UserSettings, ConfigError> {
+    use crate::ConfigView::Settings;
+    match Settings.read_at(Path::new(&Settings.path()?))? {
+        Some(source) => read_user_settings(&source),
+        None => Ok(UserSettings::default()),
+    }
+}
+
+pub fn read_user_settings(source: &str) -> Result<UserSettings, ConfigError> {
     let fields = read_fields(source, false, false)?;
     version(&fields, &["1"], true)?;
     let title = get(&fields, "sessionTitle").unwrap_or("auto");
     if !matches!(title, "auto" | "off") {
         return Err("config.invalid_session_title".into());
     }
-    let prefix = get(&fields, "editor")
+    let editor = get(&fields, "editor")
         .filter(|value| !value.is_empty())
-        .map_or_else(String::new, |editor| format!("editor={editor}, "));
-    Ok(format!("{prefix}sessionTitle={title}"))
+        .map(str::to_owned);
+    let language = match get(&fields, "language").filter(|value| !value.is_empty()) {
+        None => None,
+        Some(value @ ("en" | "zh-CN")) => Some(value.to_owned()),
+        Some(_) => return Err("config.invalid_language".into()),
+    };
+    Ok(UserSettings {
+        editor,
+        session_title: title.into(),
+        language,
+    })
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) fn settings(source: &str) -> Result<String, ConfigError> {
+    let parsed = read_user_settings(source)?;
+    let prefix = parsed
+        .editor
+        .as_deref()
+        .map_or_else(String::new, |editor| format!("editor={editor}, "));
+    let suffix = parsed
+        .language
+        .as_deref()
+        .map_or_else(String::new, |language| format!(", language={language}"));
+    Ok(format!(
+        "{prefix}sessionTitle={}{suffix}",
+        parsed.session_title
+    ))
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ProjectPreferences {
+    pub theme: Option<String>,
     pub mcp_output_persistence: bool,
     pub mcp_output_auto_truncate: bool,
 }
 
-pub fn project_preferences_at(project_root: &Path) -> Result<ProjectPreferences, ConfigError> {
-    let Some(source) = crate::project_preferences::read_preferences_in(project_root)? else {
-        return Ok(ProjectPreferences::default());
-    };
-    let fields = read_fields(&source, true, true)?;
-    known(
-        &fields,
-        &[
-            "version",
-            "theme",
-            "mcpOutputPersistence",
-            "mcpOutputAutoTruncate",
-        ],
-    )?;
-    version(&fields, &["1"], false)?;
-    let parse_bool = |key: &str| match get(&fields, key) {
-        None | Some("false") => Ok(false),
-        Some("true") => Ok(true),
-        _ => Err(ConfigError::from("config.invalid_preference_boolean")),
-    };
-    Ok(ProjectPreferences {
-        mcp_output_persistence: parse_bool("mcpOutputPersistence")?,
-        mcp_output_auto_truncate: parse_bool("mcpOutputAutoTruncate")?,
-    })
-}
-
-pub(super) fn preferences(source: &str) -> Result<String, ConfigError> {
+pub fn read_project_preferences(source: &str) -> Result<ProjectPreferences, ConfigError> {
     let fields = read_fields(source, true, true)?;
     known(
         &fields,
@@ -241,19 +266,41 @@ pub(super) fn preferences(source: &str) -> Result<String, ConfigError> {
         ],
     )?;
     version(&fields, &["1"], false)?;
+    let theme = match get(&fields, "theme") {
+        None => None,
+        Some(value @ ("dark" | "light" | "default" | "auto")) => Some(value.to_owned()),
+        Some(_) => return Err("config.invalid_theme".into()),
+    };
+    let parse_bool = |key: &str| match get(&fields, key) {
+        None | Some("false") => Ok(false),
+        Some("true") => Ok(true),
+        _ => Err(ConfigError::from("config.invalid_preference_boolean")),
+    };
+    Ok(ProjectPreferences {
+        theme,
+        mcp_output_persistence: parse_bool("mcpOutputPersistence")?,
+        mcp_output_auto_truncate: parse_bool("mcpOutputAutoTruncate")?,
+    })
+}
+
+pub fn project_preferences_at(project_root: &Path) -> Result<ProjectPreferences, ConfigError> {
+    let Some(source) = crate::project_preferences::read_preferences_in(project_root)? else {
+        return Ok(ProjectPreferences::default());
+    };
+    read_project_preferences(&source)
+}
+
+pub(super) fn preferences(source: &str) -> Result<String, ConfigError> {
+    let parsed = read_project_preferences(source)?;
     let mut summary = Vec::new();
-    if let Some(theme) = get(&fields, "theme") {
-        if !matches!(theme, "dark" | "light" | "default" | "auto") {
-            return Err("config.invalid_theme".into());
-        }
+    if let Some(theme) = parsed.theme {
         summary.push(format!("theme={theme}"));
     }
-    for key in ["mcpOutputPersistence", "mcpOutputAutoTruncate"] {
-        match get(&fields, key) {
-            None | Some("false") => {}
-            Some("true") => summary.push(format!("{key}=true")),
-            _ => return Err("config.invalid_preference_boolean".into()),
-        }
+    if parsed.mcp_output_persistence {
+        summary.push("mcpOutputPersistence=true".into());
+    }
+    if parsed.mcp_output_auto_truncate {
+        summary.push("mcpOutputAutoTruncate=true".into());
     }
     if summary.is_empty() {
         Ok("not configured".into())
@@ -343,4 +390,74 @@ pub(super) fn strip_after_space(line: &str) -> &str {
         previous_space = config_space(ch);
     }
     line
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn user_settings_parses_optional_language_and_keeps_summary_compatible() {
+        let legacy = "version: 1\neditor: code --wait\nsessionTitle: off\n";
+        let parsed = read_user_settings(legacy).expect("legacy settings valid");
+        assert_eq!(
+            parsed,
+            UserSettings {
+                editor: Some("code --wait".into()),
+                session_title: "off".into(),
+                language: None,
+            }
+        );
+        assert_eq!(
+            settings(legacy).unwrap(),
+            "editor=code --wait, sessionTitle=off"
+        );
+
+        let localized = "version: 1\nsessionTitle: auto\nlanguage: zh-CN\n";
+        let parsed = read_user_settings(localized).expect("localized settings valid");
+        assert_eq!(parsed.language.as_deref(), Some("zh-CN"));
+        assert_eq!(
+            settings(localized).unwrap(),
+            "sessionTitle=auto, language=zh-CN"
+        );
+
+        let err = read_user_settings("version: 1\nlanguage: fr-FR\n").unwrap_err();
+        assert_eq!(err.code, "config.invalid_language");
+    }
+
+    #[test]
+    fn project_preferences_reads_and_validates_theme() {
+        let dir = tempfile::TempDir::new().unwrap();
+        assert_eq!(
+            project_preferences_at(dir.path()).unwrap(),
+            ProjectPreferences::default()
+        );
+
+        let vesicle_dir = dir.path().join(".vesicle");
+        fs::create_dir_all(&vesicle_dir).unwrap();
+        fs::write(
+            vesicle_dir.join("preferences.yaml"),
+            "version: 1\ntheme: auto\nmcpOutputPersistence: true\n",
+        )
+        .unwrap();
+        assert_eq!(
+            project_preferences_at(dir.path()).unwrap(),
+            ProjectPreferences {
+                theme: Some("auto".into()),
+                mcp_output_persistence: true,
+                mcp_output_auto_truncate: false,
+            }
+        );
+
+        fs::write(
+            vesicle_dir.join("preferences.yaml"),
+            "version: 1\ntheme: neon\n",
+        )
+        .unwrap();
+        assert_eq!(
+            project_preferences_at(dir.path()).unwrap_err().code,
+            "config.invalid_theme"
+        );
+    }
 }

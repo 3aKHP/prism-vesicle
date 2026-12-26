@@ -172,7 +172,7 @@ fn set_view(file: &str, key: &str) -> Result<ConfigView, ConfigError> {
             "theme" | "mcpOutputPersistence" | "mcpOutputAutoTruncate"
         ),
         ConfigView::Quality => key == "mode",
-        ConfigView::Settings => matches!(key, "editor" | "sessionTitle"),
+        ConfigView::Settings => matches!(key, "editor" | "sessionTitle" | "language"),
         ConfigView::Providers => {
             matches!(key, "default.provider" | "default.model") || key.starts_with("providers.")
         }
@@ -214,6 +214,7 @@ fn valid_input(view: ConfigView, key: &str, value: &str) -> bool {
         }
         (ConfigView::Quality, "mode") => matches!(value, "off" | "observe" | "rewrite"),
         (ConfigView::Settings, "sessionTitle") => matches!(value, "auto" | "off"),
+        (ConfigView::Settings, "language") => matches!(value, "en" | "zh-CN"),
         _ => true,
     }
 }

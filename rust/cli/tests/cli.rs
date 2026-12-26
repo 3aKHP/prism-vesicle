@@ -372,3 +372,80 @@ fn agents_subcommand_lists_profiles_and_runs_offline_script() {
         "scripted cli answer"
     );
 }
+
+#[test]
+fn debug_markdown_runtime_reports_ratatui_pulldown_cmark_self_checks() {
+    let output = Command::new(env!("CARGO_BIN_EXE_vesicle-rust-dev"))
+        .args(["debug", "markdown-runtime"])
+        .output()
+        .expect("run debug markdown-runtime");
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(output.stderr.is_empty());
+    let parsed: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(parsed["ok"], true);
+    assert_eq!(parsed["engine"], "ratatui-pulldown-cmark");
+    assert_eq!(parsed["strictDoubleTilde"], true);
+    assert_eq!(parsed["escape"]["ok"], true);
+    assert_eq!(parsed["subscript"]["ok"], true);
+    assert_eq!(parsed["rendering"]["ok"], true);
+}
+
+#[test]
+fn config_set_and_unset_settings_language_preserves_comments_and_validates() {
+    use std::fs;
+
+    let config_home = tempfile::TempDir::new().unwrap();
+    let app_dir = config_home.path().join("prism-vesicle");
+    fs::create_dir_all(&app_dir).unwrap();
+    let settings_path = app_dir.join("settings.yaml");
+    fs::write(
+        &settings_path,
+        "# user settings note\nversion: 1\nsessionTitle: auto\n",
+    )
+    .unwrap();
+
+    let run_isolated = |args: &[&str]| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_vesicle-rust-dev"));
+        for key in [
+            "VESICLE_CONFIG_DIR",
+            "VESICLE_HOST_CONFIG_DIR",
+            "APPDATA",
+            "XDG_CONFIG_HOME",
+        ] {
+            cmd.env_remove(key);
+        }
+        cmd.args(args)
+            .env("VESICLE_CONFIG_DIR", &app_dir)
+            .env("APPDATA", config_home.path())
+            .env("XDG_CONFIG_HOME", config_home.path())
+            .output()
+            .expect("run config settings mutation")
+    };
+
+    let set_ok = run_isolated(&["config", "set", "settings", "language", "zh-CN"]);
+    assert!(
+        set_ok.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&set_ok.stderr)
+    );
+    let content = fs::read_to_string(&settings_path).unwrap();
+    assert!(content.contains("# user settings note"));
+    assert!(content.contains("language: zh-CN"));
+
+    let invalid = run_isolated(&["config", "set", "settings", "language", "fr-FR"]);
+    assert!(!invalid.status.success());
+
+    let unset_ok = run_isolated(&["config", "unset", "settings", "language"]);
+    assert!(
+        unset_ok.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&unset_ok.stderr)
+    );
+    let after_unset = fs::read_to_string(&settings_path).unwrap();
+    assert!(after_unset.contains("# user settings note"));
+    assert!(!after_unset.contains("language:"));
+}
