@@ -2739,8 +2739,16 @@ dependencies = [
  "tempfile",
  "unicode-segmentation",
  "unicode-width",
+ "vesicle-agent-loop",
  "vesicle-attachments",
+ "vesicle-compact",
+ "vesicle-config",
  "vesicle-i18n",
+ "vesicle-permissions",
+ "vesicle-providers",
+ "vesicle-session",
+ "vesicle-stage",
+ "vesicle-tools",
 ]
 
 [[package]]
