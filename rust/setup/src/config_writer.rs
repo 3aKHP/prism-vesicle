@@ -1162,6 +1162,8 @@ fn create_temp_file(
 }
 
 fn write_new_file(path: &Path, content: &str, secret: bool) -> io::Result<()> {
+    #[cfg(not(unix))]
+    let _ = secret;
     let mut options = OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
