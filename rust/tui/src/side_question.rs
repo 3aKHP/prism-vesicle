@@ -4,7 +4,8 @@
 
 use std::{
     collections::{HashMap, HashSet},
-    fmt, fs,
+    fmt,
+    io::Read,
     path::Path,
 };
 
@@ -22,9 +23,10 @@ use vesicle_agent_loop::provider::{
 };
 use vesicle_compact::GenerationDefaults;
 use vesicle_providers::{CancelToken, ProviderRequest, ReasoningTier, RetryObserver};
+use vesicle_tools::guarded_fs::{Directory, Kind};
 
 use crate::{
-    format::{truncate_line, wrap_display_lines},
+    format::{display_width, truncate_line, wrap_display_lines},
     markdown::render_markdown,
     theme::ThemePalette,
 };
@@ -46,15 +48,23 @@ const NOT_STARTED_MESSAGE: &str = "Side questions are available after the sessio
 const USAGE_HINT: &str = "Usage: /btw <question>";
 const OVERLAY_FOOTER_HINT: &str = "Esc close · ↑/↓ scroll · ←/→ exchanges · c copy · x clear";
 
-/// Load the bundled/project side-question system prompt when available, falling
+const MAX_SIDE_PROMPT_BYTES: u64 = 64 * 1024;
+
+/// Load the bundled/project side-question system prompt through guarded
+/// no-follow directory traversal (rejecting symlinks/reparse points), falling
 /// back to `DEFAULT_SIDE_QUESTION_SYSTEM_PROMPT`.
 pub fn load_side_question_prompt(root_dir: &Path) -> String {
-    for rel in [
-        "assets/prompts/shared/side-question.md",
-        "host-assets/prompts/shared/side-question.md",
+    let Ok(project) = root_dir.canonicalize() else {
+        return DEFAULT_SIDE_QUESTION_SYSTEM_PROMPT.to_owned();
+    };
+    let Ok(root) = Directory::open(&project) else {
+        return DEFAULT_SIDE_QUESTION_SYSTEM_PROMPT.to_owned();
+    };
+    for segments in [
+        &["assets", "prompts", "shared", "side-question.md"][..],
+        &["host-assets", "prompts", "shared", "side-question.md"][..],
     ] {
-        let candidate = root_dir.join(rel);
-        if let Ok(text) = fs::read_to_string(candidate) {
+        if let Some(text) = read_guarded_text(&root, segments) {
             let trimmed = text.trim();
             if !trimmed.is_empty() {
                 return trimmed.to_owned();
@@ -62,6 +72,28 @@ pub fn load_side_question_prompt(root_dir: &Path) -> String {
         }
     }
     DEFAULT_SIDE_QUESTION_SYSTEM_PROMPT.to_owned()
+}
+
+fn read_guarded_text(root: &Directory, segments: &[&str]) -> Option<String> {
+    let (file_name, dirs) = segments.split_last()?;
+    let mut current = root.clone();
+    for &dir_name in dirs {
+        let info = current.info(dir_name).ok()??;
+        if info.kind != Kind::Directory {
+            return None;
+        }
+        current = current.child(dir_name).ok()?;
+    }
+    let file_info = current.info(file_name).ok()??;
+    if file_info.kind != Kind::File || file_info.bytes() > MAX_SIDE_PROMPT_BYTES {
+        return None;
+    }
+    let file = current.read_regular(file_name).ok()?;
+    let mut text = String::new();
+    file.take(MAX_SIDE_PROMPT_BYTES)
+        .read_to_string(&mut text)
+        .ok()?;
+    Some(text)
 }
 
 /// Immutable snapshot captured before a main provider request.
@@ -546,6 +578,7 @@ pub struct SideQuestionOverlayState {
     pub session_id: String,
     pub exchange_index: usize,
     pub scroll_offset: usize,
+    pub max_scroll: usize,
 }
 
 /// Result of invoking `/btw [question]`.
@@ -586,7 +619,10 @@ pub struct SideQuestionController {
     snapshots: HashMap<String, FrozenSideContext>,
     ready_sessions: HashSet<String>,
     overlay: Option<SideQuestionOverlayState>,
-    active_cancel: Option<CancelToken>,
+    /// Keyed active request `(session_id, exchange_id, cancel_token)` so a
+    /// stale completion/failure from an earlier exchange can never clobber a
+    /// newer live request's token.
+    active_request: Option<(String, String, CancelToken)>,
     next_seq: u64,
 }
 
@@ -646,6 +682,7 @@ impl SideQuestionController {
                     session_id: sid.to_owned(),
                     exchange_index: index,
                     scroll_offset: 0,
+                    max_scroll: 0,
                 });
                 return SideQuestionOpenOutcome::ReopenedLatest { exchange_id: id };
             }
@@ -656,13 +693,14 @@ impl SideQuestionController {
         }
 
         // Only one side request may be active at a time; cancelling the previous
-        // side token never touches the main Agent Loop.
+        // side token transitions that exchange out of Loading and never touches
+        // the main Agent Loop.
         self.abort_side();
         let cancel_token = CancelToken::new();
-        self.active_cancel = Some(cancel_token.clone());
 
         self.next_seq = self.next_seq.saturating_add(1);
         let exchange_id = format!("{sid}:btw:{}", self.next_seq);
+        self.active_request = Some((sid.to_owned(), exchange_id.clone(), cancel_token.clone()));
         let exchange = SideQuestionExchange {
             id: exchange_id.clone(),
             session_id: sid.to_owned(),
@@ -680,6 +718,7 @@ impl SideQuestionController {
             session_id: sid.to_owned(),
             exchange_index,
             scroll_offset: 0,
+            max_scroll: 0,
         });
 
         SideQuestionOpenOutcome::StartRequest {
@@ -690,26 +729,46 @@ impl SideQuestionController {
         }
     }
 
+    /// Update the rendered maximum scroll bound for the currently open overlay
+    /// and clamp `scroll_offset` so repeated `Down` presses never drift past the end.
+    pub fn set_max_scroll(&mut self, max_offset: usize) {
+        if let Some(overlay) = self.overlay.as_mut() {
+            overlay.max_scroll = max_offset;
+            overlay.scroll_offset = overlay.scroll_offset.min(max_offset);
+        }
+    }
+
     pub fn append_delta(&mut self, session_id: &str, exchange_id: &str, delta: &str) {
-        if let Some(entry) = self.find_exchange_mut(session_id, exchange_id) {
+        if let Some(entry) = self.find_exchange_mut(session_id, exchange_id)
+            && entry.phase == SideQuestionPhase::Loading
+        {
             entry.answer.push_str(delta);
         }
     }
 
     pub fn set_retry_text(&mut self, session_id: &str, exchange_id: &str, text: Option<String>) {
-        if let Some(entry) = self.find_exchange_mut(session_id, exchange_id) {
+        if let Some(entry) = self.find_exchange_mut(session_id, exchange_id)
+            && entry.phase == SideQuestionPhase::Loading
+        {
             entry.retry_text = text;
         }
     }
 
     /// Validate a provider response and record the terminal result exclusively
     /// inside the ephemeral exchange (never touching the main transcript).
+    /// Stale responses for already-terminal/cancelled exchanges are ignored.
     pub fn finish_with_response(
         &mut self,
         session_id: &str,
         exchange_id: &str,
         response: &VesicleResponse,
     ) -> Result<(), SideQuestionError> {
+        let is_loading = self
+            .find_exchange_mut(session_id, exchange_id)
+            .is_some_and(|entry| entry.phase == SideQuestionPhase::Loading);
+        if !is_loading {
+            return Ok(());
+        }
         match validate_side_question_response(response) {
             Ok(answer) => {
                 self.complete_exchange(session_id, exchange_id, answer.content, answer.usage);
@@ -729,39 +788,78 @@ impl SideQuestionController {
         answer: String,
         usage: Option<ResponseUsage>,
     ) {
-        if let Some(entry) = self.find_exchange_mut(session_id, exchange_id) {
+        let updated = if let Some(entry) = self.find_exchange_mut(session_id, exchange_id)
+            && entry.phase == SideQuestionPhase::Loading
+        {
             entry.phase = SideQuestionPhase::Complete;
             entry.answer = answer;
             entry.usage = usage;
             entry.error = None;
             entry.retry_text = None;
+            true
+        } else {
+            false
+        };
+        if updated {
+            self.reset_scroll_if_showing(session_id, exchange_id);
         }
-        self.reset_scroll_if_showing(session_id, exchange_id);
-        self.active_cancel = None;
+        self.clear_active_if_matches(session_id, exchange_id);
     }
 
     pub fn fail_exchange(&mut self, session_id: &str, exchange_id: &str, error: String) {
-        if let Some(entry) = self.find_exchange_mut(session_id, exchange_id) {
+        let updated = if let Some(entry) = self.find_exchange_mut(session_id, exchange_id)
+            && entry.phase == SideQuestionPhase::Loading
+        {
             entry.phase = SideQuestionPhase::Error;
             entry.error = Some(error);
             entry.retry_text = None;
+            true
+        } else {
+            false
+        };
+        if updated {
+            self.reset_scroll_if_showing(session_id, exchange_id);
         }
-        self.reset_scroll_if_showing(session_id, exchange_id);
-        self.active_cancel = None;
+        self.clear_active_if_matches(session_id, exchange_id);
     }
 
     pub fn cancel_exchange(&mut self, session_id: &str, exchange_id: &str) {
-        self.abort_side();
-        if let Some(entry) = self.find_exchange_mut(session_id, exchange_id) {
+        if self.matches_active_request(session_id, exchange_id)
+            && let Some((_, _, token)) = self.active_request.take()
+        {
+            token.cancel();
+        }
+        if let Some(entry) = self.find_exchange_mut(session_id, exchange_id)
+            && entry.phase == SideQuestionPhase::Loading
+        {
             entry.phase = SideQuestionPhase::Cancelled;
             entry.retry_text = None;
         }
     }
 
-    /// Cancel only the in-flight side request. Never affects the main loop.
+    /// Cancel only the currently in-flight side request and transition its
+    /// exchange from `Loading` to `Cancelled`. Never affects the main loop.
     pub fn abort_side(&mut self) {
-        if let Some(token) = self.active_cancel.take() {
+        if let Some((session_id, exchange_id, token)) = self.active_request.take() {
             token.cancel();
+            if let Some(entry) = self.find_exchange_mut(&session_id, &exchange_id)
+                && entry.phase == SideQuestionPhase::Loading
+            {
+                entry.phase = SideQuestionPhase::Cancelled;
+                entry.retry_text = None;
+            }
+        }
+    }
+
+    fn matches_active_request(&self, session_id: &str, exchange_id: &str) -> bool {
+        self.active_request
+            .as_ref()
+            .is_some_and(|(sid, eid, _)| sid == session_id && eid == exchange_id)
+    }
+
+    fn clear_active_if_matches(&mut self, session_id: &str, exchange_id: &str) {
+        if self.matches_active_request(session_id, exchange_id) {
+            self.active_request = None;
         }
     }
 
@@ -812,7 +910,10 @@ impl SideQuestionController {
             }
             KeyCode::Down => {
                 if let Some(overlay) = self.overlay.as_mut() {
-                    overlay.scroll_offset = overlay.scroll_offset.saturating_add(1);
+                    overlay.scroll_offset = overlay
+                        .scroll_offset
+                        .saturating_add(1)
+                        .min(overlay.max_scroll);
                 }
                 SideQuestionKeyOutcome::Consumed
             }
@@ -864,6 +965,7 @@ impl SideQuestionController {
         if let Some(overlay) = self.overlay.as_mut() {
             overlay.exchange_index = next;
             overlay.scroll_offset = 0;
+            overlay.max_scroll = 0;
         }
     }
 
@@ -884,6 +986,7 @@ impl SideQuestionController {
             .is_some_and(|entry| entry.session_id == session_id && entry.id == exchange_id);
         if matches && let Some(overlay) = self.overlay.as_mut() {
             overlay.scroll_offset = 0;
+            overlay.max_scroll = 0;
         }
     }
 }
@@ -899,7 +1002,9 @@ pub struct SideQuestionOverlayView<'a> {
     pub main_status: &'a str,
 }
 
-/// Render the full-area `/btw` visual overlay into `buf` within `area`.
+/// Render the full-area `/btw` visual overlay into `buf` within `area`,
+/// returning the computed maximum body scroll offset so callers can feed it to
+/// `SideQuestionController::set_max_scroll`.
 ///
 /// Clears `area` first so it visually covers the underlying chat/decision pane
 /// while leaving all main-loop state completely untouched underneath.
@@ -908,9 +1013,9 @@ pub fn render_side_question_overlay(
     buf: &mut Buffer,
     view: &SideQuestionOverlayView<'_>,
     palette: &ThemePalette,
-) {
+) -> usize {
     if area.width < 4 || area.height < 4 {
-        return;
+        return 0;
     }
     Clear.render(area, buf);
 
@@ -921,7 +1026,7 @@ pub fn render_side_question_overlay(
     let inner = block.inner(area);
     block.render(area, buf);
     if inner.width == 0 || inner.height == 0 {
-        return;
+        return 0;
     }
 
     let inner_width = usize::from(inner.width);
@@ -955,7 +1060,7 @@ pub fn render_side_question_overlay(
         "—".to_owned()
     };
     let title = format!("BTW · {count_label}");
-    let status_budget = inner_width.saturating_sub(title.len() + 2);
+    let status_budget = inner_width.saturating_sub(display_width(&title) + 2);
     let status_part = if status_budget >= 8 {
         format!("  {}", truncate_line(view.main_status, status_budget))
     } else {
@@ -982,7 +1087,10 @@ pub fn render_side_question_overlay(
     // Scrollable body area (wrapped to inner width while preserving Markdown styles)
     let body_area = chunks[2];
     let body_text = build_overlay_body_text(view.exchange, palette);
-    let scroll_y = u16::try_from(view.scroll_offset).unwrap_or(u16::MAX);
+    let total_lines = wrapped_text_line_count(&body_text, usize::from(body_area.width));
+    let max_scroll = total_lines.saturating_sub(usize::from(body_area.height));
+    let clamped_scroll = view.scroll_offset.min(max_scroll);
+    let scroll_y = u16::try_from(clamped_scroll).unwrap_or(u16::MAX);
     Paragraph::new(body_text)
         .wrap(Wrap { trim: false })
         .scroll((scroll_y, 0))
@@ -1004,6 +1112,7 @@ pub fn render_side_question_overlay(
         Style::default().fg(palette.text_dim),
     )))
     .render(chunks[footer_chunk_index], buf);
+    max_scroll
 }
 
 fn usage_summary(exchange: Option<&SideQuestionExchange>) -> Option<String> {
@@ -1066,4 +1175,19 @@ fn build_overlay_body_text(
         ))),
         SideQuestionPhase::Complete => render_markdown(&exchange.answer, palette),
     }
+}
+
+fn wrapped_text_line_count(text: &Text<'_>, width: usize) -> usize {
+    let limit = width.max(1);
+    text.lines
+        .iter()
+        .map(|line| {
+            let plain: String = line
+                .spans
+                .iter()
+                .map(|span| span.content.as_ref())
+                .collect();
+            wrap_display_lines(&plain, limit).len().max(1)
+        })
+        .sum()
 }

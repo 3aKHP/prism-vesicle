@@ -24,14 +24,14 @@ use vesicle_tools::{
 
 use crate::{
     format::{pad_display_end, truncate_line},
-    theme::{ThemePalette, engine_display_name},
+    theme::{ThemePalette, ThemePreference, engine_display_name},
 };
 
 use super::{
     dispatch::{quote_argument, render_model_details, split_tokens},
     registry::{
-        CommandSpec, ENGINE_IDS, PERMISSION_MODES, REASONING_TIERS, match_commands,
-        permission_mode_str, reasoning_tier_str,
+        CommandSpec, ENGINE_IDS, PERMISSION_MODES, REASONING_TIERS, THEME_PREFERENCES,
+        match_commands, permission_mode_str, reasoning_tier_str,
     },
 };
 
@@ -465,11 +465,11 @@ fn extract_command_name(draft: &str) -> Option<String> {
 
 fn command_arguments<'a>(value: &'a str, command: &str) -> Option<&'a str> {
     let rest = value.strip_prefix('/')?;
-    let space = rest.find(char::is_whitespace)?;
+    let (space, ws) = rest.char_indices().find(|(_, ch)| ch.is_whitespace())?;
     if !rest[..space].eq_ignore_ascii_case(command) {
         return None;
     }
-    Some(&rest[space + 1..])
+    Some(&rest[space + ws.len_utf8()..])
 }
 
 fn make_completion(
@@ -499,11 +499,12 @@ pub(crate) fn resolve_model_completion(
     context: &dyn CompletionContext,
 ) -> Option<CommandArgumentCompletion> {
     let rest = command_arguments(value, "model")?;
-    let (stage_provider, provider_id, query) = match rest.find(' ') {
-        None => (true, None, rest),
-        Some(0) => (true, None, rest.trim_start()),
-        Some(sep) => (false, Some(&rest[..sep]), &rest[sep + 1..]),
-    };
+    let (stage_provider, provider_id, query) =
+        match rest.char_indices().find(|(_, ch)| ch.is_whitespace()) {
+            None => (true, None, rest),
+            Some((0, _)) => (true, None, rest.trim_start()),
+            Some((sep, ws)) => (false, Some(&rest[..sep]), &rest[sep + ws.len_utf8()..]),
+        };
 
     let Some(registry) = context.provider_registry() else {
         let stage_name = if stage_provider { "provider" } else { "model" };
@@ -1085,33 +1086,24 @@ pub(crate) fn resolve_theme_completion(
     let first = tokens.values.first().map(String::as_str);
 
     if first.is_none() || (tokens.values.len() == 1 && !tokens.trailing_space) {
-        let items = vec![
-            OptionItem::new(
-                "dark",
-                "dark",
-                Some("Night mode · graphite ground".to_owned()),
-            ),
-            OptionItem::new(
-                "light",
-                "light",
-                Some("Day mode · locked off-white ground".to_owned()),
-            ),
-            OptionItem::new(
-                "default",
-                "default",
-                Some("Follow the terminal's own light/dark mode".to_owned()),
-            ),
-            OptionItem::new(
-                "auto",
-                "auto",
-                Some("Time-based · light 07:00–19:00, dark otherwise".to_owned()),
-            ),
-            OptionItem::new(
-                "--unset-project",
-                "--unset-project",
-                Some("Remove the project theme preference".to_owned()),
-            ),
-        ];
+        let mut items: Vec<OptionItem> = THEME_PREFERENCES
+            .iter()
+            .map(|&pref| {
+                let id = pref.as_str();
+                let detail = match pref {
+                    ThemePreference::Dark => "Night mode · graphite ground",
+                    ThemePreference::Light => "Day mode · locked off-white ground",
+                    ThemePreference::Default => "Follow the terminal's own light/dark mode",
+                    ThemePreference::Auto => "Time-based · light 07:00–19:00, dark otherwise",
+                };
+                OptionItem::new(id, id, Some(detail.to_owned()))
+            })
+            .collect();
+        items.push(OptionItem::new(
+            "--unset-project",
+            "--unset-project",
+            Some("Remove the project theme preference".to_owned()),
+        ));
         return Some(make_completion(
             "theme:first",
             value,
@@ -1125,10 +1117,7 @@ pub(crate) fn resolve_theme_completion(
     if first == "--unset-project" {
         return None;
     }
-    let valid_pref = matches!(first, "dark" | "light" | "default" | "auto");
-    if !valid_pref {
-        return None;
-    }
+    let pref = ThemePreference::parse(first)?;
     if (tokens.values.len() == 1 && tokens.trailing_space)
         || (tokens.values.len() == 2 && !tokens.trailing_space)
     {
@@ -1143,7 +1132,7 @@ pub(crate) fn resolve_theme_completion(
                 Some("Save to .vesicle/preferences.yaml".to_owned()),
             )]),
             CompletionApplyRule::ThemePersist {
-                pref: first.to_owned(),
+                pref: pref.as_str().to_owned(),
             },
         ));
     }
@@ -1344,8 +1333,8 @@ impl CommandCompletionController {
         commands: &'static [CommandSpec],
         context: &dyn CompletionContext,
     ) -> Option<PendingDynamicLoad> {
-        // 1. Slash-command menu (leading `/`, no space yet).
-        let open = draft.starts_with('/') && !draft[1..].contains(' ');
+        // 1. Slash-command menu (leading `/`, no whitespace yet).
+        let open = draft.starts_with('/') && !draft[1..].contains(char::is_whitespace);
         self.command_menu_open = open;
         if open {
             let query = draft[1..].to_owned();

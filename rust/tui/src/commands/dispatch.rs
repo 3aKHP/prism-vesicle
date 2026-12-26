@@ -397,6 +397,7 @@ impl HostCommandAction {
             Self::Compact { .. }
                 | Self::Init(_)
                 | Self::SideQuestion { .. }
+                | Self::Agents(AgentsAction::Retry)
                 | Self::Engine(EngineAction::Switch { summary: true, .. })
                 | Self::Skill(SkillAction::Activate {
                     context_only: false,
@@ -591,22 +592,18 @@ pub fn parse_title_args(args: &str) -> Result<TitleAction, String> {
     Err("Usage: /title, /title rename <text>, or /title regenerate".to_owned())
 }
 
-/// Parse `/agents` arguments.
-pub fn parse_agents_args(args: &str) -> AgentsAction {
-    let trimmed = args.trim();
-    if trimmed.is_empty() {
-        return AgentsAction::List;
+/// Parse `/agents` arguments matching `src/tui/agent-command.ts`.
+pub fn parse_agents_args(args: &str) -> Result<AgentsAction, String> {
+    let tokens: Vec<&str> = args.split_whitespace().collect();
+    match tokens.as_slice() {
+        [] => Ok(AgentsAction::List),
+        ["stop"] => Err("Usage: /agents stop <agent-handle>".to_owned()),
+        ["stop", handle] => Ok(AgentsAction::Stop((*handle).to_owned())),
+        ["stop", ..] => Err("Usage: /agents stop <agent-handle>".to_owned()),
+        ["retry"] => Ok(AgentsAction::Retry),
+        [handle] => Ok(AgentsAction::Inspect((*handle).to_owned())),
+        _ => Err("Usage: /agents [handle|stop <handle>|retry]".to_owned()),
     }
-    if trimmed == "retry" {
-        return AgentsAction::Retry;
-    }
-    if let Some(rest) = trimmed.strip_prefix("stop ") {
-        let handle = rest.trim();
-        if !handle.is_empty() {
-            return AgentsAction::Stop(handle.to_owned());
-        }
-    }
-    AgentsAction::Inspect(trimmed.to_owned())
 }
 
 /// Parse `/stage` two-card path arguments using quoted token splitting.
@@ -720,7 +717,13 @@ pub fn parse_host_command_action(raw: &str, commands: &[CommandSpec]) -> HostCom
         "btw" => HostCommandAction::SideQuestion {
             question: args.trim().to_owned(),
         },
-        "agents" => HostCommandAction::Agents(parse_agents_args(args)),
+        "agents" => match parse_agents_args(args) {
+            Ok(action) => HostCommandAction::Agents(action),
+            Err(message) => HostCommandAction::UsageError {
+                command: "agents",
+                message,
+            },
+        },
         "permissions" => parse_permissions_action(args),
         _ => HostCommandAction::UnknownCommand {
             name: invocation.name,

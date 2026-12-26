@@ -44,9 +44,10 @@ use vesicle_tui::{
         route_command_submission, take_tool_round_batch,
     },
     side_question::{
-        FrozenSideContext, SideQuestionController, SideQuestionError, SideQuestionKeyOutcome,
-        SideQuestionOpenOutcome, SideQuestionOverlayView, SideQuestionPhase,
-        build_side_question_request, project_side_question_reference, render_side_question_overlay,
+        DEFAULT_SIDE_QUESTION_SYSTEM_PROMPT, FrozenSideContext, SideQuestionController,
+        SideQuestionError, SideQuestionKeyOutcome, SideQuestionOpenOutcome,
+        SideQuestionOverlayView, SideQuestionPhase, build_side_question_request,
+        load_side_question_prompt, project_side_question_reference, render_side_question_overlay,
         validate_side_question_response,
     },
     theme::{ThemeMode, ThemePalette, ThemePreference},
@@ -214,8 +215,12 @@ fn buffer_text(buf: &Buffer) -> String {
     let area = *buf.area();
     let mut out = String::new();
     for y in area.top()..area.bottom() {
-        for x in area.left()..area.right() {
-            out.push_str(buf[(x, y)].symbol());
+        let mut x = area.left();
+        while x < area.right() {
+            let sym = buf[(x, y)].symbol();
+            out.push_str(sym);
+            let step = vesicle_tui::format::display_width(sym).max(1) as u16;
+            x = x.saturating_add(step);
         }
         out.push('\n');
     }
@@ -1558,4 +1563,351 @@ fn side_question_controller_recall_independent_cancel_and_80x24_overlay_renderin
         SideQuestionOpenOutcome::ReopenedLatest { exchange_id } if exchange_id == ex2_id
     ));
     assert!(ctrl.is_open());
+}
+
+// =========================================================================
+// 6. Deep-CR Regression & Negative Boundary Coverage
+// =========================================================================
+
+#[test]
+fn unicode_whitespace_in_completion_never_panics_and_keeps_popups_mutually_exclusive() {
+    let dir = TempDir::new().unwrap();
+    let ctx = StubCompletionContext::new(dir.path().to_path_buf());
+    let cmds = builtin_commands();
+    let mut ctrl = CommandCompletionController::new();
+
+    // Ideographic space U+3000 (3-byte UTF-8) and NBSP U+00A0 (2-byte UTF-8).
+    for draft in ["/model\u{3000}alpha", "/model\u{00A0}alpha"] {
+        ctrl.update_draft_sync(draft, cmds, &ctx);
+        assert!(
+            !ctrl.command_menu_open(),
+            "command menu must stay closed after Unicode whitespace in {draft:?}"
+        );
+        assert!(
+            ctrl.argument_menu_open(),
+            "argument menu must open after Unicode whitespace in {draft:?}"
+        );
+        assert_eq!(
+            ctrl.argument_items()
+                .iter()
+                .map(|i| i.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["alpha"]
+        );
+    }
+
+    // Two-stage /model with ideographic spaces resolves provider -> model cleanly.
+    ctrl.update_draft_sync("/model\u{3000}alpha\u{3000}chat", cmds, &ctx);
+    assert!(!ctrl.command_menu_open());
+    assert!(ctrl.argument_menu_open());
+    assert_eq!(ctrl.argument_items()[0].id, "alpha-chat");
+
+    // CJK overlay rendering at 80x24 fits without panicking or overflowing width.
+    let mut sq = SideQuestionController::new();
+    sq.capture_snapshot(FrozenSideContext::capture(
+        "s-cjk",
+        "etl",
+        "alpha",
+        "alpha-chat",
+        None,
+        None,
+        false,
+        "ENGINE",
+        &[],
+    ));
+    let ex_id = match sq.open(
+        Some("s-cjk"),
+        "为什么当前阶段要求先审核设定卡片再继续生成？",
+    ) {
+        SideQuestionOpenOutcome::StartRequest { exchange_id, .. } => exchange_id,
+        other => panic!("expected StartRequest, got {other:?}"),
+    };
+    sq.complete_exchange(
+        "s-cjk",
+        &ex_id,
+        "这是临时侧边问答：仅用于解释当前上下文，不会写入主会话记录。".to_owned(),
+        None,
+    );
+    let area = Rect::new(0, 0, 80, 24);
+    let mut buf = Buffer::empty(area);
+    let palette = ThemePalette::for_mode(ThemeMode::Dark);
+    let state = sq.overlay().unwrap();
+    let main_status = SideQuestionController::main_status_text(true, "正在等待确认门禁");
+    let max_scroll = render_side_question_overlay(
+        area,
+        &mut buf,
+        &SideQuestionOverlayView {
+            exchange: sq.current_exchange(),
+            index: state.exchange_index,
+            total: 1,
+            scroll_offset: state.scroll_offset,
+            main_status: &main_status,
+        },
+        palette,
+    );
+    assert_eq!(max_scroll, 0);
+    let out = buffer_text(&buf);
+    assert!(out.contains("BTW · 1/1"));
+    assert!(out.contains("正在等待确认门禁"));
+    assert!(out.contains("临时侧边问答"));
+}
+
+#[test]
+fn side_question_stale_exchange_updates_cannot_clobber_live_token_or_resurrect_cancelled() {
+    let mut ctrl = SideQuestionController::new();
+    ctrl.capture_snapshot(FrozenSideContext::capture(
+        "s1",
+        "etl",
+        "alpha",
+        "alpha-chat",
+        None,
+        None,
+        false,
+        "ENGINE",
+        &[],
+    ));
+
+    // Start ex1, then immediately start ex2 -> ex1 is cancelled cleanly (not stuck in Loading).
+    let (ex1, token1) = match ctrl.open(Some("s1"), "first question") {
+        SideQuestionOpenOutcome::StartRequest {
+            exchange_id,
+            cancel_token,
+            ..
+        } => (exchange_id, cancel_token),
+        other => panic!("expected StartRequest, got {other:?}"),
+    };
+    let (ex2, token2) = match ctrl.open(Some("s1"), "second question") {
+        SideQuestionOpenOutcome::StartRequest {
+            exchange_id,
+            cancel_token,
+            ..
+        } => (exchange_id, cancel_token),
+        other => panic!("expected StartRequest, got {other:?}"),
+    };
+    assert!(token1.is_cancelled());
+    assert!(!token2.is_cancelled());
+    assert_eq!(
+        ctrl.session_exchanges("s1")[0].phase,
+        SideQuestionPhase::Cancelled
+    );
+    assert_eq!(ctrl.session_exchanges("s1")[1].id, ex2);
+    assert_eq!(
+        ctrl.session_exchanges("s1")[1].phase,
+        SideQuestionPhase::Loading
+    );
+
+    // Late delta, retry, error, and completion for stale ex1 MUST be ignored
+    // and MUST NOT clear ex2's active CancelToken.
+    ctrl.append_delta("s1", &ex1, "stale delta");
+    ctrl.set_retry_text("s1", &ex1, Some("stale retry".to_owned()));
+    ctrl.fail_exchange("s1", &ex1, "stale failure".to_owned());
+    ctrl.complete_exchange("s1", &ex1, "stale answer".to_owned(), None);
+    let stale_resp = VesicleResponse {
+        id: "r-stale".to_owned(),
+        content: "resurrected answer".to_owned(),
+        reasoning_content: None,
+        thinking_blocks: None,
+        tool_calls: Vec::new(),
+        finish_reason: Some("stop".to_owned()),
+        provider_state: None,
+        web_search: None,
+        usage: None,
+    };
+    assert!(ctrl.finish_with_response("s1", &ex1, &stale_resp).is_ok());
+
+    let ex1_state = &ctrl.session_exchanges("s1")[0];
+    assert_eq!(ex1_state.phase, SideQuestionPhase::Cancelled);
+    assert!(ex1_state.answer.is_empty());
+    assert!(ex1_state.error.is_none());
+    assert!(ex1_state.retry_text.is_none());
+
+    // Pressing Esc now MUST still cancel ex2's live token!
+    assert!(!token2.is_cancelled());
+    assert_eq!(
+        ctrl.handle_key(key(KeyCode::Esc)),
+        SideQuestionKeyOutcome::Closed
+    );
+    assert!(token2.is_cancelled());
+    assert_eq!(
+        ctrl.session_exchanges("s1")[1].phase,
+        SideQuestionPhase::Cancelled
+    );
+}
+
+#[test]
+fn side_question_scroll_is_clamped_and_prompt_loader_rejects_symlinks() {
+    // 1. Bounded scroll_offset clamping on repeated Down presses.
+    let mut ctrl = SideQuestionController::new();
+    ctrl.capture_snapshot(FrozenSideContext::capture(
+        "s-scroll",
+        "etl",
+        "alpha",
+        "alpha-chat",
+        None,
+        None,
+        false,
+        "ENGINE",
+        &[],
+    ));
+    let ex = match ctrl.open(Some("s-scroll"), "long answer?") {
+        SideQuestionOpenOutcome::StartRequest { exchange_id, .. } => exchange_id,
+        other => panic!("expected StartRequest, got {other:?}"),
+    };
+    let long_body = (1..=40)
+        .map(|i| format!("Line {i} of the side answer."))
+        .collect::<Vec<_>>()
+        .join("\n");
+    ctrl.complete_exchange("s-scroll", &ex, long_body, None);
+
+    let area = Rect::new(0, 0, 80, 12);
+    let mut buf = Buffer::empty(area);
+    let palette = ThemePalette::for_mode(ThemeMode::Dark);
+    let max_scroll = render_side_question_overlay(
+        area,
+        &mut buf,
+        &SideQuestionOverlayView {
+            exchange: ctrl.current_exchange(),
+            index: 0,
+            total: 1,
+            scroll_offset: 0,
+            main_status: "Main: idle",
+        },
+        palette,
+    );
+    assert!(max_scroll > 0);
+    ctrl.set_max_scroll(max_scroll);
+
+    for _ in 0..(max_scroll + 20) {
+        ctrl.handle_key(key(KeyCode::Down));
+    }
+    assert_eq!(
+        ctrl.overlay().unwrap().scroll_offset,
+        max_scroll,
+        "scroll_offset must never drift past rendered max_scroll"
+    );
+    ctrl.handle_key(key(KeyCode::Up));
+    assert_eq!(ctrl.overlay().unwrap().scroll_offset, max_scroll - 1);
+
+    // 2. Guarded prompt loader rejects symlinked prompt file and falls back safely.
+    #[cfg(unix)]
+    {
+        let dir = TempDir::new().unwrap();
+        let outside = TempDir::new().unwrap();
+        let secret = outside.path().join("outside-prompt.md");
+        fs::write(&secret, "UNTRUSTED OUTSIDE PROMPT").unwrap();
+        let prompt_dir = dir.path().join("assets/prompts/shared");
+        fs::create_dir_all(&prompt_dir).unwrap();
+        std::os::unix::fs::symlink(&secret, prompt_dir.join("side-question.md")).unwrap();
+
+        let loaded = load_side_question_prompt(dir.path());
+        assert_eq!(loaded, DEFAULT_SIDE_QUESTION_SYSTEM_PROMPT);
+    }
+}
+
+#[test]
+fn agents_dispatch_enforces_exact_arity_and_marks_retry_non_local() {
+    let cmds = builtin_commands();
+
+    assert_eq!(
+        parse_host_command_action("/agents", cmds),
+        HostCommandAction::Agents(AgentsAction::List)
+    );
+    assert_eq!(
+        parse_host_command_action("/agents explore-1", cmds),
+        HostCommandAction::Agents(AgentsAction::Inspect("explore-1".to_owned()))
+    );
+    assert_eq!(
+        parse_host_command_action("/agents stop explore-1", cmds),
+        HostCommandAction::Agents(AgentsAction::Stop("explore-1".to_owned()))
+    );
+    let retry = parse_host_command_action("/agents retry", cmds);
+    assert_eq!(retry, HostCommandAction::Agents(AgentsAction::Retry));
+    assert!(
+        !retry.is_local_host_action(),
+        "/agents retry schedules a provider delivery turn"
+    );
+
+    // Invalid arities emit UsageError rather than silently inspecting "stop".
+    for bad in [
+        "/agents stop",
+        "/agents stop a b",
+        "/agents retry extra",
+        "/agents handle extra",
+    ] {
+        assert!(
+            matches!(
+                parse_host_command_action(bad, cmds),
+                HostCommandAction::UsageError {
+                    command: "agents",
+                    ..
+                }
+            ),
+            "expected UsageError for {bad}"
+        );
+    }
+}
+
+#[test]
+fn turn_focus_stops_descending_system_node_once_direct_content_child_exists() {
+    // Under fork u1 -> system node sys-snap has BOTH a direct content child (a1)
+    // AND a sibling system child (sys-nested) whose descendant is another content
+    // record (u-nested). Matching collectChainRoots, sys-snap exposes ONLY its
+    // direct content layer (count = 1), so has_candidates must be false!
+    let records = vec![
+        make_record(
+            "sys-0",
+            None,
+            "system",
+            "prompt",
+            "2026-07-20T00:00:00.000Z",
+            json!({}),
+        ),
+        make_record(
+            "u1",
+            Some("sys-0"),
+            "user",
+            "Prompt",
+            "2026-07-20T00:00:01.000Z",
+            json!({}),
+        ),
+        make_record(
+            "sys-snap",
+            Some("u1"),
+            "system",
+            "",
+            "2026-07-20T00:00:02.000Z",
+            json!({}),
+        ),
+        make_record(
+            "sys-nested",
+            Some("sys-snap"),
+            "system",
+            "",
+            "2026-07-20T00:00:03.000Z",
+            json!({}),
+        ),
+        make_record(
+            "a-nested",
+            Some("sys-nested"),
+            "assistant",
+            "Nested",
+            "2026-07-20T00:00:04.000Z",
+            json!({}),
+        ),
+        make_record(
+            "a1",
+            Some("sys-snap"),
+            "assistant",
+            "Direct reply",
+            "2026-07-20T00:00:05.000Z",
+            json!({}),
+        ),
+    ];
+
+    let anchors = turn_anchors_from_records(&records).unwrap();
+    assert_eq!(anchors.len(), 1);
+    assert!(
+        !anchors[0].has_candidates,
+        "system node with direct content child must not also count nested system descendants"
+    );
 }

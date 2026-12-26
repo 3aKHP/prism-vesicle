@@ -104,13 +104,6 @@ fn build_children_index<'a>(records: &'a [Value]) -> HashMap<&'a str, Vec<&'a Va
             index.entry(parent).or_default().push(record);
         }
     }
-    for siblings in index.values_mut() {
-        siblings.sort_by(|a, b| {
-            let ta = a["ts"].as_str().unwrap_or("");
-            let tb = b["ts"].as_str().unwrap_or("");
-            ta.cmp(tb)
-        });
-    }
     index
 }
 
@@ -121,31 +114,58 @@ fn is_content_record(record: &Value) -> bool {
 /// Count direct content candidate roots hanging off `fork_point_uuid`, walking
 /// through non-content `system` chains (e.g. bootstrap snapshots or selection
 /// markers) while protecting against cycles.
+///
+/// Mirrors `candidateSubtreeRoots` / `collectChainRoots` in
+/// `src/core/session/selection.ts`: once a system node has direct content
+/// children, count those content children and stop descending that node's
+/// non-content siblings.
 fn candidate_subtree_root_count(
     children: &HashMap<&str, Vec<&Value>>,
     fork_point_uuid: &str,
 ) -> usize {
     let mut count = 0usize;
     let mut visited = HashSet::new();
-    let mut stack: Vec<&Value> = children
-        .get(fork_point_uuid)
-        .map(|list| list.iter().rev().copied().collect())
-        .unwrap_or_default();
+    let Some(direct_children) = children.get(fork_point_uuid) else {
+        return 0;
+    };
 
-    while let Some(node) = stack.pop() {
-        let Some(uuid) = node["uuid"].as_str() else {
+    for &child in direct_children {
+        let Some(uuid) = child["uuid"].as_str() else {
             continue;
         };
         if !visited.insert(uuid) {
             continue;
         }
-        if is_content_record(node) {
+        if is_content_record(child) {
             count += 1;
             continue;
         }
-        if let Some(next_children) = children.get(uuid) {
-            for child in next_children.iter().rev() {
-                stack.push(child);
+        // System chain below fork_point_uuid: collect first content layer only.
+        let mut stack = vec![uuid];
+        while let Some(sys_uuid) = stack.pop() {
+            let Some(next_children) = children.get(sys_uuid) else {
+                continue;
+            };
+            let mut content_here = 0usize;
+            for &candidate in next_children {
+                if is_content_record(candidate)
+                    && let Some(cuuid) = candidate["uuid"].as_str()
+                    && visited.insert(cuuid)
+                {
+                    content_here += 1;
+                }
+            }
+            if content_here > 0 {
+                count += content_here;
+                continue;
+            }
+            for &candidate in next_children.iter().rev() {
+                if !is_content_record(candidate)
+                    && let Some(cuuid) = candidate["uuid"].as_str()
+                    && visited.insert(cuuid)
+                {
+                    stack.push(cuuid);
+                }
             }
         }
     }
