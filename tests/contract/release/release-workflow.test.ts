@@ -3,6 +3,7 @@ import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 
 type WorkflowStep = {
+  if?: string;
   name?: string;
   run?: string;
   uses?: string;
@@ -14,6 +15,7 @@ type WorkflowJob = {
   if?: string;
   uses?: string;
   environment?: string;
+  env?: Record<string, string>;
   outputs?: Record<string, string>;
   permissions?: Record<string, string>;
   steps?: WorkflowStep[];
@@ -211,5 +213,57 @@ describe("release workflow contract", () => {
     expect(commands).toContain("smoke-windows-installer.ps1");
     expect(build.jobs.checks?.steps?.find((step) => step.uses === "actions/checkout@v7")?.with?.lfs).toBe(true);
     expect(build.jobs.windows?.steps?.find((step) => step.uses === "actions/checkout@v7")?.with?.lfs).toBe(true);
+  });
+
+  test("gates non-publish Rust S5 RC packaging and upload strictly to CI", async () => {
+    const [build, publish] = await Promise.all([
+      loadWorkflow("release-build.yml"),
+      loadWorkflow("release.yml"),
+    ]);
+    const rustJob = build.jobs.rust;
+    const rustSteps = rustJob?.steps ?? [];
+    const rustCommands = rustSteps.map((step) => step.run ?? "").join("\n");
+
+    expect(rustJob?.env?.RUST_RC_VERSION).toMatch(/^\d+\.\d+\.\d+-rc\.\d+$/);
+    expect(rustCommands).toContain("bun scripts/build/build-rust-release.ts --version ${{ env.RUST_RC_VERSION }} --profile release");
+    expect(rustCommands).toContain("bun scripts/smoke/migration/rust-s5-portable-and-npm.ts");
+    expect(rustCommands).toContain("bun scripts/smoke/migration/rust-s5-upgrade-rollback.ts");
+    expect(rustCommands).toContain("bun scripts/build/build-rust-installer.ts");
+
+    const s5RcSteps = rustSteps.filter((step) => {
+      const cmd = step.run ?? "";
+      return (
+        cmd.includes("build-rust-release.ts") ||
+        cmd.includes("rust-s5-portable-and-npm.ts") ||
+        cmd.includes("rust-s5-upgrade-rollback.ts") ||
+        cmd.includes("build-rust-installer.ts") ||
+        cmd.includes("choco install innosetup")
+      );
+    });
+    expect(s5RcSteps.length).toBe(7);
+    for (const step of s5RcSteps) {
+      expect(step.if).toContain("inputs.artifact_prefix == 'ci'");
+      expect(step.if).not.toContain("||");
+    }
+
+    const rustUploads = rustSteps.filter((step) => step.uses === "actions/upload-artifact@v7");
+    expect(rustUploads.length).toBeGreaterThanOrEqual(2);
+    for (const upload of rustUploads) {
+      expect(upload.if).toContain("inputs.artifact_prefix == 'ci'");
+      expect(upload.if).not.toContain("||");
+      expect(String(upload.with?.name ?? "")).toStartWith("${{ inputs.artifact_prefix }}-");
+    }
+    expect(
+      rustUploads.some(
+        (upload) =>
+          upload.with?.name === "${{ inputs.artifact_prefix }}-rust-rc-${{ matrix.os }}",
+      ),
+    ).toBe(true);
+
+    // Pin the download side of the non-publish boundary in release.yml so CI artifacts can never enter a release.
+    const downloadArtifact = publish.jobs["github-release"]?.steps?.find(
+      (step) => step.uses === "actions/download-artifact@v8",
+    );
+    expect(downloadArtifact?.with?.pattern).toBe("publish-*");
   });
 });

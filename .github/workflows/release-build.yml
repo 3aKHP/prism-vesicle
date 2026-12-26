@@ -94,8 +94,9 @@ jobs:
     env:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
       CARGO_PROFILE_TEST_DEBUG: line-tables-only
+      RUST_RC_VERSION: 2.0.0-rc.1
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 20
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
@@ -241,6 +242,41 @@ jobs:
         if: steps.rust.outputs.enabled == 'true'
         timeout-minutes: 3
         run: bun scripts/smoke/migration/rust-mcp.ts
+      - name: Build Rust RC release portable layout
+        if: steps.rust.outputs.enabled == 'true' && inputs.artifact_prefix == 'ci'
+        timeout-minutes: 10
+        run: bun scripts/build/build-rust-release.ts --version ${{ env.RUST_RC_VERSION }} --profile release --out-dir dist/rust-rc
+      - name: Smoke Rust RC portable, Skills, and pure-Node npm channels (Linux)
+        if: steps.rust.outputs.enabled == 'true' && inputs.artifact_prefix == 'ci' && runner.os == 'Linux'
+        timeout-minutes: 4
+        run: bun scripts/smoke/migration/rust-s5-portable-and-npm.ts --binary dist/rust-rc/portable-linux-x64/prism-vesicle --version ${{ env.RUST_RC_VERSION }} --profile release
+      - name: Smoke Rust RC portable, Skills, and pure-Node npm channels (Windows)
+        if: steps.rust.outputs.enabled == 'true' && inputs.artifact_prefix == 'ci' && runner.os == 'Windows'
+        timeout-minutes: 5
+        run: bun scripts/smoke/migration/rust-s5-portable-and-npm.ts --binary dist/rust-rc/portable-win32-x64/prism-vesicle.exe --version ${{ env.RUST_RC_VERSION }} --profile release
+      - name: Exercise Rust RC TS-to-Rust upgrade and rollback preservation (Linux)
+        if: steps.rust.outputs.enabled == 'true' && inputs.artifact_prefix == 'ci' && runner.os == 'Linux'
+        timeout-minutes: 4
+        run: bun scripts/smoke/migration/rust-s5-upgrade-rollback.ts --binary dist/rust-rc/portable-linux-x64/prism-vesicle
+      - name: Exercise Rust RC TS-to-Rust upgrade and rollback preservation (Windows)
+        if: steps.rust.outputs.enabled == 'true' && inputs.artifact_prefix == 'ci' && runner.os == 'Windows'
+        timeout-minutes: 4
+        run: bun scripts/smoke/migration/rust-s5-upgrade-rollback.ts --binary dist/rust-rc/portable-win32-x64/prism-vesicle.exe
+      - name: Install pinned Inno Setup for Rust RC installer
+        if: steps.rust.outputs.enabled == 'true' && inputs.artifact_prefix == 'ci' && runner.os == 'Windows'
+        shell: pwsh
+        timeout-minutes: 5
+        run: choco install innosetup --version=6.7.1 --no-progress -y
+      - name: Build, brand-check, and smoke the Rust RC Windows installer
+        if: steps.rust.outputs.enabled == 'true' && inputs.artifact_prefix == 'ci' && runner.os == 'Windows'
+        shell: pwsh
+        timeout-minutes: 5
+        run: >-
+          bun scripts/build/build-rust-installer.ts
+          --version ${{ env.RUST_RC_VERSION }}
+          --binary dist/rust-rc/portable-win32-x64/prism-vesicle.exe
+          --out-dir dist/rust-rc
+          --smoke
       - uses: actions/upload-artifact@v7
         # The publish caller collects publish-* artifacts into the release.
         # Development binaries must never enter that collection.
@@ -256,6 +292,21 @@ jobs:
             target/debug/vesicle-terminal-probe.exe
             target/debug/vesicle-provider-probe
             target/debug/vesicle-provider-probe.exe
+          if-no-files-found: error
+          retention-days: ${{ inputs.retention_days }}
+      - uses: actions/upload-artifact@v7
+        # Non-publish Rust RC artifacts are uploaded for CI verification only;
+        # publish-* tag releases must remain isolated until explicit S6 cutover.
+        if: steps.rust.outputs.enabled == 'true' && inputs.artifact_prefix == 'ci'
+        with:
+          name: ${{ inputs.artifact_prefix }}-rust-rc-${{ matrix.os }}
+          path: |
+            dist/rust-rc/checksums.txt
+            dist/rust-rc/build-manifest.json
+            dist/rust-rc/prism-vesicle-assets-*.zip
+            dist/rust-rc/portable-*
+            dist/rust-rc/PrismVesicleSetup-*.exe
+            dist/rust-rc/installer-checksum.sha256
           if-no-files-found: error
           retention-days: ${{ inputs.retention_days }}
 
