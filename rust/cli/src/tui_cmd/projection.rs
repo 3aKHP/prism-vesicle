@@ -2,7 +2,7 @@
 //! `vesicle-checkpoints`, `vesicle-validators`, `vesicle-subagents`,
 //! `vesicle-skills`, `vesicle-quality`) into `vesicle-tui` view DTOs.
 
-use std::path::Path;
+use std::{collections::HashMap, path::Path};
 
 use serde_json::Value;
 use vesicle_agent_loop::provider::{MessageRole, ToolCall, VesicleMessage};
@@ -17,37 +17,82 @@ use vesicle_subagents::{AgentMetadata, AgentStatus};
 use vesicle_tui::{
     app::PendingHostInteraction,
     chat_view::SidebarArtifact,
+    composer::ComposerAttachment,
     panels::{
         BranchBundleStatus, BranchTreeCandidate, BranchTreeFork, HarnessIdentityRef,
         MigrationFindingSeverity, MigrationPreflightFinding, MigrationPreflightReport,
-        MigrationVerdict, RewindDiffStats, RewindPoint, SessionPendingEngineSwitch,
-        SessionPendingGate, SessionPendingPermission, SessionPendingQuality,
-        SessionPendingQuestion, SessionSummary,
+        MigrationVerdict, QualityDecisionReason, QualityDecisionRequest, QualityDecisionTarget,
+        RewindDiffStats, RewindPoint, SessionPendingEngineSwitch, SessionPendingGate,
+        SessionPendingPermission, SessionPendingQuality, SessionPendingQuestion, SessionSummary,
     },
     side_question::FrozenSideContext,
     transcript::{
-        AgentCardStatus, AgentCardView, ReasoningView, StagePacketView, ToolCardView, ToolStage,
-        TranscriptBody, TranscriptItem, TranscriptRole, UsageSummary,
+        AgentCardStatus, AgentCardView, ImageBadge, ReasoningView, StagePacketView, ToolCardView,
+        ToolStage, TranscriptBody, TranscriptItem, TranscriptRole, UsageSummary,
     },
 };
 use vesicle_validators::scan_artifacts;
 
-/// Project active-branch session records into `TranscriptItem`s for Chat rendering.
-pub fn project_transcript_items(records: &[Value], active_engine: &str) -> Vec<TranscriptItem> {
+/// Project a session snapshot (`load_session_snapshot`) into `TranscriptItem`s
+/// for Chat rendering, accurately mapping projected `messages`, reasoning,
+/// engine/model attribution, tool names/outcomes, Stage packets, and compaction
+/// checkpoints.
+pub fn project_transcript_items_from_snapshot(
+    snapshot: &Value,
+    active_engine: &str,
+) -> Vec<TranscriptItem> {
+    let raw_records = snapshot["records"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let messages = snapshot["messages"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+
+    // Map toolCallId -> toolName from assistant toolCalls and raw tool records.
+    let mut tool_names: HashMap<String, String> = HashMap::new();
+    for msg in messages {
+        if let Some(calls) = msg["toolCalls"].as_array() {
+            for call in calls {
+                if let (Some(id), Some(name)) = (call["id"].as_str(), call["name"].as_str()) {
+                    tool_names.insert(id.to_owned(), name.to_owned());
+                }
+            }
+        }
+    }
+    let mut record_meta_by_uuid: HashMap<&str, &Value> = HashMap::new();
+    for rec in raw_records {
+        if let Some(uuid) = rec["uuid"].as_str() {
+            record_meta_by_uuid.insert(uuid, &rec["metadata"]);
+        }
+        if let (Some(id), Some(name)) = (
+            rec["metadata"]["toolCallId"].as_str(),
+            rec["metadata"]["name"]
+                .as_str()
+                .or_else(|| rec["metadata"]["toolName"].as_str()),
+        ) {
+            tool_names
+                .entry(id.to_owned())
+                .or_insert_with(|| name.to_owned());
+        }
+    }
+
     let mut items = Vec::new();
-    for (idx, record) in records.iter().enumerate() {
-        let id = record["uuid"]
+    for (idx, msg) in messages.iter().enumerate() {
+        let id = msg["recordUuid"]
             .as_str()
             .filter(|s| !s.is_empty())
             .map(str::to_owned)
-            .unwrap_or_else(|| format!("rec-{idx}"));
-        let role = record["role"].as_str().unwrap_or("");
-        let content = record["content"].as_str().unwrap_or("").to_owned();
-        let kind = record["metadata"]["kind"].as_str();
+            .unwrap_or_else(|| format!("msg-{idx}"));
+        let role = msg["role"].as_str().unwrap_or("");
+        let content = msg["content"].as_str().unwrap_or("").to_owned();
+        let kind = msg["kind"].as_str();
+        let raw_meta = record_meta_by_uuid.get(id.as_str()).copied();
 
         match role {
             "user" => {
-                if kind == Some("compaction-summary") {
+                if kind == Some("compact-summary") {
                     items.push(TranscriptItem {
                         id,
                         role: TranscriptRole::System,
@@ -57,32 +102,42 @@ pub fn project_transcript_items(records: &[Value], active_engine: &str) -> Vec<T
                             is_compact_summary: true,
                         },
                     });
-                } else if !content.is_empty() {
-                    items.push(TranscriptItem {
-                        id,
-                        role: TranscriptRole::User,
-                        body: TranscriptBody::User {
-                            text: content,
-                            images: Vec::new(),
-                        },
-                    });
+                } else if kind == Some("compact-native-state") {
+                    continue;
+                } else {
+                    let images = project_image_badges(msg["images"].as_array());
+                    if !content.is_empty() || !images.is_empty() {
+                        items.push(TranscriptItem {
+                            id,
+                            role: TranscriptRole::User,
+                            body: TranscriptBody::User {
+                                text: content,
+                                images,
+                            },
+                        });
+                    }
                 }
             }
             "assistant" => {
-                let reasoning = record["reasoningContent"]
+                let reasoning_text = msg["reasoningContent"]
                     .as_str()
-                    .filter(|s| !s.is_empty())
-                    .map(|s| ReasoningView {
-                        content: s.to_owned(),
-                        streaming: false,
-                    });
-                let engine = record["engine"]
+                    .or_else(|| raw_meta.and_then(|m| m["reasoningContent"].as_str()))
+                    .filter(|s| !s.is_empty());
+                let reasoning = reasoning_text.map(|s| ReasoningView {
+                    content: s.to_owned(),
+                    streaming: false,
+                });
+                let engine = msg["engine"]
                     .as_str()
+                    .or_else(|| raw_meta.and_then(|m| m["engine"].as_str()))
                     .map(str::to_owned)
                     .or_else(|| Some(active_engine.to_owned()));
-                let model = record["model"].as_str().map(str::to_owned);
-                let is_bootstrap_opening =
-                    record["metadata"]["kind"].as_str() == Some("stage-bootstrap-opening");
+                let model = msg["model"]
+                    .as_str()
+                    .or_else(|| raw_meta.and_then(|m| m["model"].as_str()))
+                    .map(str::to_owned);
+                let is_bootstrap_opening = kind == Some("stage-bootstrap-opening")
+                    || raw_meta.and_then(|m| m["kind"].as_str()) == Some("stage-bootstrap-opening");
                 let stage = if active_engine == "stage" {
                     StagePacketView::parse(&content, is_bootstrap_opening, false)
                 } else {
@@ -103,13 +158,23 @@ pub fn project_transcript_items(records: &[Value], active_engine: &str) -> Vec<T
                 }
             }
             "tool" => {
-                let name = record["metadata"]["toolName"]
+                let call_id = msg["toolCallId"].as_str().unwrap_or("");
+                let name = tool_names
+                    .get(call_id)
+                    .cloned()
+                    .or_else(|| {
+                        raw_meta
+                            .and_then(|m| m["name"].as_str().or_else(|| m["toolName"].as_str()))
+                            .map(str::to_owned)
+                    })
+                    .unwrap_or_else(|| "tool".to_owned());
+                let ok = msg["toolOk"]
+                    .as_bool()
+                    .or_else(|| raw_meta.and_then(|m| m["ok"].as_bool()))
+                    .unwrap_or(true);
+                let target = msg["toolFileEvent"]["path"]
                     .as_str()
-                    .unwrap_or("tool")
-                    .to_owned();
-                let ok = record["toolOk"].as_bool().unwrap_or(true);
-                let target = record["metadata"]["path"]
-                    .as_str()
+                    .or_else(|| raw_meta.and_then(|m| m["path"].as_str()))
                     .map(str::to_owned)
                     .unwrap_or_else(|| content.lines().next().unwrap_or("").to_owned());
                 items.push(TranscriptItem {
@@ -124,25 +189,97 @@ pub fn project_transcript_items(records: &[Value], active_engine: &str) -> Vec<T
                         diff_lines: Vec::new(),
                         outcome: None,
                         error_summary: (!ok).then_some(content),
-                        images: Vec::new(),
+                        images: project_image_badges(msg["images"].as_array()),
                     }),
-                });
-            }
-            "system" if kind == Some("compaction-summary") => {
-                items.push(TranscriptItem {
-                    id,
-                    role: TranscriptRole::System,
-                    body: TranscriptBody::System {
-                        text: content,
-                        is_error: false,
-                        is_compact_summary: true,
-                    },
                 });
             }
             _ => {}
         }
     }
+
+    // Also reflect any compact-checkpoint record if messages had no compact-summary item.
+    if !items.iter().any(|item| {
+        matches!(
+            item.body,
+            TranscriptBody::System {
+                is_compact_summary: true,
+                ..
+            }
+        )
+    }) {
+        for rec in raw_records {
+            if rec["role"] == "system"
+                && matches!(
+                    rec["metadata"]["kind"].as_str(),
+                    Some("compact-checkpoint-v1" | "compact-checkpoint")
+                )
+            {
+                let text = rec["metadata"]["checkpoint"]["summary"]
+                    .as_str()
+                    .or_else(|| rec["content"].as_str())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("Session compacted.")
+                    .to_owned();
+                items.insert(
+                    0,
+                    TranscriptItem {
+                        id: rec["uuid"]
+                            .as_str()
+                            .unwrap_or("compact-checkpoint")
+                            .to_owned(),
+                        role: TranscriptRole::System,
+                        body: TranscriptBody::System {
+                            text,
+                            is_error: false,
+                            is_compact_summary: true,
+                        },
+                    },
+                );
+                break;
+            }
+        }
+    }
+
     items
+}
+
+fn project_image_badges(images: Option<&Vec<Value>>) -> Vec<ImageBadge> {
+    let Some(images) = images else {
+        return Vec::new();
+    };
+    images
+        .iter()
+        .enumerate()
+        .map(|(i, img)| ImageBadge {
+            index: i + 1,
+            label: img["filename"]
+                .as_str()
+                .or_else(|| img["id"].as_str())
+                .unwrap_or("image")
+                .to_owned(),
+            bytes: img["bytes"].as_u64().unwrap_or(0) as usize,
+        })
+        .collect()
+}
+
+/// Convert durable `vesicle-attachments` image metadata into `ComposerAttachment`s
+/// (used when `/rewind` restores a prompt that included pasted images).
+pub fn project_composer_attachments(images: Option<&Value>) -> Vec<ComposerAttachment> {
+    let Some(arr) = images.and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    arr.iter()
+        .filter_map(|img| {
+            Some(ComposerAttachment {
+                id: img["id"].as_str()?.to_owned(),
+                media_type: img["mediaType"].as_str()?.to_owned(),
+                bytes: img["bytes"].as_u64().unwrap_or(0) as usize,
+                source: img["source"].as_str().unwrap_or("clipboard").to_owned(),
+                filename: img["filename"].as_str().map(str::to_owned),
+                source_path: img["path"].as_str().map(str::to_owned),
+            })
+        })
+        .collect()
 }
 
 /// Inputs for projecting a frozen, sanitized `/btw` context snapshot.
@@ -213,16 +350,37 @@ pub fn project_frozen_side_context(
     )
 }
 
-/// Extract any durable pending interaction recorded in a session snapshot.
+/// Extract any durable pending interaction recorded in a session snapshot,
+/// honoring exact `vesicle-session` keys (`pendingPermission`, `pendingGate.gate`,
+/// `pendingEngineSwitch.request`, `pendingUserQuestion.question`,
+/// `pendingQualityDecision`).
 pub fn project_pending_interaction(snapshot: &Value) -> Option<PendingHostInteraction> {
     if let Some(perm) = snapshot.get("pendingPermission").filter(|v| v.is_object())
         && let Ok(request) = serde_json::from_value::<PermissionRequest>(perm.clone())
     {
         return Some(PendingHostInteraction::Permission(Box::new(request)));
     }
+    if let Some(qd) = snapshot
+        .get("pendingQualityDecision")
+        .filter(|v| v.is_object())
+        && let Some(req) = parse_quality_decision_request(qd)
+    {
+        return Some(PendingHostInteraction::Quality(req));
+    }
+    if let Some(q_val) = snapshot
+        .get("pendingUserQuestion")
+        .filter(|v| v.is_object())
+        && let Some(tool_call_id) = q_val["toolCallId"].as_str()
+        && let Ok(question) = serde_json::from_value(q_val["question"].clone())
+    {
+        return Some(PendingHostInteraction::Question {
+            question,
+            tool_call_id: tool_call_id.to_owned(),
+        });
+    }
     if let Some(gate_val) = snapshot.get("pendingGate").filter(|v| v.is_object())
         && let Some(tool_call_id) = gate_val["toolCallId"].as_str()
-        && let Ok(gate) = serde_json::from_value(gate_val["request"].clone())
+        && let Ok(gate) = serde_json::from_value(gate_val["gate"].clone())
     {
         return Some(PendingHostInteraction::Gate {
             gate,
@@ -240,39 +398,114 @@ pub fn project_pending_interaction(snapshot: &Value) -> Option<PendingHostIntera
             tool_call_id: tool_call_id.to_owned(),
         });
     }
-    if let Some(q_val) = snapshot
-        .get("pendingUserQuestion")
-        .filter(|v| v.is_object())
-        && let Some(tool_call_id) = q_val["toolCallId"].as_str()
-        && let Ok(question) = serde_json::from_value(q_val["request"].clone())
-    {
-        return Some(PendingHostInteraction::Question {
-            question,
-            tool_call_id: tool_call_id.to_owned(),
-        });
-    }
     None
 }
 
-/// Compute aggregate token usage from session records.
-pub fn project_session_usage(records: &[Value]) -> Option<UsageSummary> {
+fn parse_quality_decision_request(value: &Value) -> Option<QualityDecisionRequest> {
+    let req = value
+        .get("request")
+        .filter(|v| v.is_object())
+        .unwrap_or(value);
+    let id = req["id"]
+        .as_str()
+        .or_else(|| value["decisionId"].as_str())
+        .unwrap_or("quality-decision")
+        .to_owned();
+    let reason = match req["reason"].as_str() {
+        Some("interrupted") => QualityDecisionReason::Interrupted,
+        _ => QualityDecisionReason::Exhausted,
+    };
+    let producer = req["producer"]
+        .as_str()
+        .unwrap_or("quality-guard")
+        .to_owned();
+    let finding_count = req["findingCount"].as_u64().unwrap_or(0) as usize;
+    let targets = req["targets"]
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .map(|t| QualityDecisionTarget {
+                    id: t["id"].as_str().unwrap_or("target").to_owned(),
+                    path: t["path"].as_str().map(str::to_owned),
+                    finding_ids: t["findingIds"]
+                        .as_array()
+                        .map(|ids| {
+                            ids.iter()
+                                .filter_map(|v| v.as_str().map(str::to_owned))
+                                .collect()
+                        })
+                        .unwrap_or_default(),
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let can_retry = req["canRetry"].as_bool().unwrap_or(true);
+    let blocked_reason = req["blockedReason"].as_str().map(str::to_owned);
+    Some(QualityDecisionRequest {
+        id,
+        reason,
+        producer,
+        finding_count,
+        targets,
+        can_retry,
+        blocked_reason,
+    })
+}
+
+/// Compute aggregate token usage from projected session snapshot (`messages[*].usage`,
+/// `records[*].metadata.usage`, and `auxiliaryUsage`).
+pub fn project_session_usage_from_snapshot(snapshot: &Value) -> Option<UsageSummary> {
     let mut summary = UsageSummary::default();
     let mut seen = false;
-    for rec in records {
-        if let Some(usage) = rec.get("usage").filter(|v| v.is_object()) {
-            seen = true;
-            let input = usage["inputTokens"].as_u64().unwrap_or(0);
-            let output = usage["outputTokens"].as_u64().unwrap_or(0);
-            let cached = usage["cachedInputTokens"].as_u64().unwrap_or(0);
-            summary.input_tokens = summary.input_tokens.saturating_add(input);
-            summary.output_tokens = summary.output_tokens.saturating_add(output);
-            summary.cached_input_tokens = summary.cached_input_tokens.saturating_add(cached);
-            if input > 0 {
-                summary.context_input_tokens = input;
-            }
+
+    let mut accumulate = |usage: &Value, is_context: bool| {
+        if !usage.is_object() {
+            return;
+        }
+        let input = json_u64(&usage["inputTokens"]);
+        let output = json_u64(&usage["outputTokens"]);
+        let cached =
+            json_u64(&usage["cacheReadInputTokens"]).max(json_u64(&usage["cachedInputTokens"]));
+        let ctx = json_u64(&usage["contextInputTokens"]).max(input);
+        if input == 0 && output == 0 && cached == 0 && ctx == 0 {
+            return;
+        }
+        seen = true;
+        summary.input_tokens = summary.input_tokens.saturating_add(input);
+        summary.output_tokens = summary.output_tokens.saturating_add(output);
+        summary.cached_input_tokens = summary.cached_input_tokens.saturating_add(cached);
+        if is_context && ctx > 0 {
+            summary.context_input_tokens = ctx;
+        }
+    };
+
+    if let Some(messages) = snapshot["messages"].as_array() {
+        for msg in messages {
+            accumulate(&msg["usage"], true);
+        }
+    } else if let Some(records) = snapshot["records"].as_array() {
+        for rec in records {
+            accumulate(&rec["metadata"]["usage"], true);
         }
     }
+
+    if let Some(aux) = snapshot["auxiliaryUsage"].as_array() {
+        for entry in aux {
+            accumulate(&entry["usage"], false);
+        }
+    }
+
     seen.then_some(summary)
+}
+
+fn json_u64(v: &Value) -> u64 {
+    v.as_u64()
+        .or_else(|| {
+            v.as_f64()
+                .filter(|f| f.is_finite() && *f >= 0.0)
+                .map(|f| f as u64)
+        })
+        .unwrap_or(0)
 }
 
 /// Project project-root artifacts into sidebar entries.
@@ -308,7 +541,7 @@ pub fn project_agent_cards(agents: &[AgentMetadata]) -> Vec<AgentCardView> {
                 delivery: None,
                 progress: None,
                 result_preview: a.result.clone(),
-                tool_uses: None,
+                tool_uses: a.tool_uses.map(|n| n as usize),
                 total_tokens: a
                     .usage
                     .as_ref()
@@ -366,15 +599,15 @@ pub fn project_session_summaries(project_root: &Path) -> Result<Vec<SessionSumma
                         .unwrap_or("")
                         .to_owned(),
                 });
-        let pending_permission =
-            entry["pendingPermission"]["toolName"]
-                .as_str()
-                .map(|t| SessionPendingPermission {
-                    tool: t.to_owned(),
-                    command: entry["pendingPermission"]["command"]
-                        .as_str()
-                        .map(str::to_owned),
-                });
+        let pending_permission = entry["pendingPermission"]["tool"]
+            .as_str()
+            .or_else(|| entry["pendingPermission"]["toolName"].as_str())
+            .map(|t| SessionPendingPermission {
+                tool: t.to_owned(),
+                command: entry["pendingPermission"]["command"]
+                    .as_str()
+                    .map(str::to_owned),
+            });
         let pending_quality =
             entry["pendingQuality"]["state"]
                 .as_str()
@@ -502,27 +735,39 @@ pub fn parse_diff_stats(value: &Value) -> Option<RewindDiffStats> {
     })
 }
 
-/// Convert a migration preflight JSON report into `MigrationPreflightReport`.
+/// Convert a migration preflight JSON report into `MigrationPreflightReport`
+/// whenever Harness identity differs (`from` vs `to`) or preflight reports findings.
 pub fn project_migration_preflight(
     session_id: &str,
     engine: &str,
     report: &Value,
 ) -> Option<MigrationPreflightReport> {
-    let required = report["migrationRequired"].as_bool().unwrap_or(false);
-    if !required {
-        return None;
-    }
-    let verdict = match report["verdict"].as_str() {
-        Some("blocking") => MigrationVerdict::Blocking,
-        Some("warning") => MigrationVerdict::Warning,
-        _ => MigrationVerdict::Clean,
-    };
     let parse_id = |v: &Value| {
         Some(HarnessIdentityRef {
             pack_id: v["packId"].as_str()?.to_owned(),
             pack_version: v["packVersion"].as_str()?.to_owned(),
         })
     };
+    let from = parse_id(&report["from"]);
+    let to = parse_id(&report["to"]);
+    let harness_mismatch = match (&from, &to) {
+        (Some(f), Some(t)) => {
+            f.pack_id != t.pack_id
+                || f.pack_version != t.pack_version
+                || report["from"]["manifestSha256"] != report["to"]["manifestSha256"]
+        }
+        (None, Some(_)) => report["from"].is_null() && report["verdict"] != "clean",
+        _ => false,
+    };
+    let verdict = match report["verdict"].as_str() {
+        Some("blocking") => MigrationVerdict::Blocking,
+        Some("warning") => MigrationVerdict::Warning,
+        _ => MigrationVerdict::Clean,
+    };
+    if !harness_mismatch && verdict == MigrationVerdict::Clean {
+        return None;
+    }
+
     let findings = report["findings"]
         .as_array()
         .map(|arr| {
@@ -544,8 +789,8 @@ pub fn project_migration_preflight(
     Some(MigrationPreflightReport {
         session_id: session_id.to_owned(),
         engine: engine.to_owned(),
-        from: parse_id(&report["from"]),
-        to: parse_id(&report["to"]),
+        from,
+        to,
         findings,
         verdict,
     })

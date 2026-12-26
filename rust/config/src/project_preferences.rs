@@ -24,15 +24,20 @@ pub(super) struct PreferenceDirectory {
 }
 
 #[cfg(target_os = "linux")]
-pub(super) fn pin_write_directory(_path: &Path) -> Result<PreferenceDirectory, ConfigError> {
+pub(super) fn pin_write_directory(path: &Path) -> Result<PreferenceDirectory, ConfigError> {
     use rustix::{
         fs::{CWD, Mode, OFlags, mkdirat, openat},
         io::Errno,
     };
 
+    let project_root = path
+        .parent()
+        .and_then(Path::parent)
+        .unwrap_or_else(|| Path::new("."));
     let flags = OFlags::PATH;
     let flags = flags | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-    let root = openat(CWD, ".", flags, Mode::empty()).map_err(|_| "config.project_unavailable")?;
+    let root = openat(CWD, project_root, flags, Mode::empty())
+        .map_err(|_| "config.project_unavailable")?;
     match mkdirat(&root, ".vesicle", Mode::from_raw_mode(0o700)) {
         Ok(()) | Err(Errno::EXIST) => {}
         Err(_) => return Err("config.create_directory_failed".into()),

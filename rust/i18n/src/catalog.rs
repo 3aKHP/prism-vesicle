@@ -256,6 +256,46 @@ define_catalog! {
         en: Simple("Session migration completed for {session_id}."),
         zh_cn: Simple("会话 {session_id} 迁移完成。"),
     },
+    TuiMessagesPanelTitle => "tui.messages.title" {
+        en: Simple(" Messages "),
+        zh_cn: Simple(" 消息 "),
+    },
+    TuiCommandQueued => "tui.queue.command_queued" {
+        en: Simple("Queued command ({count}): {command}"),
+        zh_cn: Simple("命令已入队（{count}）：{command}"),
+    },
+    TuiEffortStatus => "tui.effort.status" {
+        en: Simple("Reasoning effort: {tier}"),
+        zh_cn: Simple("当前推理强度：{tier}"),
+    },
+    TuiReasoningStatus => "tui.reasoning.status" {
+        en: Simple("Reasoning display: {mode}"),
+        zh_cn: Simple("当前推理展示：{mode}"),
+    },
+    TuiStageRequiresCommand => "tui.stage.requires_command" {
+        en: Simple("Stage sessions require `/stage <character-card-path> <scenario-card-path>`."),
+        zh_cn: Simple("Stage 会话请使用 `/stage <character-card-path> <scenario-card-path>` 启动。"),
+    },
+    TuiWorkspaceError => "tui.workspace.error" {
+        en: Simple("Workspace error: {detail}"),
+        zh_cn: Simple("工作区错误：{detail}"),
+    },
+    TuiNoArtifactsFound => "tui.artifacts.none" {
+        en: Simple("No artifacts found."),
+        zh_cn: Simple("未找到产物文件。"),
+    },
+    TuiPermissionStatus => "tui.permissions.status" {
+        en: Simple("Permission mode: {mode}"),
+        zh_cn: Simple("当前权限模式：{mode}"),
+    },
+    TuiThemeSessionSet => "tui.theme.session_set" {
+        en: Simple("Theme set to {value} (session)."),
+        zh_cn: Simple("当前会话主题已设为 {value}。"),
+    },
+    CliInteractiveTtyRequired => "cli.tty_required" {
+        en: Simple("Interactive terminal (TTY) is required on both stdin and stdout."),
+        zh_cn: Simple("此命令需要交互式终端（stdin 与 stdout 均须为 TTY）。"),
+    },
 
     // setup.*
     SetupTitle => "setup.title" {

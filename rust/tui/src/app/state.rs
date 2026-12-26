@@ -44,7 +44,10 @@ use crate::{
         TranscriptViewport, UsageSummary,
     },
     turn_focus::TurnFocusCursor,
-    workspace::{EditorStatusTone, ViewMode, WorkspaceController, WorkspaceMutation},
+    workspace::{
+        EditorStatusTone, FileStamp, ViewMode, WorkspaceController, WorkspaceMutation,
+        read_editable_file,
+    },
     workspace_ops::{
         EditorLauncher, ExternalDiskState, ExternalEditorHandoffOutcome, ExternalEditorHooks,
         ExternalEditorOwner, FileIdentity, FileOpOutcome, FileOperationOwner, ResolvedEditor,
@@ -167,6 +170,7 @@ pub struct TuiApp {
     pub(crate) last_turn_usage: Option<UsageSummary>,
     pub(crate) editor_was_dirty: bool,
     pub(crate) last_open_workspace_path: Option<String>,
+    pub(crate) last_editor_stamp: Option<FileStamp>,
 }
 
 impl TuiApp {
@@ -249,6 +253,7 @@ impl TuiApp {
             last_turn_usage: None,
             editor_was_dirty: false,
             last_open_workspace_path: None,
+            last_editor_stamp: None,
         };
 
         let startup_notices = snapshot.startup_notices.clone();
@@ -290,6 +295,10 @@ impl TuiApp {
 
     pub fn take_pending_external_edit(&mut self) -> Option<PendingExternalEdit> {
         self.pending_external_edit.take()
+    }
+
+    pub fn has_pending_external_edit(&self) -> bool {
+        self.pending_external_edit.is_some()
     }
 
     /// Project a fresh `HostSessionSnapshot` into all TUI sub-states.
@@ -380,15 +389,15 @@ impl TuiApp {
             locale: self.config.locale,
         };
 
-        if !snapshot.transcript.is_empty() || session_changed {
-            self.transcript = snapshot.transcript;
-        }
+        // Always project authoritative transcript & turn focus so rewind-to-empty
+        // clears stale messages and turn anchors even within the same session_id.
+        self.transcript = snapshot.transcript;
 
         if !snapshot.session_records.is_empty() {
             let _ = self
                 .turn_focus
                 .refresh_from_records(&snapshot.session_records);
-        } else if session_changed {
+        } else {
             self.turn_focus.clear();
         }
 
@@ -399,6 +408,7 @@ impl TuiApp {
         }
 
         if session_changed {
+            self.side_question.close();
             self.scheduler.on_session_switch(&mut self.queue);
             self.completion.invalidate_dynamic_cache();
         }
@@ -515,6 +525,7 @@ impl TuiApp {
                 self.busy = false;
                 self.streaming_assistant.clear();
                 self.streaming_reasoning.clear();
+                let rebuild_succeeded = snapshot.is_some();
                 if let Some(snap) = snapshot {
                     self.apply_snapshot(*snap);
                 }
@@ -522,7 +533,7 @@ impl TuiApp {
                 if cancelled {
                     let _ = self.scheduler.handle_interruption(
                         self.session_id.as_deref(),
-                        true,
+                        rebuild_succeeded,
                         &self.queue,
                     );
                     self.drain_next_queued_input_if_ready(bridge);
@@ -747,7 +758,7 @@ impl TuiApp {
             .update_draft_sync(&self.composer.value, builtin_commands(), &ctx);
     }
 
-    /// Synchronize `ValidationPanelState` with Workspace open/edit/save state.
+    /// Synchronize `ValidationPanelState` with Workspace open/edit/save/reload state.
     pub(crate) fn sync_workspace_validation(&mut self, saved_just_now: bool) {
         let current_path = self.workspace.open_file().map(|f| f.path().to_owned());
         let path_changed = current_path != self.last_open_workspace_path;
@@ -755,23 +766,28 @@ impl TuiApp {
 
         let Some(rel_path) = current_path else {
             self.editor_was_dirty = false;
+            self.last_editor_stamp = None;
             return;
         };
 
-        let is_dirty = self
+        let active_buf = self
             .workspace
             .buffers
             .active_buffer()
-            .is_some_and(|b| b.is_dirty());
+            .filter(|b| b.path() == rel_path);
+        let is_dirty = active_buf.is_some_and(|b| b.is_dirty());
+        let current_stamp = active_buf.map(|b| b.stamp());
+        let stamp_changed = !path_changed
+            && current_stamp.is_some()
+            && self.last_editor_stamp.is_some()
+            && current_stamp != self.last_editor_stamp;
+        self.last_editor_stamp = current_stamp;
 
-        if path_changed || saved_just_now {
+        if path_changed || saved_just_now || stamp_changed {
             if is_validation_eligible_path(&rel_path) {
-                let content = self
-                    .workspace
-                    .buffers
-                    .active_buffer()
-                    .map(|b| b.content().to_owned())
-                    .or_else(|| std::fs::read_to_string(self.project_root.join(&rel_path)).ok());
+                let content = active_buf.map(|b| b.content().to_owned()).or_else(|| {
+                    read_editable_file(&self.project_root, &rel_path).map(|(text, _)| text)
+                });
                 if let Some(text) = content {
                     let stamp = FileIdentity::from_path(&self.project_root.join(&rel_path));
                     self.validation.validate_and_store(&rel_path, &text, stamp);
@@ -816,6 +832,12 @@ impl TuiApp {
         let _ = self.workspace.apply_mutation(&mutation);
         self.validation.apply_file_op(outcome);
         self.last_open_workspace_path = self.workspace.open_file().map(|f| f.path().to_owned());
+        self.editor_was_dirty = self
+            .workspace
+            .buffers
+            .active_buffer()
+            .is_some_and(|b| b.is_dirty());
+        self.last_editor_stamp = self.workspace.buffers.active_buffer().map(|b| b.stamp());
         if let Some(notice) = self.file_ops.last_status() {
             let tone = match notice.tone {
                 crate::workspace_ops::StatusTone::Error => EditorStatusTone::Error,
@@ -873,8 +895,7 @@ impl TuiApp {
                     }
                     ExternalDiskState::Unchanged => {
                         if is_validation_eligible_path(rel_path)
-                            && let Ok(text) =
-                                std::fs::read_to_string(self.project_root.join(rel_path))
+                            && let Some((text, _)) = read_editable_file(self.project_root, rel_path)
                         {
                             let stamp = FileIdentity::from_path(&self.project_root.join(rel_path));
                             self.validation.validate_and_store(rel_path, &text, stamp);
@@ -899,6 +920,13 @@ impl TuiApp {
             launcher,
             &mut composite,
         );
+        self.last_open_workspace_path = self.workspace.open_file().map(|f| f.path().to_owned());
+        self.editor_was_dirty = self
+            .workspace
+            .buffers
+            .active_buffer()
+            .is_some_and(|b| b.is_dirty());
+        self.last_editor_stamp = self.workspace.buffers.active_buffer().map(|b| b.stamp());
         if let Some(notice) = self.external_editor.last_status() {
             let tone = match notice.tone {
                 crate::workspace_ops::StatusTone::Error => EditorStatusTone::Error,

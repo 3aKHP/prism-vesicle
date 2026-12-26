@@ -136,7 +136,7 @@ pub struct HostRuntime {
     bundle_dir: PathBuf,
     host_assets_dir: PathBuf,
     engine: String,
-    selection: Selection,
+    selection: Arc<Selection>,
     harness_runtime: Option<Arc<HarnessRuntimeContext>>,
     quality_runtime: Option<QualityRuntimeContext>,
     skill_catalogs: Arc<SessionCatalogRegistry>,
@@ -246,7 +246,7 @@ impl HostRuntime {
             bundle_dir,
             host_assets_dir,
             engine: options.engine,
-            selection,
+            selection: Arc::new(selection),
             harness_runtime,
             quality_runtime,
             skill_catalogs: Arc::new(SessionCatalogRegistry::new()),
@@ -295,7 +295,18 @@ impl HostRuntime {
         &self.engine
     }
 
+    pub fn load_engine_system_prompt(&self) -> Option<String> {
+        let assets = self.asset_stack();
+        crate::prompt::load_engine_prompt(&assets, &self.engine)
+            .ok()
+            .map(|(_, system, _)| system)
+    }
+
     pub fn selection(&self) -> &Selection {
+        &self.selection
+    }
+
+    pub fn selection_arc(&self) -> &Arc<Selection> {
         &self.selection
     }
 
@@ -377,6 +388,18 @@ impl HostRuntime {
         options: HostTurnOptions,
         observer: Option<&mut dyn FnMut(&AgentLoopEvent)>,
     ) -> Result<HostTurnOutcome, SessionError> {
+        self.run_turn_with_prompt_options(options, None, None, observer)
+    }
+
+    /// Execute a prompt turn with optional explicit rewind `parent_uuid`,
+    /// validated image attachment metadata, and live `AgentLoopEvent` forwarding.
+    pub fn run_turn_with_prompt_options(
+        &mut self,
+        options: HostTurnOptions,
+        parent_uuid: Option<Option<String>>,
+        images: Option<Vec<Value>>,
+        observer: Option<&mut dyn FnMut(&AgentLoopEvent)>,
+    ) -> Result<HostTurnOutcome, SessionError> {
         let session_id = match options.session_id.clone() {
             Some(id) => id,
             None => format!(
@@ -386,7 +409,8 @@ impl HostRuntime {
             ),
         };
         self.execute_loop_action(session_id, options, observer, |agent_loop, id, prompt| {
-            agent_loop.run_prompt(Some(id), prompt)
+            let parent_ref = parent_uuid.as_ref().map(|opt| opt.as_deref());
+            agent_loop.run_prompt_with_options(Some(id), prompt, parent_ref, images)
         })
     }
 
@@ -848,8 +872,12 @@ impl HostRuntime {
                     auto_truncate: prefs.mcp_output_auto_truncate,
                 });
 
-        let prompt_cache = std::mem::take(&mut self.prompt_cache);
-        let assets = self.asset_stack();
+        let assets = AssetStack::new(
+            &self.selection,
+            &self.project_root,
+            &self.user_config_dir,
+            &self.bundle_dir,
+        );
         let mut adapter_config = options.adapter_config.clone();
         adapter_config.project_root = Some(self.project_root.clone());
         adapter_config.session_id = Some(session_id.to_owned());
@@ -892,10 +920,21 @@ impl HostRuntime {
             model: adapter_config.model.clone(),
         };
 
+        let process_cancellation = ProcessCancellation::default();
+        let cancel_bridge = {
+            let cancel_token = adapter_config.cancel.clone();
+            let proc_cancel = process_cancellation.clone();
+            let handle = self.runtime.spawn(async move {
+                cancel_token.cancelled().await;
+                proc_cancel.cancel();
+            });
+            AbortOnDrop(handle)
+        };
+
         let mut composite = HostCompositeToolExecutor {
             runtime: Arc::clone(&self.runtime),
             process_manager: self.process_manager.as_ref(),
-            process_cancellation: ProcessCancellation::default(),
+            process_cancellation,
             skill_catalog: surface.skill_catalog.clone(),
             skill_activations: Arc::clone(&self.skill_activations),
             mcp_registry: self.mcp_registry.clone(),
@@ -1003,6 +1042,7 @@ impl HostRuntime {
         let mut system_blocks = vec![surface.system_prompt.clone()];
         system_blocks.extend(surface.system_suffix.clone());
 
+        let prompt_cache = std::mem::take(&mut self.prompt_cache);
         let (result, next_cache) = {
             let mut agent_loop = AgentLoop {
                 options: LoopOptions {
@@ -1031,6 +1071,7 @@ impl HostRuntime {
             (outcome, agent_loop.prompt_cache)
         };
         self.prompt_cache = next_cache;
+        drop(cancel_bridge);
 
         Ok(LoopExecution {
             value: result?,
@@ -1108,6 +1149,14 @@ impl HostRuntime {
 impl Drop for HostRuntime {
     fn drop(&mut self) {
         self.close();
+    }
+}
+
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
     }
 }
 

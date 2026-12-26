@@ -43,7 +43,16 @@ pub struct PermissionSettings {
 
 pub fn permission_settings() -> Result<PermissionSettings, ConfigError> {
     use crate::ConfigView::Permissions;
-    match Permissions.read_at(Path::new(&Permissions.path()?))? {
+    permission_settings_from_path(Path::new(&Permissions.path()?))
+}
+
+pub fn permission_settings_at(user_config_dir: &Path) -> Result<PermissionSettings, ConfigError> {
+    permission_settings_from_path(&user_config_dir.join("permissions.yaml"))
+}
+
+fn permission_settings_from_path(path: &Path) -> Result<PermissionSettings, ConfigError> {
+    use crate::ConfigView::Permissions;
+    match Permissions.read_at(path)? {
         Some(source) => read_permissions(&source),
         None => Ok(PermissionSettings {
             mode: "MOMENTUM".into(),

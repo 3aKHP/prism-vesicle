@@ -1,6 +1,6 @@
 //! Live Crossterm terminal runner for `TuiApp`, with panic-safe RAII terminal
-//! teardown, dedicated input-reader thread, 800ms tick cadence, and clean
-//! suspend/resume handoff for B5 external editor (`Ctrl+X`).
+//! teardown, dedicated input-reader thread, 800ms tick cadence, non-TTY guard,
+//! and race-free suspend/resume handoff for B5 external editor (`Ctrl+X`).
 
 use std::{
     io::{self, IsTerminal, Stdout, Write},
@@ -25,6 +25,7 @@ use crossterm::{
     },
 };
 use ratatui::{Terminal, backend::CrosstermBackend};
+use vesicle_i18n::{MessageKey, t_for};
 
 use crate::{
     terminal_title::{CrosstermTitleWriter, TERMINAL_TITLE_FRAME_INTERVAL_MS, TerminalTitleConfig},
@@ -42,13 +43,15 @@ const TICK_INTERVAL: Duration = Duration::from_millis(TERMINAL_TITLE_FRAME_INTER
 
 /// RAII terminal guard guaranteeing complete teardown (`cursor::Show`,
 /// `DisableBracketedPaste`, `DisableMouseCapture`, `LeaveAlternateScreen`,
-/// `disable_raw_mode`, clear title) even on early return or panic.
+/// `disable_raw_mode`, and optional title clear) even on partial failure,
+/// early return, or panic.
 pub struct TerminalSessionGuard {
     active: bool,
+    clear_title: bool,
 }
 
 impl TerminalSessionGuard {
-    pub fn enter() -> io::Result<(Self, Terminal<CrosstermBackend<Stdout>>)> {
+    pub fn enter(clear_title: bool) -> io::Result<(Self, Terminal<CrosstermBackend<Stdout>>)> {
         enable_raw_mode()?;
         let mut stdout = io::stdout();
         if let Err(err) = execute!(
@@ -57,24 +60,30 @@ impl TerminalSessionGuard {
             EnableBracketedPaste,
             EnableMouseCapture
         ) {
-            let _ = disable_raw_mode();
+            restore_terminal_state(clear_title);
             return Err(err);
         }
         let backend = CrosstermBackend::new(stdout);
         let terminal = match Terminal::new(backend) {
             Ok(t) => t,
             Err(err) => {
-                restore_terminal_state();
+                restore_terminal_state(clear_title);
                 return Err(err);
             }
         };
-        Ok((Self { active: true }, terminal))
+        Ok((
+            Self {
+                active: true,
+                clear_title,
+            },
+            terminal,
+        ))
     }
 
     /// Temporarily restore cooked terminal mode for B5 external editor handoff.
     pub fn suspend(&mut self) {
         if self.active {
-            restore_terminal_state();
+            restore_terminal_state(self.clear_title);
             self.active = false;
         }
     }
@@ -84,12 +93,15 @@ impl TerminalSessionGuard {
         if !self.active {
             enable_raw_mode()?;
             let mut stdout = io::stdout();
-            execute!(
+            if let Err(err) = execute!(
                 stdout,
                 EnterAlternateScreen,
                 EnableBracketedPaste,
                 EnableMouseCapture
-            )?;
+            ) {
+                restore_terminal_state(self.clear_title);
+                return Err(err);
+            }
             self.active = true;
         }
         Ok(())
@@ -97,7 +109,7 @@ impl TerminalSessionGuard {
 
     pub fn restore(&mut self) {
         if self.active {
-            restore_terminal_state();
+            restore_terminal_state(self.clear_title);
             self.active = false;
         }
     }
@@ -109,52 +121,50 @@ impl Drop for TerminalSessionGuard {
     }
 }
 
-fn restore_terminal_state() {
+fn restore_terminal_state(clear_title: bool) {
     let mut stdout = io::stdout();
-    let _ = execute!(
-        stdout,
-        Show,
-        DisableBracketedPaste,
-        DisableMouseCapture,
-        LeaveAlternateScreen,
-        SetTitle("")
-    );
+    if clear_title {
+        let _ = execute!(
+            stdout,
+            Show,
+            DisableBracketedPaste,
+            DisableMouseCapture,
+            LeaveAlternateScreen,
+            SetTitle("")
+        );
+    } else {
+        let _ = execute!(
+            stdout,
+            Show,
+            DisableBracketedPaste,
+            DisableMouseCapture,
+            LeaveAlternateScreen
+        );
+    }
     let _ = stdout.flush();
     let _ = disable_raw_mode();
 }
 
 struct InputReaderHandle {
     stop: Arc<AtomicBool>,
-    paused: Arc<AtomicBool>,
-    in_pause: Arc<AtomicBool>,
     join: Option<JoinHandle<()>>,
+    rx: mpsc::Receiver<io::Result<Event>>,
 }
 
 impl InputReaderHandle {
-    fn spawn() -> io::Result<(Self, mpsc::Receiver<io::Result<Event>>)> {
+    fn spawn() -> io::Result<Self> {
         let stop = Arc::new(AtomicBool::new(false));
-        let paused = Arc::new(AtomicBool::new(false));
-        let in_pause = Arc::new(AtomicBool::new(false));
         let (tx, rx) = mpsc::channel();
-
         let stop_bg = Arc::clone(&stop);
-        let paused_bg = Arc::clone(&paused);
-        let in_pause_bg = Arc::clone(&in_pause);
 
         let join = thread::Builder::new()
             .name("vesicle-tui-input".to_owned())
             .spawn(move || {
-                while !stop_bg.load(Ordering::Relaxed) {
-                    if paused_bg.load(Ordering::Acquire) {
-                        in_pause_bg.store(true, Ordering::Release);
-                        thread::sleep(INPUT_POLL_INTERVAL);
-                        continue;
-                    }
-                    in_pause_bg.store(false, Ordering::Release);
+                while !stop_bg.load(Ordering::Acquire) {
                     match event::poll(INPUT_POLL_INTERVAL) {
                         Ok(true) => {
-                            if paused_bg.load(Ordering::Acquire) {
-                                continue;
+                            if stop_bg.load(Ordering::Acquire) {
+                                break;
                             }
                             let res = event::read();
                             if tx.send(res).is_err() {
@@ -170,33 +180,26 @@ impl InputReaderHandle {
                 }
             })?;
 
-        Ok((
-            Self {
-                stop,
-                paused,
-                in_pause,
-                join: Some(join),
-            },
+        Ok(Self {
+            stop,
+            join: Some(join),
             rx,
-        ))
+        })
     }
 
-    fn pause(&self) {
-        self.paused.store(true, Ordering::Release);
-        let deadline = Instant::now() + Duration::from_millis(200);
-        while !self.in_pause.load(Ordering::Acquire) && Instant::now() < deadline {
-            thread::sleep(Duration::from_millis(5));
+    /// Stop and join the background input thread completely so zero threads read
+    /// stdin while an external editor owns the TTY.
+    fn shutdown(mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(join) = self.join.take() {
+            let _ = join.join();
         }
-    }
-
-    fn resume(&self) {
-        self.paused.store(false, Ordering::Release);
     }
 }
 
 impl Drop for InputReaderHandle {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
+        self.stop.store(true, Ordering::Release);
         if let Some(join) = self.join.take() {
             let _ = join.join();
         }
@@ -206,19 +209,28 @@ impl Drop for InputReaderHandle {
 struct LiveExternalEditorHooks<'a> {
     guard: &'a mut TerminalSessionGuard,
     terminal: &'a mut Terminal<CrosstermBackend<Stdout>>,
-    input: &'a InputReaderHandle,
+    input: &'a mut Option<InputReaderHandle>,
+    resume_error: Option<io::Error>,
 }
 
 impl ExternalEditorHooks for LiveExternalEditorHooks<'_> {
     fn suspend_renderer(&mut self) {
-        self.input.pause();
+        if let Some(handle) = self.input.take() {
+            handle.shutdown();
+        }
         self.guard.suspend();
     }
 
     fn resume_renderer(&mut self) {
-        let _ = self.guard.resume();
+        if let Err(err) = self.guard.resume() {
+            self.resume_error = Some(err);
+            return;
+        }
         let _ = self.terminal.clear();
-        self.input.resume();
+        match InputReaderHandle::spawn() {
+            Ok(handle) => *self.input = Some(handle),
+            Err(err) => self.resume_error = Some(err),
+        }
     }
 
     fn reproject_terminal_title(&mut self) {}
@@ -227,11 +239,21 @@ impl ExternalEditorHooks for LiveExternalEditorHooks<'_> {
 }
 
 /// Run the full interactive `TuiApp` against a live `TuiHostBridge` on the
-/// current terminal.
+/// current terminal. Fails cleanly without writing ANSI escapes if stdin or
+/// stdout is not a TTY.
 pub fn run_tui_app(mut config: TuiAppConfig, bridge: &mut dyn TuiHostBridge) -> io::Result<()> {
-    let is_tty = io::stdout().is_terminal();
-    config.is_tty = is_tty;
-    config.title_config = TerminalTitleConfig::from_env(is_tty);
+    let stdin_tty = io::stdin().is_terminal();
+    let stdout_tty = io::stdout().is_terminal();
+    if !stdin_tty || !stdout_tty {
+        return Err(io::Error::other(t_for(
+            config.locale,
+            MessageKey::CliInteractiveTtyRequired,
+            &[],
+        )));
+    }
+
+    config.is_tty = true;
+    config.title_config = TerminalTitleConfig::from_env(true);
     if config.env_theme_raw.is_none() {
         config.env_theme_raw = std::env::var("VESICLE_THEME").ok();
     }
@@ -239,8 +261,9 @@ pub fn run_tui_app(mut config: TuiAppConfig, bridge: &mut dyn TuiHostBridge) -> 
 
     let snapshot = bridge.initial_snapshot().map_err(io::Error::other)?;
 
-    let (mut guard, mut terminal) = TerminalSessionGuard::enter()?;
-    let (input, input_rx) = InputReaderHandle::spawn()?;
+    let clear_title = config.title_config.enabled();
+    let (mut guard, mut terminal) = TerminalSessionGuard::enter(clear_title)?;
+    let mut input = Some(InputReaderHandle::spawn()?);
     let mut app = TuiApp::new(
         config,
         snapshot,
@@ -254,18 +277,25 @@ pub fn run_tui_app(mut config: TuiAppConfig, bridge: &mut dyn TuiHostBridge) -> 
         while !app.should_quit() {
             let mut dirty = false;
 
-            // 1. Drain any pending terminal events cleanly.
-            match input_rx.recv_timeout(LOOP_WAKE_INTERVAL) {
-                Ok(Ok(ev)) => {
-                    app.handle_event(ev, bridge);
-                    dirty = true;
-                    while let Ok(Ok(extra)) = input_rx.try_recv() {
-                        app.handle_event(extra, bridge);
+            // 1. Drain pending terminal events cleanly, propagating I/O errors
+            //    and breaking immediately on quit or pending external editor handoff.
+            if let Some(ref handle) = input {
+                match handle.rx.recv_timeout(LOOP_WAKE_INTERVAL) {
+                    Ok(Ok(ev)) => {
+                        app.handle_event(ev, bridge);
+                        dirty = true;
+                        while !app.should_quit() && !app.has_pending_external_edit() {
+                            match handle.rx.try_recv() {
+                                Ok(Ok(extra)) => app.handle_event(extra, bridge),
+                                Ok(Err(err)) => return Err(err),
+                                Err(_) => break,
+                            }
+                        }
                     }
+                    Ok(Err(err)) => return Err(err),
+                    Err(mpsc::RecvTimeoutError::Timeout) => {}
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
                 }
-                Ok(Err(err)) => return Err(err),
-                Err(mpsc::RecvTimeoutError::Timeout) => {}
-                Err(mpsc::RecvTimeoutError::Disconnected) => break,
             }
 
             // 2. Drain any async Host events immediately for low-latency streaming.
@@ -286,19 +316,24 @@ pub fn run_tui_app(mut config: TuiAppConfig, bridge: &mut dyn TuiHostBridge) -> 
                 dirty = true;
             }
 
-            // 4. Handle pending B5 external editor handoff with suspend -> launch -> resume.
+            // 4. Handle pending B5 external editor handoff with full input-thread
+            //    shutdown -> terminal suspend -> launch -> resume -> fresh input thread.
             if let Some(req) = app.take_pending_external_edit() {
                 let mut hooks = LiveExternalEditorHooks {
                     guard: &mut guard,
                     terminal: &mut terminal,
-                    input: &input,
+                    input: &mut input,
+                    resume_error: None,
                 };
                 let mut launcher = SystemEditorLauncher;
                 let _ = app.run_external_editor(req, &mut launcher, &mut hooks);
+                if let Some(err) = hooks.resume_error {
+                    return Err(err);
+                }
                 dirty = true;
             }
 
-            if dirty {
+            if dirty && !app.should_quit() {
                 draw_frame(&mut terminal, &mut app)?;
             }
         }
@@ -306,7 +341,9 @@ pub fn run_tui_app(mut config: TuiAppConfig, bridge: &mut dyn TuiHostBridge) -> 
     })();
 
     app.teardown();
-    drop(input);
+    if let Some(handle) = input.take() {
+        handle.shutdown();
+    }
     drop(terminal);
     guard.restore();
     result

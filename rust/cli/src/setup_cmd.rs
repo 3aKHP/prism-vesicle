@@ -3,8 +3,7 @@
 
 use std::{
     ffi::OsString,
-    io::{self, Write},
-    path::PathBuf,
+    io::{self, IsTerminal, Write},
     process::ExitCode,
 };
 
@@ -13,7 +12,7 @@ use vesicle_setup::{SetupRunOptions, run_setup_wizard};
 use vesicle_tui::theme::ThemeMode;
 
 use crate::{
-    locale::{localized_setup_help, localized_unsupported_args},
+    locale::{localized_setup_help, localized_tty_required, localized_unsupported_args},
     tui_cmd::{TuiLaunchOptions, run_with_options},
 };
 
@@ -35,6 +34,11 @@ pub fn run(args: &[OsString], locale: Locale) -> ExitCode {
                 return ExitCode::from(2);
             }
         }
+    }
+
+    if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
+        let _ = writeln!(io::stderr(), "{}", localized_tty_required(locale));
+        return ExitCode::FAILURE;
     }
 
     let runtime = match tokio::runtime::Builder::new_multi_thread()
@@ -62,14 +66,15 @@ pub fn run(args: &[OsString], locale: Locale) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    drop(runtime);
 
     if completion.launch {
         // One-time handoff into the live TUI targeting the chosen project directory
         // (never persisted to host config).
         let launch_opts = TuiLaunchOptions {
-            project_root: completion
-                .project_directory
-                .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))),
+            project_root: completion.project_directory.unwrap_or_else(|| {
+                std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."))
+            }),
             theme: theme_preference,
             locale: current_locale(),
             ..TuiLaunchOptions::default()

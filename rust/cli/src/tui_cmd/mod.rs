@@ -6,7 +6,7 @@ pub mod projection;
 use std::{
     env,
     ffi::OsString,
-    io::{self, Write},
+    io::{self, IsTerminal, Write},
     path::PathBuf,
     process::ExitCode,
 };
@@ -17,7 +17,7 @@ use vesicle_tui::{
     theme::ThemeMode,
 };
 
-use crate::locale::{localized_tui_help, localized_unsupported_args};
+use crate::locale::{localized_tty_required, localized_tui_help, localized_unsupported_args};
 
 pub use bridge::{RealHostBridge, RealHostBridgeOptions};
 
@@ -72,6 +72,11 @@ pub fn run(args: &[OsString], locale: Locale) -> ExitCode {
 /// Launch the interactive TUI with pre-parsed `TuiLaunchOptions` (also used by
 /// `vesicle-rust-dev setup` when the user selects one-time launch).
 pub fn run_with_options(opts: TuiLaunchOptions) -> ExitCode {
+    if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
+        let _ = writeln!(io::stderr(), "{}", localized_tty_required(opts.locale));
+        return ExitCode::FAILURE;
+    }
+
     let bridge_opts = RealHostBridgeOptions {
         project_root: opts.project_root,
         user_config_dir: None,

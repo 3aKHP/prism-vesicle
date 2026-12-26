@@ -4,6 +4,7 @@ use crossterm::event::{
     Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEvent, MouseEventKind,
 };
 use ratatui::layout::Rect;
+use serde_json::Value;
 use vesicle_config::ExperimentalQualityMode;
 use vesicle_i18n::{MessageKey, t_for};
 use vesicle_permissions::PermissionMode;
@@ -17,16 +18,17 @@ use crate::{
         ThemeAction, WebSearchAction, builtin_commands, parse_host_command_action,
         permission_mode_str, reasoning_tier_str, render_engine_list,
     },
-    composer::{ComposerAction, ImagePasteOutcome},
+    composer::{ComposerAction, ComposerAttachment, ImagePasteOutcome},
+    layout::{LayoutInput, LayoutMetrics},
     panels::{
         BottomSurfaceDispatch, BottomSurfaceKind, BranchPickerOutcome, BranchPickerState,
         DispatchContext, GatePromptOutcome, ModelPickerOutcome, ModelPickerState,
         PermissionPromptOutcome, QualityDecisionOutcome, QualityJudgeCandidate,
         QualityPickerOutcome, QualityPickerState, QualityRewriteConfirmState,
-        QuestionPromptOutcome, RewindPickerOutcome, RewindPickerState, SessionPickerOutcome,
-        SessionPickerState, ShellPage, SkillPickerOutcome, SkillPickerState,
+        QuestionPromptOutcome, RewindPickerOutcome, RewindPickerState, RewindRestoreOption,
+        SessionPickerOutcome, SessionPickerState, ShellPage, SkillPickerOutcome, SkillPickerState,
         TwoStageConfirmOutcome, YoloPromptState, dispatch_bottom_surface_key, is_altgr_printable,
-        is_page_switch_key, pending_decision_kind,
+        is_page_switch_key, pending_decision_kind, rewind_restore_options,
     },
     queue::{
         CommandSubmissionRoute, CtrlCAction, PromptEscapeAction, QueuedInput,
@@ -35,14 +37,18 @@ use crate::{
     side_question::{SideQuestionKeyOutcome, SideQuestionOpenOutcome},
     theme::{ThemePreference, next_auto_theme_boundary},
     turn_focus::{CandidateDirection, CandidateSwitchOutcome, FocusDirection},
-    workspace::{EditorStatusTone, ShellPage as WorkspaceShellPage, WorkspaceFocusRegion},
+    workspace::{
+        EditorStatusTone, ShellPage as WorkspaceShellPage, WorkspaceFocusRegion, read_editable_file,
+    },
     workspace_ops::{
-        ExternalEditorKeyOutcome, ExternalEditorRequestOutcome, FileOpKeyOutcome,
+        ExternalEditorKeyOutcome, ExternalEditorRequestOutcome, FileIdentity, FileOpKeyOutcome,
         ValidationKeyOutcome, is_validation_eligible_path,
     },
 };
 
 use super::{bridge::TuiHostBridge, state::TuiApp};
+
+const MAX_COMPOSER_HISTORY: usize = 50;
 
 fn to_workspace_page(page: ShellPage) -> WorkspaceShellPage {
     match page {
@@ -63,6 +69,38 @@ fn normalize_altgr(mut key: KeyEvent) -> KeyEvent {
             .remove(KeyModifiers::CONTROL | KeyModifiers::ALT);
     }
     key
+}
+
+fn encode_queued_attachments(attachments: &[ComposerAttachment]) -> Vec<Value> {
+    attachments
+        .iter()
+        .map(|a| {
+            serde_json::json!({
+                "id": a.id,
+                "mediaType": a.media_type,
+                "bytes": a.bytes,
+                "source": a.source,
+                "filename": a.filename,
+                "sourcePath": a.source_path,
+            })
+        })
+        .collect()
+}
+
+fn decode_queued_attachments(values: &[Value]) -> Vec<ComposerAttachment> {
+    values
+        .iter()
+        .filter_map(|v| {
+            Some(ComposerAttachment {
+                id: v["id"].as_str()?.to_owned(),
+                media_type: v["mediaType"].as_str()?.to_owned(),
+                bytes: v["bytes"].as_u64().unwrap_or(0) as usize,
+                source: v["source"].as_str().unwrap_or("clipboard").to_owned(),
+                filename: v["filename"].as_str().map(str::to_owned),
+                source_path: v["sourcePath"].as_str().map(str::to_owned),
+            })
+        })
+        .collect()
 }
 
 impl TuiApp {
@@ -89,20 +127,24 @@ impl TuiApp {
             return;
         }
 
-        // Splash never blocks input: dismiss immediately on any key press.
-        if self.splash.is_visible() {
-            self.splash.dismiss_on_input();
-        }
-
-        // 1. Ctrl+C: copy active selection or trigger 3000ms double-press exit guard.
-        if is_ctrl_only(key, 'c') && !is_altgr_printable(key) {
+        // 1. Ctrl+C always works even while splash is visible: copy selection or 3s exit guard.
+        if is_ctrl_only(key, 'c') {
             let selection = if self.viewport.selection().is_some() {
                 let palette = self.palette();
+                let metrics = LayoutMetrics::resolve(LayoutInput::new(
+                    self.last_area.width.max(20),
+                    self.last_area.height.max(6),
+                ));
+                let stream_width = if self.page == ShellPage::Chat && metrics.show_sidebar {
+                    usize::from(metrics.main_width).saturating_sub(4).max(16)
+                } else {
+                    usize::from(self.last_area.width).saturating_sub(4).max(16)
+                };
                 let focused_ids: Vec<&str> = self.turn_focus.focused_message_ids();
                 let lines = crate::transcript::build_transcript_lines(
                     &self.transcript,
                     crate::transcript::TranscriptRenderOptions {
-                        width: usize::from(self.last_area.width.saturating_sub(4).max(20)),
+                        width: stream_width,
                         reasoning_mode: self.sidebar.reasoning_mode,
                         active_engine: Some(&self.header.engine_id),
                         focused_message_ids: &focused_ids,
@@ -138,137 +180,88 @@ impl TuiApp {
         }
         self.ctrl_c_exit.reset();
 
-        // 2. Ctrl+O ALWAYS outranks every bottom-surface modal, active reading,
+        // 2. Startup splash dismisses cleanly on the first keypress without leaking input
+        //    into an underlying modal or composer.
+        if self.splash.is_visible() {
+            self.splash.dismiss_on_input();
+            return;
+        }
+
+        // 3. Ctrl+O ALWAYS outranks every bottom-surface modal, active reading,
         //    /btw overlay, and Workspace B4/B5 dialogs.
         if is_page_switch_key(key) {
             self.toggle_shell_page();
             return;
         }
 
-        // 3. Ephemeral `/btw` overlay captures navigation while open.
+        // 4. Ephemeral `/btw` overlay captures navigation while open.
         if self.side_question.is_open() {
-            match self.side_question.handle_key(key) {
-                SideQuestionKeyOutcome::CopyAnswer(answer) => {
-                    let _ = copy_text_with_backend(self.clipboard.as_ref(), &answer);
-                }
-                SideQuestionKeyOutcome::Closed
-                | SideQuestionKeyOutcome::Cleared
-                | SideQuestionKeyOutcome::Consumed => {}
-                SideQuestionKeyOutcome::Ignored => {}
+            if let SideQuestionKeyOutcome::CopyAnswer(answer) = self.side_question.handle_key(key) {
+                let _ = copy_text_with_backend(self.clipboard.as_ref(), &answer);
             }
             return;
         }
 
-        // 4. Workspace-owned overlays & keybinds when on Workspace and no
-        //    non-suppressed BottomSurface modal (Yolo/Migration/Picker) is active.
-        let active_surface_kind = self.bottom_surface.resolve_for_page(self.page).kind();
-        if self.page == ShellPage::Workspace
-            && active_surface_kind == BottomSurfaceKind::Composer
-            && !self.reader.is_active()
-            && self.handle_workspace_key(key)
+        // 5. Active non-composer BottomSurface modals & ReadingController take precedence
+        //    over Workspace & global shortcuts (except Ctrl+O above).
+        let surface_kind_before = self.bottom_surface.resolve_for_page(self.page).kind();
+        let modal_or_reading_active =
+            surface_kind_before != BottomSurfaceKind::Composer || self.reader.is_active();
+
+        if modal_or_reading_active {
+            let _ = self.dispatch_bottom_surface(key, bridge);
+            return;
+        }
+
+        // 6. Cross-page global shortcuts (after bottom-surface modals, before Workspace):
+        //    - Ctrl+B opens /branch picker (refused when busy)
+        //    - Alt+Left / Alt+Right candidate switch guidance
+        if is_ctrl_only(key, 'b') {
+            self.open_branch_picker(bridge);
+            return;
+        }
+        if key.modifiers.contains(KeyModifiers::ALT)
+            && !key.modifiers.contains(KeyModifiers::CONTROL)
+            && matches!(key.code, KeyCode::Left | KeyCode::Right)
+            && !self.artifact_focus.is_active()
         {
+            let dir = if key.code == KeyCode::Left {
+                CandidateDirection::Previous
+            } else {
+                CandidateDirection::Next
+            };
+            if let CandidateSwitchOutcome::RejectedGuidance {
+                message,
+                duplicate_of_previous,
+            } = self.turn_focus.handle_candidate_switch(dir, false)
+                && !duplicate_of_previous
+            {
+                self.push_system_notice(message, false);
+            }
             return;
         }
 
-        // 5. BottomSurface + ReadingController unified dispatch.
-        let palette = self.palette();
-        let dispatch_ctx = DispatchContext {
-            width: self.last_area.width.max(20),
-            bottom_height: self.last_area.height.clamp(3, 14),
-            reading_height: self.last_area.height.saturating_sub(2).max(3),
-            registry: self.provider_registry.as_deref(),
-            palette,
-        };
-        let dispatch = dispatch_bottom_surface_key(
-            key,
-            &mut self.page,
-            &mut self.bottom_surface,
-            &mut self.reader,
-            &dispatch_ctx,
-        );
-
-        match dispatch {
-            BottomSurfaceDispatch::Ignored | BottomSurfaceDispatch::ReadingHandled => return,
-            BottomSurfaceDispatch::PageSwitched(next) => {
-                self.workspace.set_active_page(to_workspace_page(next));
-                self.header.page = match next {
-                    ShellPage::Chat => ActivePage::Chat,
-                    ShellPage::Workspace => ActivePage::Workspace,
-                };
+        // 7. Workspace-owned overlays & keybinds when on Workspace.
+        //    When Workspace focus is Tree/Editor (not Composer), NEVER leak unhandled keys
+        //    down into the unfocused shared composer!
+        if self.page == ShellPage::Workspace {
+            let consumed = self.handle_workspace_key(key);
+            if consumed || self.workspace.focus_region() != WorkspaceFocusRegion::Composer {
                 return;
             }
-            BottomSurfaceDispatch::ComposerEnterBlocked => {
-                if let Some(kind) = pending_decision_kind(&self.bottom_surface) {
-                    let msg = t_for(
-                        self.config.locale,
-                        MessageKey::TuiComposerPendingNotice,
-                        &[("kind", kind.label(self.config.locale).into())],
-                    );
-                    self.workspace.set_status(msg, EditorStatusTone::Warning);
-                }
-                return;
-            }
-            BottomSurfaceDispatch::Yolo(outcome) => {
-                self.handle_yolo_outcome(outcome, bridge);
-                return;
-            }
-            BottomSurfaceDispatch::Migration(outcome) => {
-                self.handle_migration_outcome(outcome, bridge);
-                return;
-            }
-            BottomSurfaceDispatch::Permission(outcome) => {
-                self.handle_permission_outcome(outcome, bridge);
-                return;
-            }
-            BottomSurfaceDispatch::Quality(outcome) => {
-                self.handle_quality_decision_outcome(outcome, bridge);
-                return;
-            }
-            BottomSurfaceDispatch::Question(outcome) => {
-                self.handle_question_outcome(outcome, bridge);
-                return;
-            }
-            BottomSurfaceDispatch::Gate(outcome) => {
-                self.handle_gate_outcome(outcome, bridge);
-                return;
-            }
-            BottomSurfaceDispatch::Rewind(outcome) => {
-                self.handle_rewind_outcome(outcome, bridge);
-                return;
-            }
-            BottomSurfaceDispatch::Branch(outcome) => {
-                self.handle_branch_outcome(outcome, bridge);
-                return;
-            }
-            BottomSurfaceDispatch::Session(outcome) => {
-                self.handle_session_outcome(outcome, bridge);
-                return;
-            }
-            BottomSurfaceDispatch::Skill(outcome) => {
-                self.handle_skill_outcome(outcome, bridge);
-                return;
-            }
-            BottomSurfaceDispatch::QualityRewrite(outcome) => {
-                self.handle_quality_rewrite_outcome(outcome, bridge);
-                return;
-            }
-            BottomSurfaceDispatch::QualityPicker(outcome) => {
-                self.handle_quality_picker_outcome(outcome, bridge);
-                return;
-            }
-            BottomSurfaceDispatch::Model(outcome) => {
-                self.handle_model_outcome(outcome, bridge);
-                return;
-            }
-            BottomSurfaceDispatch::PassToComposer => {}
         }
 
-        // 6. Chat-page global shortcuts (when Composer owns the bottom).
+        // 8. BottomSurface Composer Enter guard (blocks plain Enter on Workspace while pending).
+        if !self.dispatch_bottom_surface(key, bridge) {
+            return;
+        }
+
+        // 9. Chat-page global shortcuts (when Composer owns the bottom).
         if self.page == ShellPage::Chat && self.handle_chat_shortcut(key, bridge) {
             return;
         }
 
-        // 7. Slash command / argument completion menu when popup is open.
+        // 10. Slash command / argument completion menu when popup is open.
         if self.completion.is_popup_open() {
             let draft_snapshot = self.composer.value.clone();
             match self.completion.handle_key(&draft_snapshot, key) {
@@ -294,7 +287,7 @@ impl TuiApp {
             }
         }
 
-        // 8. Prompt-level Escape (interrupt busy / double-Esc clear / double-Esc /rewind).
+        // 11. Prompt-level Escape (interrupt busy / double-Esc clear / double-Esc /rewind).
         if matches!(key.code, KeyCode::Esc)
             && !key
                 .modifiers
@@ -330,7 +323,7 @@ impl TuiApp {
             return;
         }
 
-        // 9. Composer editing & submission (normalizing Windows AltGr keys).
+        // 12. Composer editing & submission (normalizing Windows AltGr keys).
         let cols = usize::from(self.last_area.width.saturating_sub(4).max(16));
         let outcome = self.composer.apply_key(normalize_altgr(key), Some(cols));
         if outcome.handled {
@@ -351,9 +344,7 @@ impl TuiApp {
                     ComposerAction::HistoryUp => {
                         if self.busy && self.composer.is_empty() {
                             if let Some(recalled) = self.queue.recall_last() {
-                                let text = recalled.display_text().to_owned();
-                                let len = text.len();
-                                self.composer.set_value(text, len);
+                                self.restore_recalled_input(recalled);
                                 self.footer.queued_count = self.queue.len();
                             }
                         } else {
@@ -370,6 +361,96 @@ impl TuiApp {
             } else {
                 self.refresh_completion();
             }
+        }
+    }
+
+    /// Dispatch a key through `dispatch_bottom_surface_key`.
+    /// Returns `true` ONLY when `BottomSurfaceDispatch::PassToComposer` allows
+    /// continuing to composer handling.
+    fn dispatch_bottom_surface(&mut self, key: KeyEvent, bridge: &mut dyn TuiHostBridge) -> bool {
+        let palette = self.palette();
+        let dispatch_ctx = DispatchContext {
+            width: self.last_area.width.max(20),
+            bottom_height: self.last_area.height.clamp(3, 14),
+            reading_height: self.last_area.height.saturating_sub(2).max(3),
+            registry: self.provider_registry.as_deref(),
+            palette,
+        };
+        let dispatch = dispatch_bottom_surface_key(
+            key,
+            &mut self.page,
+            &mut self.bottom_surface,
+            &mut self.reader,
+            &dispatch_ctx,
+        );
+
+        match dispatch {
+            BottomSurfaceDispatch::Ignored | BottomSurfaceDispatch::ReadingHandled => false,
+            BottomSurfaceDispatch::PageSwitched(_) => false,
+            BottomSurfaceDispatch::ComposerEnterBlocked => {
+                if let Some(kind) = pending_decision_kind(&self.bottom_surface) {
+                    let msg = t_for(
+                        self.config.locale,
+                        MessageKey::TuiComposerPendingNotice,
+                        &[("kind", kind.label(self.config.locale).into())],
+                    );
+                    self.workspace.set_status(msg, EditorStatusTone::Warning);
+                }
+                false
+            }
+            BottomSurfaceDispatch::Yolo(outcome) => {
+                self.handle_yolo_outcome(outcome, bridge);
+                false
+            }
+            BottomSurfaceDispatch::Migration(outcome) => {
+                self.handle_migration_outcome(outcome, bridge);
+                false
+            }
+            BottomSurfaceDispatch::Permission(outcome) => {
+                self.handle_permission_outcome(outcome, bridge);
+                false
+            }
+            BottomSurfaceDispatch::Quality(outcome) => {
+                self.handle_quality_decision_outcome(outcome, bridge);
+                false
+            }
+            BottomSurfaceDispatch::Question(outcome) => {
+                self.handle_question_outcome(outcome, bridge);
+                false
+            }
+            BottomSurfaceDispatch::Gate(outcome) => {
+                self.handle_gate_outcome(outcome, bridge);
+                false
+            }
+            BottomSurfaceDispatch::Rewind(outcome) => {
+                self.handle_rewind_outcome(outcome, bridge);
+                false
+            }
+            BottomSurfaceDispatch::Branch(outcome) => {
+                self.handle_branch_outcome(outcome, bridge);
+                false
+            }
+            BottomSurfaceDispatch::Session(outcome) => {
+                self.handle_session_outcome(outcome, bridge);
+                false
+            }
+            BottomSurfaceDispatch::Skill(outcome) => {
+                self.handle_skill_outcome(outcome, bridge);
+                false
+            }
+            BottomSurfaceDispatch::QualityRewrite(outcome) => {
+                self.handle_quality_rewrite_outcome(outcome, bridge);
+                false
+            }
+            BottomSurfaceDispatch::QualityPicker(outcome) => {
+                self.handle_quality_picker_outcome(outcome, bridge);
+                false
+            }
+            BottomSurfaceDispatch::Model(outcome) => {
+                self.handle_model_outcome(outcome, bridge);
+                false
+            }
+            BottomSurfaceDispatch::PassToComposer => true,
         }
     }
 
@@ -447,7 +528,7 @@ impl TuiApp {
             && !self.workspace.buffers.save_as.active;
 
         // 4. B5 `Ctrl+X` external editor handoff when a regular file is open or selected.
-        if no_b3_bar && is_ctrl_only(key, 'x') && !is_altgr_printable(key) {
+        if no_b3_bar && is_ctrl_only(key, 'x') {
             let target = self
                 .workspace
                 .open_file()
@@ -479,6 +560,8 @@ impl TuiApp {
         }
 
         // 5. B4 `v` (in Tree/Viewer) or `Alt+V` toggles/runs validation findings panel.
+        //    Always binds the snapshot to `rel_path` (recording `NoMatch` for ineligible paths
+        //    like `tmp/`) so another file's stale findings never bleed across targets.
         let trigger_validate = no_b3_bar
             && ((key.modifiers.contains(KeyModifiers::ALT)
                 && !key.modifiers.contains(KeyModifiers::CONTROL)
@@ -502,24 +585,25 @@ impl TuiApp {
                         .map(|r| r.node.rel_path.clone())
                 });
             if let Some(rel_path) = target {
-                if is_validation_eligible_path(&rel_path) {
-                    let content = self
-                        .workspace
-                        .buffers
-                        .active_buffer()
-                        .filter(|b| b.path() == rel_path)
-                        .map(|b| b.content().to_owned())
-                        .or_else(|| {
-                            std::fs::read_to_string(self.project_root.join(&rel_path)).ok()
-                        });
-                    if let Some(text) = content {
-                        let stamp = crate::workspace_ops::FileIdentity::from_path(
-                            &self.project_root.join(&rel_path),
-                        );
-                        self.validation.validate_and_store(&rel_path, &text, stamp);
-                    }
+                let content = self
+                    .workspace
+                    .buffers
+                    .active_buffer()
+                    .filter(|b| b.path() == rel_path)
+                    .map(|b| b.content().to_owned())
+                    .or_else(|| {
+                        read_editable_file(&self.project_root, &rel_path).map(|(text, _)| text)
+                    });
+                let stamp = FileIdentity::from_path(&self.project_root.join(&rel_path));
+                if let Some(text) = content {
+                    self.validation.validate_and_store(&rel_path, &text, stamp);
+                    self.validation.open_panel();
+                } else if !is_validation_eligible_path(&rel_path) {
+                    self.validation.validate_and_store(&rel_path, "", stamp);
+                    self.validation.open_panel();
+                } else {
+                    self.validation.clear();
                 }
-                self.validation.open_panel();
                 return true;
             }
         }
@@ -550,22 +634,19 @@ impl TuiApp {
             }
         }
 
-        // 7. Delegate to B3 `WorkspaceController::handle_key`, tracking save/dirty/open.
-        let is_save_key = is_ctrl_only(key, 's') && !is_altgr_printable(key);
-        let was_dirty = self
-            .workspace
-            .buffers
-            .active_buffer()
-            .is_some_and(|b| b.is_dirty());
+        // 7. Delegate to B3 `WorkspaceController::handle_key`, detecting save/reload via
+        //    buffer `file_stamp()` changes (catching Ctrl+S, \x13, OverwriteConfirm, ReloadConfirm, SaveAs).
+        let stamp_before = self.workspace.buffers.active_buffer().map(|b| b.stamp());
+        let path_before = self.workspace.open_file().map(|f| f.path().to_owned());
         let consumed = self.workspace.handle_key(key);
         if consumed {
-            let now_dirty = self
-                .workspace
-                .buffers
-                .active_buffer()
-                .is_some_and(|b| b.is_dirty());
-            let saved_just_now = is_save_key && was_dirty && !now_dirty;
-            self.sync_workspace_validation(saved_just_now);
+            let stamp_after = self.workspace.buffers.active_buffer().map(|b| b.stamp());
+            let path_after = self.workspace.open_file().map(|f| f.path().to_owned());
+            let saved_or_reloaded = path_before == path_after
+                && stamp_before.is_some()
+                && stamp_after.is_some()
+                && stamp_before != stamp_after;
+            self.sync_workspace_validation(saved_or_reloaded);
         }
         consumed
     }
@@ -581,6 +662,7 @@ impl TuiApp {
                     self.header.page = ActivePage::Workspace;
                     self.bottom_surface.suppress_decision_panels = true;
                     self.sync_workspace_validation(false);
+                    self.sync_reader();
                 }
                 ArtifactFocusKeyResult::Moved(path) => {
                     self.sidebar.selected_artifact_path = Some(path);
@@ -596,25 +678,16 @@ impl TuiApp {
             && !key.modifiers.contains(KeyModifiers::CONTROL)
             && matches!(key.code, KeyCode::Char('a' | 'A'))
         {
-            if self.artifact_focus.enter(
+            return self.artifact_focus.enter(
                 self.footer.sidebar_visible,
                 self.busy,
                 &self.sidebar.artifacts,
                 self.sidebar.selected_artifact_path.as_deref(),
-            ) {
-                return true;
-            }
-            return false;
-        }
-
-        // Ctrl+B opens branch candidate tree picker.
-        if is_ctrl_only(key, 'b') && !is_altgr_printable(key) {
-            self.open_branch_picker(bridge);
-            return true;
+            );
         }
 
         // Ctrl+R regenerates focused or latest completed turn.
-        if is_ctrl_only(key, 'r') && !is_altgr_printable(key) {
+        if is_ctrl_only(key, 'r') {
             if !self.busy {
                 let target = self.turn_focus.regenerate_target().map(str::to_owned);
                 self.start_regenerate(target.as_deref(), bridge);
@@ -665,27 +738,6 @@ impl TuiApp {
             return true;
         }
 
-        // Alt+Left / Alt+Right: candidate switch guidance.
-        if key.modifiers.contains(KeyModifiers::ALT)
-            && !key.modifiers.contains(KeyModifiers::CONTROL)
-            && matches!(key.code, KeyCode::Left | KeyCode::Right)
-        {
-            let dir = if key.code == KeyCode::Left {
-                CandidateDirection::Previous
-            } else {
-                CandidateDirection::Next
-            };
-            if let CandidateSwitchOutcome::RejectedGuidance {
-                message,
-                duplicate_of_previous,
-            } = self.turn_focus.handle_candidate_switch(dir, false)
-                && !duplicate_of_previous
-            {
-                self.push_system_notice(message, false);
-            }
-            return true;
-        }
-
         // PageUp / PageDown scroll transcript viewport.
         if !key
             .modifiers
@@ -707,12 +759,52 @@ impl TuiApp {
     fn handle_paste_event(&mut self, text: &str) {
         if self.splash.is_visible() {
             self.splash.dismiss_on_input();
+            return;
         }
 
         if self.side_question.is_open() || self.reader.is_active() {
             return;
         }
 
+        // 1. Check active BottomSurface modal FIRST (before Workspace) so modals like
+        //    Yolo/Migration/Permission/Gate/Question/Rewind own paste without ever leaking
+        //    into Workspace buffers!
+        let surface_kind = self.bottom_surface.resolve_for_page(self.page).kind();
+        if surface_kind != BottomSurfaceKind::Composer {
+            match surface_kind {
+                BottomSurfaceKind::Permission => {
+                    if let Some(perm) = self.bottom_surface.permission.as_mut() {
+                        let _ = perm.handle_paste(text);
+                    }
+                }
+                BottomSurfaceKind::Gate => {
+                    if let Some(gate) = self.bottom_surface.gate.as_mut() {
+                        let _ = gate.handle_paste(text);
+                    }
+                }
+                BottomSurfaceKind::Question => {
+                    if let Some(q) = self.bottom_surface.question.as_mut() {
+                        let _ = q.handle_paste(text);
+                    }
+                }
+                BottomSurfaceKind::Rewind => {
+                    if let Some(r) = self.bottom_surface.rewind.as_mut()
+                        && !r.busy
+                        && let Some(target) = r.target.as_ref()
+                    {
+                        let opts = rewind_restore_options(target);
+                        if opts.get(r.restore_selected) == Some(&RewindRestoreOption::Summarize) {
+                            r.summary_feedback.paste_text(text);
+                        }
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
+
+        // 2. When Composer owns the bottom and we are on Workspace, route to Workspace
+        //    (ops bar / editor / blocked on tree & viewer).
         if self.page == ShellPage::Workspace {
             if self.file_ops.ops_bar().is_some() {
                 let single: String = text
@@ -734,38 +826,9 @@ impl TuiApp {
             }
         }
 
-        // Active modal note composers accept paste; other modals ignore paste.
-        match self.bottom_surface.resolve_for_page(self.page).kind() {
-            BottomSurfaceKind::Permission => {
-                if let Some(perm) = self.bottom_surface.permission.as_mut()
-                    && perm.focused == crate::panels::GateFocusTarget::Reject
-                {
-                    perm.feedback.paste_text(text);
-                }
-            }
-            BottomSurfaceKind::Gate => {
-                if let Some(gate) = self.bottom_surface.gate.as_mut() {
-                    gate.feedback.paste_text(text);
-                }
-            }
-            BottomSurfaceKind::Question => {
-                if let Some(q) = self.bottom_surface.question.as_mut() {
-                    q.freeform.paste_text(text);
-                }
-            }
-            BottomSurfaceKind::Rewind => {
-                if let Some(r) = self.bottom_surface.rewind.as_mut()
-                    && r.target.is_some()
-                {
-                    r.summary_feedback.paste_text(text);
-                }
-            }
-            BottomSurfaceKind::Composer => {
-                self.composer.paste_text(text);
-                self.refresh_completion();
-            }
-            _ => {}
-        }
+        // 3. Shared prompt composer paste.
+        self.composer.paste_text(text);
+        self.refresh_completion();
     }
 
     fn handle_mouse_event(&mut self, mouse: MouseEvent) {
@@ -805,7 +868,7 @@ impl TuiApp {
     fn submit_slash_or_prompt(
         &mut self,
         input: &str,
-        attachments: Vec<crate::composer::ComposerAttachment>,
+        attachments: Vec<ComposerAttachment>,
         bridge: &mut dyn TuiHostBridge,
     ) {
         if input.starts_with('/') {
@@ -815,10 +878,12 @@ impl TuiApp {
                 }
                 CommandSubmissionRoute::Enqueued { queue_len, .. } => {
                     self.footer.queued_count = queue_len;
-                    self.push_system_notice(
-                        format!("Queued command ({queue_len}): {input}"),
-                        false,
+                    let msg = t_for(
+                        self.config.locale,
+                        MessageKey::TuiCommandQueued,
+                        &[("count", queue_len.into()), ("command", input.into())],
                     );
+                    self.push_system_notice(msg, false);
                 }
                 CommandSubmissionRoute::Rejected { reason } => {
                     let len = input.len();
@@ -830,10 +895,7 @@ impl TuiApp {
         }
 
         if self.busy {
-            let imgs: Vec<serde_json::Value> = attachments
-                .iter()
-                .map(|a| serde_json::json!({ "id": a.id, "mediaType": a.media_type }))
-                .collect();
+            let imgs = encode_queued_attachments(&attachments);
             self.queue.enqueue_message(input, imgs);
             self.footer.queued_count = self.queue.len();
             return;
@@ -841,15 +903,49 @@ impl TuiApp {
 
         if !input.is_empty() && self.composer_history.last().map(String::as_str) != Some(input) {
             self.composer_history.push(input.to_owned());
+            if self.composer_history.len() > MAX_COMPOSER_HISTORY {
+                let excess = self.composer_history.len() - MAX_COMPOSER_HISTORY;
+                self.composer_history.drain(0..excess);
+            }
         }
 
         self.start_user_turn(input, &attachments, bridge);
     }
 
+    fn restore_recalled_input(&mut self, recalled: QueuedInput) {
+        match recalled {
+            QueuedInput::Command(cmd) => {
+                let len = cmd.raw.len();
+                self.composer.set_value(cmd.raw, len);
+            }
+            QueuedInput::Message(msg) => {
+                let attachments = decode_queued_attachments(&msg.images);
+                if attachments.is_empty() {
+                    let len = msg.value.len();
+                    self.composer.set_value(msg.value, len);
+                } else {
+                    self.composer.clear();
+                    let stripped = strip_image_placeholders(&msg.value);
+                    if !stripped.is_empty() {
+                        self.composer.paste_text(&stripped);
+                        if !stripped.ends_with(' ') {
+                            self.composer.paste_text(" ");
+                        }
+                    }
+                    for att in attachments {
+                        let _ = self.composer.insert_image(att);
+                        self.composer.paste_text(" ");
+                    }
+                }
+            }
+        }
+        self.refresh_completion();
+    }
+
     fn start_user_turn(
         &mut self,
         prompt: &str,
-        attachments: &[crate::composer::ComposerAttachment],
+        attachments: &[ComposerAttachment],
         bridge: &mut dyn TuiHostBridge,
     ) {
         self.scheduler.prepare_turn();
@@ -865,7 +961,6 @@ impl TuiApp {
             self.sync_terminal_title();
             return;
         }
-        // Drain any synchronously emitted events immediately (supports deterministic tests).
         for event in bridge.poll_events() {
             self.handle_host_event(event, bridge);
         }
@@ -891,21 +986,33 @@ impl TuiApp {
     }
 
     pub(crate) fn drain_next_queued_input_if_ready(&mut self, bridge: &mut dyn TuiHostBridge) {
-        let can_drain = !self.busy
-            && !self.bottom_surface.has_pending_decision()
-            && self.bottom_surface.resolve_for_page(self.page).kind()
-                == BottomSurfaceKind::Composer;
-        if let Some(next) = self
-            .scheduler
-            .take_next_idle_if_ready(&mut self.queue, can_drain)
-        {
+        loop {
+            let can_drain = !self.busy
+                && !self.bottom_surface.has_pending_decision()
+                && self.bottom_surface.resolve_for_page(self.page).kind()
+                    == BottomSurfaceKind::Composer;
+            let Some(next) = self
+                .scheduler
+                .take_next_idle_if_ready(&mut self.queue, can_drain)
+            else {
+                break;
+            };
             self.footer.queued_count = self.queue.len();
             match next {
                 QueuedInput::Message(msg) => {
-                    self.start_user_turn(&msg.value, &[], bridge);
+                    let attachments = decode_queued_attachments(&msg.images);
+                    self.start_user_turn(&msg.value, &attachments, bridge);
+                    break;
                 }
                 QueuedInput::Command(cmd) => {
                     self.execute_slash_command(&cmd.raw, bridge);
+                    // Synchronous local/host slash commands do not start an async turn,
+                    // so re-release the scheduler and continue draining subsequent items!
+                    if !self.busy {
+                        self.scheduler.release();
+                    } else {
+                        break;
+                    }
                 }
             }
         }
@@ -928,8 +1035,17 @@ impl TuiApp {
             },
             HostCommandAction::Model(model_action) => match model_action {
                 ModelAction::OpenPicker => {
-                    self.bottom_surface.model = Some(ModelPickerState::new());
-                    self.sync_reader();
+                    if self.provider_registry.is_none() {
+                        let msg = t_for(
+                            self.config.locale,
+                            MessageKey::TuiNoProvidersConfigured,
+                            &[],
+                        );
+                        self.push_system_notice(msg, true);
+                    } else {
+                        self.bottom_surface.model = Some(ModelPickerState::new());
+                        self.sync_reader();
+                    }
                 }
                 ModelAction::SelectSingle(token) => {
                     let resolved = self.provider_registry.as_ref().and_then(|reg| {
@@ -952,10 +1068,12 @@ impl TuiApp {
             },
             HostCommandAction::Effort(effort_action) => match effort_action {
                 EffortAction::Status => {
-                    self.push_system_notice(
-                        format!("Reasoning effort: {}", self.sidebar.thinking_tier),
-                        false,
+                    let msg = t_for(
+                        self.config.locale,
+                        MessageKey::TuiEffortStatus,
+                        &[("tier", self.sidebar.thinking_tier.as_str().into())],
                     );
+                    self.push_system_notice(msg, false);
                 }
                 EffortAction::ResetAuto => {
                     match bridge.set_effort(crate::commands::EffortTarget::Auto) {
@@ -988,10 +1106,12 @@ impl TuiApp {
             },
             HostCommandAction::Reasoning(r_action) => match r_action {
                 ReasoningAction::Status => {
-                    self.push_system_notice(
-                        format!("Reasoning display: {}", self.sidebar.reasoning_mode.label()),
-                        false,
+                    let msg = t_for(
+                        self.config.locale,
+                        MessageKey::TuiReasoningStatus,
+                        &[("mode", self.sidebar.reasoning_mode.label().into())],
                     );
+                    self.push_system_notice(msg, false);
                 }
                 ReasoningAction::Set(mode) => match bridge.set_reasoning_display(mode) {
                     Ok(_) => {
@@ -1011,10 +1131,8 @@ impl TuiApp {
                     self.push_system_notice(render_engine_list(&self.header.engine_id), false);
                 }
                 EngineAction::StageRequiresCommand => {
-                    self.push_system_notice(
-                        "Stage sessions require `/stage <character-card-path> <scenario-card-path>`.",
-                        true,
-                    );
+                    let msg = t_for(self.config.locale, MessageKey::TuiStageRequiresCommand, &[]);
+                    self.push_system_notice(msg, true);
                 }
                 EngineAction::Switch {
                     engine,
@@ -1166,6 +1284,11 @@ impl TuiApp {
                     Ok((snap, notice)) => {
                         self.apply_snapshot(snap);
                         self.push_system_notice(notice, false);
+                        if !context_only
+                            && let Some(task) = task_text.filter(|t| !t.trim().is_empty())
+                        {
+                            self.start_user_turn(&task, &[], bridge);
+                        }
                     }
                     Err(err) => self.push_system_notice(err, true),
                 },
@@ -1179,7 +1302,14 @@ impl TuiApp {
                         self.sync_workspace_validation(false);
                         self.sync_reader();
                     }
-                    Err(err) => self.push_system_notice(format!("Workspace error: {err}"), true),
+                    Err(err) => {
+                        let msg = t_for(
+                            self.config.locale,
+                            MessageKey::TuiWorkspaceError,
+                            &[("detail", err.to_string().into())],
+                        );
+                        self.push_system_notice(msg, true);
+                    }
                 }
             }
             HostCommandAction::Artifact { target } => match target {
@@ -1187,7 +1317,9 @@ impl TuiApp {
                     Ok(list) => {
                         self.sidebar.artifacts = list.clone();
                         if list.is_empty() {
-                            self.push_system_notice("No artifacts found.", false);
+                            let msg =
+                                t_for(self.config.locale, MessageKey::TuiNoArtifactsFound, &[]);
+                            self.push_system_notice(msg, false);
                         } else {
                             let summary = list
                                 .iter()
@@ -1273,10 +1405,8 @@ impl TuiApp {
                     .side_question
                     .open(self.session_id.as_deref(), &question)
                 {
-                    SideQuestionOpenOutcome::NotStarted(msg) => {
-                        self.push_system_notice(msg, false);
-                    }
-                    SideQuestionOpenOutcome::UsageHint(msg) => {
+                    SideQuestionOpenOutcome::NotStarted(msg)
+                    | SideQuestionOpenOutcome::UsageHint(msg) => {
                         self.push_system_notice(msg, false);
                     }
                     SideQuestionOpenOutcome::ReopenedLatest { .. } => {}
@@ -1329,13 +1459,14 @@ impl TuiApp {
             },
             HostCommandAction::Permissions(perm_action) => match perm_action {
                 PermissionsAction::Status => {
-                    self.push_system_notice(
-                        format!("Permission mode: {}", self.header.permission_mode),
-                        false,
+                    let msg = t_for(
+                        self.config.locale,
+                        MessageKey::TuiPermissionStatus,
+                        &[("mode", self.header.permission_mode.as_str().into())],
                     );
+                    self.push_system_notice(msg, false);
                 }
                 PermissionsAction::Set(PermissionMode::Yolo) => {
-                    // Two-stage red confirmation required before activating YOLO.
                     self.pending_yolo_target = Some(PermissionMode::Yolo);
                     self.bottom_surface.yolo = Some(YoloPromptState::new());
                     self.sync_reader();
@@ -1391,11 +1522,13 @@ impl TuiApp {
                     }
                     Err(err) => self.push_system_notice(err, true),
                 }
+                self.sync_reader();
                 self.sync_terminal_title();
             }
             TwoStageConfirmOutcome::Cancelled => {
                 self.bottom_surface.yolo = None;
                 self.pending_yolo_target = None;
+                self.sync_reader();
                 self.sync_terminal_title();
             }
             _ => {}
@@ -1409,8 +1542,9 @@ impl TuiApp {
     ) {
         match outcome {
             TwoStageConfirmOutcome::Confirmed => {
-                self.bottom_surface.migration_review = None;
-                if let Some(sid) = self.pending_migration_session_id.take() {
+                let state = self.bottom_surface.migration_review.take();
+                let sid = self.pending_migration_session_id.take();
+                if let Some(sid) = sid {
                     match bridge.confirm_migration(&sid) {
                         Ok(snap) => {
                             self.apply_snapshot(snap);
@@ -1421,14 +1555,20 @@ impl TuiApp {
                             );
                             self.push_system_notice(msg, false);
                         }
-                        Err(err) => self.push_system_notice(err, true),
+                        Err(err) => {
+                            self.bottom_surface.migration_review = state;
+                            self.pending_migration_session_id = Some(sid);
+                            self.push_system_notice(err, true);
+                        }
                     }
                 }
+                self.sync_reader();
                 self.sync_terminal_title();
             }
             TwoStageConfirmOutcome::Cancelled => {
                 self.bottom_surface.migration_review = None;
                 self.pending_migration_session_id = None;
+                self.sync_reader();
                 self.sync_terminal_title();
             }
             _ => {}
@@ -1446,10 +1586,13 @@ impl TuiApp {
             let req_id = state.request.id.clone();
             let plan_hash = state.request.plan_hash.clone();
             self.busy = true;
+            self.sync_reader();
             self.sync_terminal_title();
             if let Err(err) = bridge.resolve_permission(&req_id, plan_hash.as_deref(), resolution) {
                 self.busy = false;
+                self.bottom_surface.permission = Some(state);
                 self.push_system_notice(err, true);
+                self.sync_reader();
                 self.sync_terminal_title();
             } else {
                 for event in bridge.poll_events() {
@@ -1467,24 +1610,40 @@ impl TuiApp {
             && let Some(state) = self.bottom_surface.gate.take()
         {
             self.busy = true;
+            self.sync_reader();
             self.sync_terminal_title();
-            let res = if state.engine_switch_pending {
+            if state.engine_switch_pending {
                 let call_id = self
                     .pending_engine_switch_tool_call_id
                     .take()
                     .unwrap_or_default();
-                bridge.resolve_engine_switch(&call_id, resolution, summarize_context)
+                if let Err(err) =
+                    bridge.resolve_engine_switch(&call_id, resolution, summarize_context)
+                {
+                    self.busy = false;
+                    self.bottom_surface.gate = Some(state);
+                    self.pending_engine_switch_tool_call_id = Some(call_id);
+                    self.push_system_notice(err, true);
+                    self.sync_reader();
+                    self.sync_terminal_title();
+                } else {
+                    for event in bridge.poll_events() {
+                        self.handle_host_event(event, bridge);
+                    }
+                }
             } else {
                 let call_id = self.pending_gate_tool_call_id.take().unwrap_or_default();
-                bridge.resolve_gate(&call_id, resolution)
-            };
-            if let Err(err) = res {
-                self.busy = false;
-                self.push_system_notice(err, true);
-                self.sync_terminal_title();
-            } else {
-                for event in bridge.poll_events() {
-                    self.handle_host_event(event, bridge);
+                if let Err(err) = bridge.resolve_gate(&call_id, resolution) {
+                    self.busy = false;
+                    self.bottom_surface.gate = Some(state);
+                    self.pending_gate_tool_call_id = Some(call_id);
+                    self.push_system_notice(err, true);
+                    self.sync_reader();
+                    self.sync_terminal_title();
+                } else {
+                    for event in bridge.poll_events() {
+                        self.handle_host_event(event, bridge);
+                    }
                 }
             }
         }
@@ -1498,16 +1657,20 @@ impl TuiApp {
         match outcome {
             QuestionPromptOutcome::Status(msg) => self.push_system_notice(msg, false),
             QuestionPromptOutcome::Submitted(answer) => {
-                self.bottom_surface.question = None;
+                let state = self.bottom_surface.question.take();
                 let call_id = self
                     .pending_question_tool_call_id
                     .take()
                     .unwrap_or_default();
                 self.busy = true;
+                self.sync_reader();
                 self.sync_terminal_title();
                 if let Err(err) = bridge.resolve_question(&call_id, answer) {
                     self.busy = false;
+                    self.bottom_surface.question = state;
+                    self.pending_question_tool_call_id = Some(call_id);
                     self.push_system_notice(err, true);
+                    self.sync_reader();
                     self.sync_terminal_title();
                 } else {
                     for event in bridge.poll_events() {
@@ -1527,14 +1690,19 @@ impl TuiApp {
         match outcome {
             QualityDecisionOutcome::Status(msg) => self.push_system_notice(msg, false),
             QualityDecisionOutcome::Submitted(resolution) => {
-                self.bottom_surface.quality = None;
+                let state = self.bottom_surface.quality.take();
                 match bridge.resolve_quality_decision(resolution) {
                     Ok((snap, notice)) => {
                         self.apply_snapshot(snap);
                         self.push_system_notice(notice, false);
                     }
-                    Err(err) => self.push_system_notice(err, true),
+                    Err(err) => {
+                        self.bottom_surface.quality = state;
+                        self.push_system_notice(err, true);
+                    }
                 }
+                self.sync_reader();
+                self.sync_terminal_title();
             }
             _ => {}
         }
@@ -1548,6 +1716,7 @@ impl TuiApp {
         match outcome {
             RewindPickerOutcome::Closed => {
                 self.bottom_surface.rewind = None;
+                self.sync_reader();
             }
             RewindPickerOutcome::Execute {
                 point,
@@ -1556,12 +1725,35 @@ impl TuiApp {
             } => {
                 self.bottom_surface.rewind = None;
                 match bridge.rewind(&point.uuid, option, summary_feedback.as_deref()) {
-                    Ok((snap, notice)) => {
-                        self.apply_snapshot(snap);
-                        self.push_system_notice(notice, false);
+                    Ok(result) => {
+                        self.apply_snapshot(result.snapshot);
+                        if !result.notice.is_empty() {
+                            self.push_system_notice(result.notice, false);
+                        }
+                        if let Some(prompt) = result.restored_prompt {
+                            if result.restored_images.is_empty() {
+                                let len = prompt.len();
+                                self.composer.set_value(prompt, len);
+                            } else {
+                                self.composer.clear();
+                                let clean = strip_image_placeholders(&prompt);
+                                if !clean.is_empty() {
+                                    self.composer.paste_text(&clean);
+                                    if !clean.ends_with(' ') {
+                                        self.composer.paste_text(" ");
+                                    }
+                                }
+                                for att in result.restored_images {
+                                    let _ = self.composer.insert_image(att);
+                                    self.composer.paste_text(" ");
+                                }
+                            }
+                            self.refresh_completion();
+                        }
                     }
                     Err(err) => self.push_system_notice(err, true),
                 }
+                self.sync_reader();
             }
             _ => {}
         }
@@ -1575,6 +1767,7 @@ impl TuiApp {
         match outcome {
             BranchPickerOutcome::Closed => {
                 self.bottom_surface.branch = None;
+                self.sync_reader();
             }
             BranchPickerOutcome::ConfirmSwitchOpened { endpoint_uuid } => {
                 if let Ok(stats) = bridge.preview_branch_switch(&endpoint_uuid)
@@ -1598,9 +1791,11 @@ impl TuiApp {
                     }
                     Err(err) => self.push_system_notice(err, true),
                 }
+                self.sync_reader();
             }
             BranchPickerOutcome::ConfirmRegenerate { fork_record_uuid } => {
                 self.bottom_surface.branch = None;
+                self.sync_reader();
                 self.start_regenerate(Some(&fork_record_uuid), bridge);
             }
             _ => {}
@@ -1615,10 +1810,12 @@ impl TuiApp {
         match outcome {
             SessionPickerOutcome::Closed => {
                 self.bottom_surface.session = None;
+                self.sync_reader();
             }
             SessionPickerOutcome::Selected(summary) => {
                 self.bottom_surface.session = None;
                 self.commit_resume_session(&summary.session_id, bridge);
+                self.sync_reader();
             }
             _ => {}
         }
@@ -1632,6 +1829,7 @@ impl TuiApp {
         match outcome {
             SkillPickerOutcome::Closed => {
                 self.bottom_surface.skill_picker = None;
+                self.sync_reader();
             }
             SkillPickerOutcome::Activate(name) => {
                 self.bottom_surface.skill_picker = None;
@@ -1642,6 +1840,7 @@ impl TuiApp {
                     }
                     Err(err) => self.push_system_notice(err, true),
                 }
+                self.sync_reader();
             }
             _ => {}
         }
@@ -1664,10 +1863,12 @@ impl TuiApp {
                         Err(err) => self.push_system_notice(err, true),
                     }
                 }
+                self.sync_reader();
             }
             TwoStageConfirmOutcome::Cancelled => {
                 self.bottom_surface.quality_rewrite_confirm = None;
                 self.pending_quality_rewrite = None;
+                self.sync_reader();
             }
             _ => {}
         }
@@ -1684,6 +1885,7 @@ impl TuiApp {
                 if !msg.is_empty() {
                     self.push_system_notice(msg, false);
                 }
+                self.sync_reader();
             }
             QualityPickerOutcome::Status(msg) => {
                 self.push_system_notice(msg, false);
@@ -1697,6 +1899,7 @@ impl TuiApp {
                     }
                     Err(err) => self.push_system_notice(err, true),
                 }
+                self.sync_reader();
             }
             QualityPickerOutcome::CommitObserve(cand) => {
                 self.bottom_surface.quality_picker = None;
@@ -1712,6 +1915,7 @@ impl TuiApp {
                     }
                     Err(err) => self.push_system_notice(err, true),
                 }
+                self.sync_reader();
             }
             QualityPickerOutcome::StageRewrite(cand) => {
                 self.bottom_surface.quality_picker = None;
@@ -1737,6 +1941,7 @@ impl TuiApp {
         match outcome {
             ModelPickerOutcome::Closed => {
                 self.bottom_surface.model = None;
+                self.sync_reader();
             }
             ModelPickerOutcome::Selected {
                 provider_id,
@@ -1744,6 +1949,7 @@ impl TuiApp {
             } => {
                 self.bottom_surface.model = None;
                 self.commit_model_switch(&provider_id, &model_id, bridge);
+                self.sync_reader();
             }
             _ => {}
         }
@@ -1776,7 +1982,10 @@ impl TuiApp {
     fn commit_resume_session(&mut self, session_id: &str, bridge: &mut dyn TuiHostBridge) {
         match bridge.resume_session(session_id) {
             Ok(snap) => {
-                let has_migration = snap.pending_interaction.is_some();
+                let has_migration = matches!(
+                    snap.pending_interaction,
+                    Some(super::bridge::PendingHostInteraction::Migration { .. })
+                );
                 self.apply_snapshot(snap);
                 if !has_migration {
                     let msg = t_for(
@@ -1805,6 +2014,9 @@ impl TuiApp {
     }
 
     fn open_branch_picker(&mut self, bridge: &mut dyn TuiHostBridge) {
+        if self.busy {
+            return;
+        }
         match bridge.list_branch_tree() {
             Ok(forks) => {
                 self.bottom_surface.branch = Some(BranchPickerState::new(forks));
@@ -1856,10 +2068,12 @@ impl TuiApp {
                 self.theme.set_session_override(pref);
                 self.sync_auto_theme_schedule(chrono::Local::now());
                 let _ = bridge.set_theme(Some(pref), false, false);
-                self.push_system_notice(
-                    format!("Theme set to {} (session).", pref.as_str()),
-                    false,
+                let msg = t_for(
+                    self.config.locale,
+                    MessageKey::TuiThemeSessionSet,
+                    &[("value", pref.as_str().into())],
                 );
+                self.push_system_notice(msg, false);
             }
             ThemeAction::Persist(pref) => {
                 self.theme.set_session_override(pref);
@@ -1893,7 +2107,7 @@ impl TuiApp {
                 Ok(att) => att,
                 Err(err) => {
                     ingest_error = Some(err);
-                    crate::composer::ComposerAttachment {
+                    ComposerAttachment {
                         id: "error".to_owned(),
                         media_type: media.to_owned(),
                         bytes: bytes.len(),
@@ -1956,4 +2170,20 @@ impl TuiApp {
             self.composer.set_value(entry, len);
         }
     }
+}
+
+fn strip_image_placeholders(text: &str) -> String {
+    let mut out = text.to_owned();
+    while let Some(start) = out.find("[Image #") {
+        let rest = &out[start + 8..];
+        let Some(end_rel) = rest.find(']') else {
+            break;
+        };
+        if rest[..end_rel].bytes().all(|b| b.is_ascii_digit()) {
+            out.replace_range(start..start + 8 + end_rel + 1, "");
+        } else {
+            break;
+        }
+    }
+    out.trim().to_owned()
 }

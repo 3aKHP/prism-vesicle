@@ -92,14 +92,52 @@ impl Report<'_> {
 
 pub(super) fn preflight(root: &Path, id: &str) -> Value {
     let records = load_session_records(root, id);
-    json!(report(
+    json!(report_with_dirs(
         root,
         id,
+        None,
+        None,
         records.as_deref().map_err(|error| error.message.as_str())
     ))
 }
 
-pub(super) fn commit(root: &Path, id: &str, mut flags: &[OsString]) -> Result<Value, SessionError> {
+pub(crate) fn preflight_at(
+    root: &Path,
+    id: &str,
+    user_config_dir: &Path,
+    bundle_dir: &Path,
+) -> Value {
+    let records = load_session_records(root, id);
+    json!(report_with_dirs(
+        root,
+        id,
+        Some(user_config_dir),
+        Some(bundle_dir),
+        records.as_deref().map_err(|error| error.message.as_str())
+    ))
+}
+
+pub(super) fn commit(root: &Path, id: &str, flags: &[OsString]) -> Result<Value, SessionError> {
+    commit_with_dirs(root, id, None, None, flags)
+}
+
+pub(crate) fn commit_at(
+    root: &Path,
+    id: &str,
+    user_config_dir: &Path,
+    bundle_dir: &Path,
+    flags: &[OsString],
+) -> Result<Value, SessionError> {
+    commit_with_dirs(root, id, Some(user_config_dir), Some(bundle_dir), flags)
+}
+
+fn commit_with_dirs(
+    root: &Path,
+    id: &str,
+    user_config_dir: Option<&Path>,
+    bundle_dir: Option<&Path>,
+    mut flags: &[OsString],
+) -> Result<Value, SessionError> {
     let mut confirmed = false;
     let mut expected_head = None;
     let mut fault = false;
@@ -128,11 +166,17 @@ pub(super) fn commit(root: &Path, id: &str, mut flags: &[OsString]) -> Result<Va
         .in_phase("confirmation"));
     }
     migrate_session(root, id, expected_head, fault, |records| {
-        report(root, id, Ok(records)).plan()
+        report_with_dirs(root, id, user_config_dir, bundle_dir, Ok(records)).plan()
     })
 }
 
-fn report<'a>(root: &Path, id: &'a str, records: Result<&[Value], &str>) -> Report<'a> {
+fn report_with_dirs<'a>(
+    root: &Path,
+    id: &'a str,
+    user_config_override: Option<&Path>,
+    bundle_override: Option<&Path>,
+    records: Result<&[Value], &str>,
+) -> Report<'a> {
     let mut report = Report {
         session_id: id,
         engine: "etl".into(),
@@ -143,9 +187,15 @@ fn report<'a>(root: &Path, id: &'a str, records: Result<&[Value], &str>) -> Repo
         skill_refreeze: None,
     };
     let baseline = || {
-        let user = user_directory()?;
-        let bundle = bundled_root()?;
-        let selection = load_selection(root, Path::new(&user), &bundle)?;
+        let user = match user_config_override {
+            Some(dir) => dir.to_path_buf(),
+            None => Path::new(&user_directory()?).to_path_buf(),
+        };
+        let bundle = match bundle_override {
+            Some(dir) => dir.to_path_buf(),
+            None => bundled_root()?,
+        };
+        let selection = load_selection(root, &user, &bundle)?;
         Ok::<_, &'static str>((user, bundle, selection))
     };
     let (user, bundle, selection) = match baseline() {
@@ -199,7 +249,7 @@ fn report<'a>(root: &Path, id: &'a str, records: Result<&[Value], &str>) -> Repo
             ),
         );
     }
-    let user = Path::new(&user);
+    let user = user.as_path();
     let stack = AssetStack::new(&selection, root, user, &bundle);
     let (profile, system, _) = match prompt::load_engine_prompt(&stack, engine) {
         Ok(value) => value,

@@ -19,6 +19,8 @@ pub struct ParsedGlobalLocale {
 /// Only strips `--lang` when it appears at the top level OR inside `tui`/`setup`
 /// invocations, so JSON-subcommand flags are never unexpectedly modified.
 pub fn extract_lang_flag(args: &[OsString]) -> Result<ParsedGlobalLocale, String> {
+    let fallback_locale = resolve_default_locale();
+    set_locale(fallback_locale);
     let mut cli_locale: Option<Locale> = None;
     let mut remaining = Vec::with_capacity(args.len());
     let mut iter = args.iter().peekable();
@@ -75,17 +77,21 @@ pub fn extract_lang_flag(args: &[OsString]) -> Result<ParsedGlobalLocale, String
     })
 }
 
+fn resolve_default_locale() -> Locale {
+    let settings_lang = user_settings().ok().and_then(|s| s.language);
+    resolve_locale_from_env(settings_lang.as_deref())
+}
+
 /// Resolve and activate the startup locale using exact precedence:
 /// `--lang` > `settings.yaml language` > `VESICLE_LANG` > `LC_ALL` > `LANG` > `Locale::En`.
 pub fn init_startup_locale(cli_locale: Option<Locale>) -> Locale {
-    let locale = if let Some(explicit) = cli_locale {
-        explicit
-    } else {
-        let settings_lang = user_settings().ok().and_then(|s| s.language);
-        resolve_locale_from_env(settings_lang.as_deref())
-    };
+    let locale = cli_locale.unwrap_or_else(resolve_default_locale);
     set_locale(locale);
     locale
+}
+
+pub fn localized_tty_required(locale: Locale) -> String {
+    t_for(locale, MessageKey::CliInteractiveTtyRequired, &[])
 }
 
 pub fn localized_help(locale: Locale) -> String {

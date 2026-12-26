@@ -21,7 +21,12 @@ use ratatui::{Terminal, backend::TestBackend, buffer::Buffer};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use vesicle_cli::tui_cmd::{RealHostBridge, RealHostBridgeOptions};
+use vesicle_config::{
+    ExperimentalQualityMode, load_experimental_quality_settings, project_preferences_at,
+    quality_settings_path,
+};
 use vesicle_i18n::Locale;
+use vesicle_session::{COMPACT_CHECKPOINT_KIND, SessionStore};
 use vesicle_setup::{SetupConfiguration, SetupPermissionChoice, write_setup_configuration};
 use vesicle_subagents::{
     AgentExecutionMode, AgentMetadata, AgentSpec, AgentStatus, AgentStore,
@@ -29,7 +34,9 @@ use vesicle_subagents::{
 };
 use vesicle_tui::{
     app::{TuiApp, TuiAppConfig, TuiHostBridge},
-    panels::{BottomSurfaceKind, ShellPage},
+    commands::AgentsAction,
+    panels::{BottomSurfaceKind, RewindRestoreOption, ShellPage},
+    transcript::TranscriptBody,
     workspace::{ViewMode, WorkspaceFocusRegion},
     workspace_ops::{ValidationVerdict, move_entry},
 };
@@ -124,6 +131,10 @@ struct RecordedRequest {
 #[derive(Clone)]
 enum MockReply {
     Text(String),
+    SlowText {
+        delay_ms: u64,
+        text: String,
+    },
     ToolCall {
         id: String,
         name: String,
@@ -211,7 +222,24 @@ impl LoopbackMockServer {
                             }
                         };
 
-                        write_mock_http_reply(&mut stream, &reply, streaming);
+                        if let MockReply::SlowText { delay_ms, text } = reply {
+                            let stop_slow = Arc::clone(&stop_bg);
+                            thread::spawn(move || {
+                                let start = Instant::now();
+                                while start.elapsed() < Duration::from_millis(delay_ms)
+                                    && !stop_slow.load(Ordering::Acquire)
+                                {
+                                    thread::sleep(Duration::from_millis(25));
+                                }
+                                write_mock_http_reply(
+                                    &mut stream,
+                                    &MockReply::Text(text),
+                                    streaming,
+                                );
+                            });
+                        } else {
+                            write_mock_http_reply(&mut stream, &reply, streaming);
+                        }
                     }
                     Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
                         thread::sleep(Duration::from_millis(10));
@@ -291,8 +319,12 @@ fn read_http_request(stream: &mut std::net::TcpStream) -> String {
 }
 
 fn write_mock_http_reply(stream: &mut std::net::TcpStream, reply: &MockReply, streaming: bool) {
+    let reply = match reply {
+        MockReply::SlowText { text, .. } => MockReply::Text(text.clone()),
+        other => other.clone(),
+    };
     if streaming {
-        let body = match reply {
+        let body = match &reply {
             MockReply::Text(text) => {
                 let c1 = json!({
                     "id": "chatcmpl-s4",
@@ -332,6 +364,7 @@ fn write_mock_http_reply(stream: &mut std::net::TcpStream, reply: &MockReply, st
                 });
                 format!("data: {c1}\n\ndata: {c2}\n\ndata: [DONE]\n\n")
             }
+            MockReply::SlowText { .. } => unreachable!(),
         };
         let resp = format!(
             "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
@@ -340,7 +373,7 @@ fn write_mock_http_reply(stream: &mut std::net::TcpStream, reply: &MockReply, st
         );
         let _ = stream.write_all(resp.as_bytes());
     } else {
-        let json_body = match reply {
+        let json_body = match &reply {
             MockReply::Text(text) => json!({
                 "id": "chatcmpl-s4",
                 "choices": [{
@@ -370,6 +403,7 @@ fn write_mock_http_reply(stream: &mut std::net::TcpStream, reply: &MockReply, st
                     }
                 }]
             }),
+            MockReply::SlowText { .. } => unreachable!(),
         }
         .to_string();
         let resp = format!(
@@ -512,6 +546,14 @@ fn full_s4_workflow_chain_with_real_host_runtime_and_loopback_provider() {
         .session_id
         .clone()
         .expect("ETL turn must persist a durable session id");
+    assert!(
+        app.sidebar
+            .session_usage
+            .as_ref()
+            .is_some_and(|u| u.input_tokens > 0 && u.output_tokens > 0),
+        "real completed turn must project non-zero session token usage, got: {:?}",
+        app.sidebar.session_usage
+    );
 
     // 3. Switch to Workspace -> open hero.md -> edit via B3 -> save -> B4 character-card validation -> rename & rekey!
     app.execute_slash_command("/workspace workspace/characters/hero.md", &mut bridge);
@@ -652,29 +694,101 @@ fn full_s4_workflow_chain_with_real_host_runtime_and_loopback_provider() {
         .expect("switch active branch");
     app.apply_snapshot(switched_snap);
 
-    // /rewind conversation to first authored prompt
+    // /rewind conversation to first authored prompt -> truncates transcript, returns restored prompt,
+    // and branches the NEXT turn from `points[0].parent_uuid`!
     let (points, _) = bridge.list_rewind_points().expect("list rewind points");
     assert!(!points.is_empty());
-    let (rewound_snap, _) = bridge
-        .rewind(
-            &points[0].uuid,
-            vesicle_tui::panels::RewindRestoreOption::Conversation,
-            None,
-        )
+    let expected_parent = points[0].parent_uuid.clone();
+    let rewound = bridge
+        .rewind(&points[0].uuid, RewindRestoreOption::Conversation, None)
         .expect("rewind conversation");
-    app.apply_snapshot(rewound_snap);
+    assert_eq!(
+        rewound.restored_prompt.as_deref(),
+        Some("Create character card for Mira"),
+        "rewind must restore the rewound prompt for composer editing"
+    );
+    assert!(
+        rewound.snapshot.transcript.is_empty(),
+        "rewinding before turn 1 must project an empty transcript"
+    );
+    app.apply_snapshot(rewound.snapshot);
+    assert!(app.transcript.is_empty());
 
-    // Run one more turn and test /compact!
-    server.push_reply(MockReply::Text("Post-rewind response.".to_owned()));
+    // Run multiple post-rewind turns so earlier turns are eligible for manual `/compact`,
+    // and verify the first post-rewind turn branches from `expected_parent` in durable JSONL!
+    server.push_reply(MockReply::Text("Post-rewind response 1.".to_owned()));
     app.composer.set_value("Continue story", 14);
     app.handle_event(press(KeyCode::Enter, KeyModifiers::NONE), &mut bridge);
     wait_until_idle(&mut app, &mut bridge);
 
-    app.execute_slash_command("/compact keep Mira details", &mut bridge);
+    let jsonl_after_rewind_turn = fs::read_to_string(&session_file).unwrap();
+    let post_rewind_user = jsonl_after_rewind_turn
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .rev()
+        .find(|rec| {
+            rec["role"].as_str() == Some("user")
+                && rec["content"].as_str() == Some("Continue story")
+        })
+        .expect("post-rewind user record persisted");
+    assert_eq!(
+        post_rewind_user["parentUuid"].as_str().map(str::to_owned),
+        expected_parent,
+        "post-rewind turn must branch from point.parent_uuid"
+    );
 
-    // 5. Switch to `runtime` engine -> verify `/skill` catalog + activation & SubAgent idle delivery!
+    for i in 2..=4 {
+        server.push_reply(MockReply::Text(format!(
+            "Post-rewind response {i} with enough detail for compaction."
+        )));
+        let msg = format!("Follow-up beat {i} for Mira");
+        app.composer.set_value(&msg, msg.len());
+        app.handle_event(press(KeyCode::Enter, KeyModifiers::NONE), &mut bridge);
+        wait_until_idle(&mut app, &mut bridge);
+    }
+
+    app.execute_slash_command("/compact keep Mira details", &mut bridge);
+    let jsonl_after_compact = fs::read_to_string(&session_file).unwrap();
+    assert!(
+        jsonl_after_compact.lines().any(|line| {
+            serde_json::from_str::<Value>(line).ok().is_some_and(|rec| {
+                matches!(
+                    rec["metadata"]["kind"].as_str(),
+                    Some(k) if k == COMPACT_CHECKPOINT_KIND || k == "compact-summary"
+                )
+            })
+        }),
+        "/compact must persist a durable compact-checkpoint record, got:\n{jsonl_after_compact}"
+    );
+    assert!(
+        app.transcript.iter().any(|item| matches!(
+            &item.body,
+            TranscriptBody::System {
+                is_compact_summary: true,
+                ..
+            }
+        )),
+        "/compact must render the persisted compact summary in the transcript"
+    );
+
+    // 5. Switch to `runtime` engine -> preserves `session_id`, persists durable `engine-switch`,
+    //    and verifies `/skill` catalog + activation & SubAgent idle delivery!
     app.execute_slash_command("/engine runtime", &mut bridge);
     assert_eq!(app.header.engine_id, "runtime");
+    assert_eq!(
+        app.session_id.as_deref(),
+        Some(session_id.as_str()),
+        "/engine switch must preserve active session_id"
+    );
+    let jsonl_after_engine = fs::read_to_string(&session_file).unwrap();
+    assert!(
+        jsonl_after_engine.lines().any(|line| {
+            serde_json::from_str::<Value>(line)
+                .ok()
+                .is_some_and(|rec| rec["metadata"]["kind"].as_str() == Some("engine-switch"))
+        }),
+        "/engine switch must persist a durable engine-switch record"
+    );
 
     let skills = bridge
         .list_skills()
@@ -822,4 +936,370 @@ fn cli_locale_switches_help_while_preserving_machine_json_outputs() {
     assert!(cfg_path.status.success());
     let printed = String::from_utf8(cfg_path.stdout).unwrap();
     assert_eq!(printed.trim(), cfg_home.path().to_string_lossy());
+
+    // 4. Non-TTY `tui` and `setup` fail cleanly with localized stderr and ZERO ANSI escapes on stdout!
+    for sub in ["tui", "setup"] {
+        let out = Command::new(bin)
+            .arg(sub)
+            .env("VESICLE_LANG", "zh-CN")
+            .env("VESICLE_CONFIG_DIR", cfg_home.path())
+            .output()
+            .expect("run non-tty subcommand");
+        assert!(!out.status.success(), "non-TTY `{sub}` must exit non-zero");
+        assert!(
+            !out.stdout.contains(&0x1b),
+            "non-TTY `{sub}` must emit ZERO ANSI escape bytes on stdout"
+        );
+        let err_text = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            err_text.contains("交互式终端"),
+            "expected localized zh-CN TTY error on stderr for `{sub}`, got: {err_text}"
+        );
+    }
+
+    // 5. Invalid `--lang` value localizes its error under `VESICLE_LANG=zh-CN`.
+    let bad_lang = Command::new(bin)
+        .args(["--lang", "foo", "--help"])
+        .env("VESICLE_LANG", "zh-CN")
+        .output()
+        .expect("run invalid --lang");
+    assert!(!bad_lang.status.success());
+    let bad_err = String::from_utf8_lossy(&bad_lang.stderr);
+    assert!(
+        bad_err.contains("不支持的语言") || bad_err.contains("foo"),
+        "expected localized invalid --lang error, got: {bad_err}"
+    );
+}
+
+fn provision_loopback_config(project_dir: &Path, config_dir: &Path, port: u16) {
+    let cfg_path = config_dir.to_path_buf();
+    let env_lookup = |key: &str| -> Option<String> {
+        if key == "VESICLE_CONFIG_DIR" {
+            Some(cfg_path.to_string_lossy().into_owned())
+        } else {
+            None
+        }
+    };
+    write_setup_configuration(
+        &SetupConfiguration {
+            provider_preset: None,
+            base_url: format!("http://localhost:{port}/v1"),
+            api_key: "sk-s4-loopback-key".to_owned(),
+            model_ids: vec!["s4-mock-model".to_owned()],
+            default_model: "s4-mock-model".to_owned(),
+            tavily_api_key: None,
+            mcp_servers: Vec::new(),
+            permission_mode: SetupPermissionChoice::Momentum,
+            project_directory: Some(project_dir.to_string_lossy().into_owned()),
+        },
+        &env_lookup,
+    )
+    .expect("provision setup config");
+}
+
+#[test]
+fn resume_restores_pending_gate_and_harness_migration_cancel_preserves_session() {
+    let project_dir = TempDir::new().expect("project tempdir");
+    let config_dir = TempDir::new().expect("config tempdir");
+    let bundle_dir = repo_bundle_dir();
+
+    let gate_args = json!({
+        "gate": "blueprint-confirmation",
+        "summary": "Resume gate summary check"
+    })
+    .to_string();
+    let server = LoopbackMockServer::start(vec![
+        MockReply::ToolCall {
+            id: "call_gate_resume".to_owned(),
+            name: "request_confirmation".to_owned(),
+            arguments: gate_args,
+        },
+        MockReply::Text("Session B reply.".to_owned()),
+    ]);
+    provision_loopback_config(project_dir.path(), config_dir.path(), server.port);
+
+    // Create Session A paused on a pending Stop Gate (do not resolve).
+    let mut bridge_a = RealHostBridge::new(RealHostBridgeOptions {
+        project_root: project_dir.path().to_path_buf(),
+        user_config_dir: Some(config_dir.path().to_path_buf()),
+        bundle_dir: Some(bundle_dir.clone()),
+        engine: "etl".to_owned(),
+        provider_override: None,
+        model_override: None,
+        resume_session_id: None,
+        dangerously_skip_permissions: false,
+        locale: Locale::En,
+    })
+    .expect("bridge A");
+    let mut app_a = TuiApp::new(
+        TuiAppConfig::default(),
+        bridge_a.initial_snapshot().unwrap(),
+        None,
+    );
+    app_a.composer.set_value("Trigger gate", 12);
+    app_a.handle_event(press(KeyCode::Enter, KeyModifiers::NONE), &mut bridge_a);
+    wait_until_idle(&mut app_a, &mut bridge_a);
+    let session_a = app_a.session_id.clone().expect("session A id");
+    assert_eq!(
+        app_a.bottom_surface.resolve_for_page(app_a.page).kind(),
+        BottomSurfaceKind::Gate
+    );
+    drop(app_a);
+    drop(bridge_a);
+
+    // Create Session B (normal completed turn) and verify /resume <session_A> restores Gate!
+    let mut bridge_b = RealHostBridge::new(RealHostBridgeOptions {
+        project_root: project_dir.path().to_path_buf(),
+        user_config_dir: Some(config_dir.path().to_path_buf()),
+        bundle_dir: Some(bundle_dir),
+        engine: "etl".to_owned(),
+        provider_override: None,
+        model_override: None,
+        resume_session_id: None,
+        dangerously_skip_permissions: false,
+        locale: Locale::En,
+    })
+    .expect("bridge B");
+    let mut app_b = TuiApp::new(
+        TuiAppConfig::default(),
+        bridge_b.initial_snapshot().unwrap(),
+        None,
+    );
+    app_b.composer.set_value("Session B turn", 14);
+    app_b.handle_event(press(KeyCode::Enter, KeyModifiers::NONE), &mut bridge_b);
+    wait_until_idle(&mut app_b, &mut bridge_b);
+    let session_b = app_b.session_id.clone().expect("session B id");
+
+    // Seed Session C with a mismatched Harness packId on its system header -> `/resume` MUST mount
+    // Migration modal WITHOUT mutating active session_id; cancelling migration leaves Session B intact!
+    let session_c = "sess-legacy-harness";
+    let store_c =
+        SessionStore::create(project_dir.path(), session_c).expect("create legacy session");
+    store_c
+        .append(json!({
+            "role": "system",
+            "content": "Legacy system prompt",
+            "metadata": {
+                "engine": "etl",
+                "harness": {
+                    "packId": "legacy-pack",
+                    "packVersion": "0.1.0",
+                    "sourceCommit": "0000000",
+                    "manifestSha256": "0".repeat(64),
+                    "adapterId": "legacy-adapter",
+                    "adapterVersion": "0.1.0",
+                    "adapterHash": "a".repeat(64)
+                }
+            }
+        }))
+        .expect("append legacy system header");
+    store_c
+        .append(json!({
+            "role": "user",
+            "content": "Legacy harness message",
+            "metadata": { "engine": "etl" }
+        }))
+        .expect("append legacy user record");
+
+    app_b.execute_slash_command(&format!("/resume {session_c}"), &mut bridge_b);
+    assert_eq!(
+        app_b.bottom_surface.resolve_for_page(app_b.page).kind(),
+        BottomSurfaceKind::SessionMigration,
+        "resuming mismatched-harness session must prompt migration preflight"
+    );
+    assert_eq!(
+        app_b.session_id.as_deref(),
+        Some(session_b.as_str()),
+        "active session_id must NOT be mutated before migration confirmation"
+    );
+    // Cancel migration with Esc -> Session B stays active!
+    app_b.handle_event(press(KeyCode::Esc, KeyModifiers::NONE), &mut bridge_b);
+    assert_eq!(app_b.session_id.as_deref(), Some(session_b.as_str()));
+
+    // Now resume Session A -> Gate modal is restored with exact gate & summary!
+    app_b.execute_slash_command(&format!("/resume {session_a}"), &mut bridge_b);
+    assert_eq!(app_b.session_id.as_deref(), Some(session_a.as_str()));
+    assert_eq!(
+        app_b.bottom_surface.resolve_for_page(app_b.page).kind(),
+        BottomSurfaceKind::Gate,
+        "resuming paused gate session must restore GatePromptState"
+    );
+    let gate = app_b.bottom_surface.gate.as_ref().unwrap();
+    assert_eq!(gate.gate.gate, "blueprint-confirmation");
+    assert!(gate.gate.summary.contains("Resume gate summary check"));
+}
+
+#[test]
+fn esc_cancels_slow_loopback_turn_while_immediate_commands_never_block() {
+    let project_dir = TempDir::new().expect("project tempdir");
+    let config_dir = TempDir::new().expect("config tempdir");
+    let bundle_dir = repo_bundle_dir();
+
+    let server = LoopbackMockServer::start(vec![MockReply::SlowText {
+        delay_ms: 8_000,
+        text: "Should be cancelled before arrival".to_owned(),
+    }]);
+    provision_loopback_config(project_dir.path(), config_dir.path(), server.port);
+
+    let mut bridge = RealHostBridge::new(RealHostBridgeOptions {
+        project_root: project_dir.path().to_path_buf(),
+        user_config_dir: Some(config_dir.path().to_path_buf()),
+        bundle_dir: Some(bundle_dir),
+        engine: "etl".to_owned(),
+        provider_override: None,
+        model_override: None,
+        resume_session_id: None,
+        dangerously_skip_permissions: false,
+        locale: Locale::En,
+    })
+    .expect("bridge");
+    let mut app = TuiApp::new(
+        TuiAppConfig::default(),
+        bridge.initial_snapshot().unwrap(),
+        None,
+    );
+
+    app.composer.set_value("Long running prompt", 19);
+    app.handle_event(press(KeyCode::Enter, KeyModifiers::NONE), &mut bridge);
+    assert!(app.is_busy());
+
+    // Wait briefly for the HTTP request to hit the mock server.
+    let wait_req = Instant::now() + Duration::from_secs(3);
+    while server.recorded().is_empty() && Instant::now() < wait_req {
+        thread::sleep(Duration::from_millis(15));
+    }
+    assert!(!server.recorded().is_empty(), "turn request reached server");
+
+    // While turn is actively holding `turn_host`, IMMEDIATE commands (`/context`, `/agents`) MUST NOT block!
+    let t0 = Instant::now();
+    let ctx = bridge
+        .context_status()
+        .expect("IMMEDIATE /context succeeds while turn in flight");
+    let agents = bridge
+        .agents_action(&AgentsAction::List)
+        .expect("IMMEDIATE /agents succeeds while turn in flight");
+    assert!(
+        t0.elapsed() < Duration::from_secs(1),
+        "IMMEDIATE commands must not block on active turn lock, took {:?}",
+        t0.elapsed()
+    );
+    assert!(!ctx.is_empty());
+    assert!(!agents.1.is_empty());
+
+    // Pressing Esc cancels the in-flight HTTP request via CancelToken well before the 8s server delay!
+    let cancel_start = Instant::now();
+    app.handle_event(press(KeyCode::Esc, KeyModifiers::NONE), &mut bridge);
+    wait_until_idle(&mut app, &mut bridge);
+    assert!(
+        cancel_start.elapsed() < Duration::from_secs(3),
+        "Esc cancellation must abort slow HTTP turn promptly, took {:?}",
+        cancel_start.elapsed()
+    );
+}
+
+#[test]
+fn quality_theme_websearch_and_clipboard_image_persistence() {
+    let project_dir = TempDir::new().expect("project tempdir");
+    let config_dir = TempDir::new().expect("config tempdir");
+    let bundle_dir = repo_bundle_dir();
+
+    let server =
+        LoopbackMockServer::start(vec![MockReply::Text("Image received cleanly.".to_owned())]);
+    provision_loopback_config(project_dir.path(), config_dir.path(), server.port);
+    // Mark the mock model vision-capable so multimodal clipboard image submission is accepted.
+    let providers_yaml_path = config_dir.path().join("providers.yaml");
+    let yaml_src = fs::read_to_string(&providers_yaml_path).unwrap();
+    let patched_yaml = yaml_src.replace(
+        "- s4-mock-model",
+        "- id: s4-mock-model\n        capabilities:\n          vision: true",
+    );
+    assert_ne!(yaml_src, patched_yaml);
+    fs::write(&providers_yaml_path, patched_yaml).unwrap();
+
+    let mut bridge = RealHostBridge::new(RealHostBridgeOptions {
+        project_root: project_dir.path().to_path_buf(),
+        user_config_dir: Some(config_dir.path().to_path_buf()),
+        bundle_dir: Some(bundle_dir.clone()),
+        engine: "etl".to_owned(),
+        provider_override: None,
+        model_override: None,
+        resume_session_id: None,
+        dangerously_skip_permissions: false,
+        locale: Locale::En,
+    })
+    .expect("bridge");
+    let mut app = TuiApp::new(
+        TuiAppConfig::default(),
+        bridge.initial_snapshot().unwrap(),
+        None,
+    );
+
+    // 1. `/quality status`, `/quality observe`, `/quality rewrite` write `<user_config_dir>/quality.yaml`!
+    let q_path = quality_settings_path(config_dir.path());
+    let status = bridge.quality_status().expect("quality status");
+    assert!(status.contains("off"));
+    app.execute_slash_command("/quality observe", &mut bridge);
+    let q_obs = load_experimental_quality_settings(&q_path).expect("load quality.yaml");
+    assert_eq!(q_obs.mode, ExperimentalQualityMode::Observe);
+    assert!(q_obs.provider_alias.is_some() && q_obs.model_id.is_some());
+
+    let (_, _) = bridge
+        .set_quality_mode(&vesicle_tui::commands::QualityAction::RewriteBare, true)
+        .expect("confirmed rewrite");
+    let q_rew = load_experimental_quality_settings(&q_path).expect("load quality.yaml rewrite");
+    assert_eq!(q_rew.mode, ExperimentalQualityMode::Rewrite);
+
+    // 2. `/theme dark --persist` writes to `<non-CWD project_root>/.vesicle/preferences.yaml` and `--unset-project` clears it!
+    app.execute_slash_command("/theme dark --persist", &mut bridge);
+    let prefs_after_set = project_preferences_at(project_dir.path()).expect("read project prefs");
+    assert_eq!(prefs_after_set.theme.as_deref(), Some("dark"));
+    app.execute_slash_command("/theme --unset-project", &mut bridge);
+    let prefs_after_unset =
+        project_preferences_at(project_dir.path()).expect("read project prefs after unset");
+    assert_eq!(prefs_after_unset.theme, None);
+
+    // 3. `/websearch on` rejects unsupported model/engine cleanly!
+    let ws_err = bridge.set_web_search(true);
+    assert!(
+        ws_err.is_err(),
+        "unsupported model must reject /websearch on"
+    );
+
+    // 4. Clipboard image ingestion -> media-type extension + persisted in durable user record `metadata.images`!
+    // Minimal valid 1x1 transparent PNG.
+    const TINY_PNG: &[u8] = &[
+        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44,
+        0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1F,
+        0x15, 0xC4, 0x89, 0x00, 0x00, 0x00, 0x0A, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9C, 0x63, 0x00,
+        0x01, 0x00, 0x00, 0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4, 0x00, 0x00, 0x00, 0x00, 0x49,
+        0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+    ];
+    let att = bridge
+        .ingest_clipboard_image(TINY_PNG, "image/png")
+        .expect("ingest clipboard png");
+    assert_eq!(att.filename.as_deref(), Some("clipboard.png"));
+
+    app.composer.set_value("Describe this image ", 20);
+    app.composer.insert_image(att);
+    app.handle_event(press(KeyCode::Enter, KeyModifiers::NONE), &mut bridge);
+    wait_until_idle(&mut app, &mut bridge);
+
+    let sid = app.session_id.clone().expect("session id persisted");
+    let jsonl = fs::read_to_string(
+        project_dir
+            .path()
+            .join(format!(".vesicle/sessions/{sid}.jsonl")),
+    )
+    .unwrap();
+    assert!(
+        jsonl.lines().any(|line| {
+            serde_json::from_str::<Value>(line).ok().is_some_and(|rec| {
+                rec["role"].as_str() == Some("user")
+                    && rec["metadata"]["images"]
+                        .as_array()
+                        .is_some_and(|imgs| !imgs.is_empty())
+            })
+        }),
+        "pasted clipboard image must persist in user record metadata.images:\n{jsonl}"
+    );
 }

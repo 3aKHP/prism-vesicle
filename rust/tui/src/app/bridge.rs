@@ -181,6 +181,16 @@ pub enum HostEvent {
     },
 }
 
+/// Result returned by `TuiHostBridge::rewind` including any restored composer
+/// draft and attachments from the rewound authored prompt.
+#[derive(Clone)]
+pub struct RewindBridgeResult {
+    pub snapshot: HostSessionSnapshot,
+    pub notice: String,
+    pub restored_prompt: Option<String>,
+    pub restored_images: Vec<ComposerAttachment>,
+}
+
 /// Boundary trait implemented by `vesicle-cli` (`RealHostBridge`) and test
 /// harnesses so `vesicle-tui` never owns provider calls, session mutation, or
 /// permission policy.
@@ -309,7 +319,7 @@ pub trait TuiHostBridge {
         point_uuid: &str,
         option: RewindRestoreOption,
         summary_feedback: Option<&str>,
-    ) -> Result<(HostSessionSnapshot, String), String>;
+    ) -> Result<RewindBridgeResult, String>;
 
     /// Regenerate the focused or latest completed turn (`Ctrl+R`).
     fn regenerate_turn(&mut self, target_fork_uuid: Option<&str>) -> Result<(), String>;

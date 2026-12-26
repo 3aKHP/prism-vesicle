@@ -11,7 +11,10 @@ use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::{Terminal, backend::TestBackend, buffer::Buffer};
 use tempfile::TempDir;
 use vesicle_agent_loop::{
-    interactions::{GateRequest, GateResolution, UserQuestionAnswer},
+    interactions::{
+        GateRequest, GateResolution, QuestionOptionKind, UserQuestionAnswer, UserQuestionOption,
+        UserQuestionRequest,
+    },
     provider::VesicleResponse,
 };
 use vesicle_i18n::Locale;
@@ -19,10 +22,11 @@ use vesicle_permissions::{PermissionMode, PermissionResolution};
 use vesicle_providers::CancelToken;
 use vesicle_tui::{
     app::{
-        DynTitleWriter, HostEvent, HostSessionSnapshot, PendingHostInteraction, TuiApp,
-        TuiAppConfig, TuiHostBridge,
+        DynTitleWriter, HostEvent, HostSessionSnapshot, PendingHostInteraction, RewindBridgeResult,
+        TuiApp, TuiAppConfig, TuiHostBridge,
     },
     chat_view::SidebarArtifact,
+    clipboard::ClipboardBackend,
     commands::{
         AgentsAction, EffortTarget, InitCommandArgs, QualityAction, ReasoningDisplayMode,
         TitleAction,
@@ -31,7 +35,7 @@ use vesicle_tui::{
     panels::{
         BottomSurfaceKind, BranchBundleStatus, BranchTreeCandidate, BranchTreeFork,
         QualityDecisionResolution, RewindDiffStats, RewindPoint, RewindRestoreOption,
-        SessionSummary, ShellPage, SkillCatalogItem,
+        SessionSummary, ShellPage, SkillCatalogItem, rewind_restore_options,
     },
     side_question::FrozenSideContext,
     terminal_title::{TerminalTitleConfig, TerminalTitleMode, TerminalTitleWriter},
@@ -82,8 +86,16 @@ fn buffer_to_string(buf: &Buffer) -> String {
     let mut lines = Vec::with_capacity(usize::from(area.height));
     for y in area.y..area.y + area.height {
         let mut row = String::new();
-        for x in area.x..area.x + area.width {
-            row.push_str(buf[(x, y)].symbol());
+        let mut x = area.x;
+        while x < area.x + area.width {
+            let sym = buf[(x, y)].symbol();
+            row.push_str(sym);
+            // Ratatui fills the trailing cell of double-width CJK glyphs with a space.
+            if sym.chars().any(|c| c >= '\u{2E80}') && x + 1 < area.x + area.width {
+                x += 2;
+            } else {
+                x += 1;
+            }
         }
         lines.push(row);
     }
@@ -106,10 +118,12 @@ struct MockBridge {
     snapshot: HostSessionSnapshot,
     events: Vec<HostEvent>,
     actions: Vec<String>,
+    submitted_attachments: Vec<Vec<ComposerAttachment>>,
     sessions: Vec<SessionSummary>,
     branches: Vec<BranchTreeFork>,
     rewind_points: Vec<RewindPoint>,
     side_reply: Option<String>,
+    auto_complete_turns: bool,
 }
 
 impl MockBridge {
@@ -140,6 +154,7 @@ impl MockBridge {
             snapshot,
             events: Vec::new(),
             actions: Vec::new(),
+            submitted_attachments: Vec::new(),
             sessions: vec![SessionSummary {
                 session_id: "sess-prev".to_owned(),
                 title: Some("Previous Outline".to_owned()),
@@ -193,6 +208,7 @@ impl MockBridge {
                 failed_turn: false,
             }],
             side_reply: Some("Side explanation answer".to_owned()),
+            auto_complete_turns: true,
         }
     }
 }
@@ -209,9 +225,10 @@ impl TuiHostBridge for MockBridge {
     fn start_turn(
         &mut self,
         prompt: &str,
-        _attachments: &[ComposerAttachment],
+        attachments: &[ComposerAttachment],
     ) -> Result<(), String> {
         self.actions.push(format!("turn:{prompt}"));
+        self.submitted_attachments.push(attachments.to_vec());
         self.snapshot.transcript.push(TranscriptItem {
             id: format!("u-{}", self.actions.len()),
             role: TranscriptRole::User,
@@ -220,10 +237,12 @@ impl TuiHostBridge for MockBridge {
                 images: Vec::new(),
             },
         });
-        self.events.push(HostEvent::TurnCompleted {
-            snapshot: Box::new(self.snapshot.clone()),
-            notice: None,
-        });
+        if self.auto_complete_turns {
+            self.events.push(HostEvent::TurnCompleted {
+                snapshot: Box::new(self.snapshot.clone()),
+                notice: None,
+            });
+        }
         Ok(())
     }
 
@@ -398,9 +417,14 @@ impl TuiHostBridge for MockBridge {
         point_uuid: &str,
         option: RewindRestoreOption,
         _summary_feedback: Option<&str>,
-    ) -> Result<(HostSessionSnapshot, String), String> {
+    ) -> Result<RewindBridgeResult, String> {
         self.actions.push(format!("rewind:{point_uuid}:{option:?}"));
-        Ok((self.snapshot.clone(), "Rewound".to_owned()))
+        Ok(RewindBridgeResult {
+            snapshot: self.snapshot.clone(),
+            notice: "Rewound".to_owned(),
+            restored_prompt: None,
+            restored_images: Vec::new(),
+        })
     }
 
     fn regenerate_turn(&mut self, target_fork_uuid: Option<&str>) -> Result<(), String> {
@@ -574,9 +598,14 @@ fn ctrl_o_outranks_pending_gate_and_expanded_reading_and_enforces_workspace_ente
     let splash_frame = render_text(&mut app, 80, 24);
     assert!(splash_frame.contains("PRISM VESICLE"));
 
-    // Tab enters expanded reading on the Gate prompt (dismissing splash first).
+    // First keypress dismisses splash cleanly WITHOUT leaking into the active Gate modal.
     app.handle_event(press(KeyCode::Tab, KeyModifiers::NONE), &mut bridge);
     assert!(!app.splash.is_visible());
+    assert!(!app.reader.is_active());
+
+    // Next Tab enters expanded reading on the Gate prompt.
+    app.handle_event(press(KeyCode::Tab, KeyModifiers::NONE), &mut bridge);
+    assert!(app.reader.is_active());
     assert_eq!(
         app.bottom_surface.resolve_for_page(app.page).kind(),
         BottomSurfaceKind::Gate
@@ -895,6 +924,7 @@ Born by the sea.
         launched: Vec::new(),
     };
     let mut hooks = RecordingHooks::default();
+    let titles_before_edit = titles.lock().unwrap().len();
     let res = app.run_external_editor(pending, &mut launcher, &mut hooks);
     assert!(matches!(
         res,
@@ -908,6 +938,10 @@ Born by the sea.
             "title",
             "reload:workspace/hero_renamed.md:modified=true"
         ]
+    );
+    assert!(
+        titles.lock().unwrap().len() > titles_before_edit,
+        "TerminalTitleController must re-emit title after external editor exit"
     );
     assert!(
         app.workspace
@@ -924,7 +958,10 @@ fn bilingual_rendering_tiny_viewports_and_windows_release_altgr_hygiene() {
     let dir = TempDir::new().unwrap();
     let mut bridge = MockBridge::new(dir.path().to_path_buf());
     bridge.snapshot.engine = "stage".to_owned();
-    let stage_raw = "<!-- neural -->\nthought\n<!-- /neural -->\nProse line.\n";
+    let stage_raw = "<!-- [!Neural Chain] thought -->\nProse line.\n";
+    let parsed_stage = StagePacketView::parse(stage_raw, false, false)
+        .expect("stage packet with [!Neural Chain] must parse");
+    assert!(!parsed_stage.show_details);
     bridge.snapshot.transcript.push(TranscriptItem {
         id: "stage-1".to_owned(),
         role: TranscriptRole::Assistant,
@@ -933,8 +970,16 @@ fn bilingual_rendering_tiny_viewports_and_windows_release_altgr_hygiene() {
             engine: Some("stage".to_owned()),
             model: Some("mock-model".to_owned()),
             reasoning: None,
-            stage: StagePacketView::parse(stage_raw, false, false),
+            stage: Some(parsed_stage),
         },
+    });
+    bridge.snapshot.pending_interaction = Some(PendingHostInteraction::Gate {
+        gate: GateRequest {
+            gate: "outline_approval".to_owned(),
+            summary: "Confirm scene?".to_owned(),
+            options: None,
+        },
+        tool_call_id: "call-tiny-gate".to_owned(),
     });
 
     for locale in [Locale::En, Locale::ZhCn] {
@@ -943,18 +988,36 @@ fn bilingual_rendering_tiny_viewports_and_windows_release_altgr_hygiene() {
             ..TuiAppConfig::default()
         };
         let mut app = TuiApp::new(cfg, bridge.initial_snapshot().unwrap(), None);
-        for (w, h) in [(30, 12), (80, 24), (140, 40)] {
+        // Dismiss splash so main frame + messages panel + modal render directly.
+        app.splash.dismiss_on_input();
+        for (w, h) in [(20, 10), (30, 12), (80, 24), (140, 40)] {
             let rendered = render_text(&mut app, w, h);
             assert!(!rendered.is_empty());
+            if locale == Locale::ZhCn && w >= 80 {
+                assert!(
+                    rendered.contains("消息"),
+                    "expected localized Chinese messages header in zh-CN frame:\n{rendered}"
+                );
+            }
         }
+        // Also verify 20x10 viewport on Workspace with 1-line pending decision strip does not panic.
+        app.handle_event(
+            press(KeyCode::Char('o'), KeyModifiers::CONTROL),
+            &mut bridge,
+        );
+        assert_eq!(app.page, ShellPage::Workspace);
+        let tiny_ws = render_text(&mut app, 20, 10);
+        assert!(!tiny_ws.is_empty());
     }
 
     // Windows KeyEventKind::Release must NEVER type, switch page, or submit.
+    bridge.snapshot.pending_interaction = None;
     let mut app = TuiApp::new(
         TuiAppConfig::default(),
         bridge.initial_snapshot().unwrap(),
         None,
     );
+    app.splash.dismiss_on_input();
     app.handle_event(release(KeyCode::Char('a'), KeyModifiers::NONE), &mut bridge);
     app.handle_event(
         release(KeyCode::Char('o'), KeyModifiers::CONTROL),
@@ -964,7 +1027,7 @@ fn bilingual_rendering_tiny_viewports_and_windows_release_altgr_hygiene() {
     assert_eq!(app.page, ShellPage::Chat);
 
     // Windows AltGr (`CONTROL | ALT` + non-ASCII-letter like '@') MUST type cleanly into composer,
-    // while `Ctrl+Alt+S` remains a shortcut and does NOT insert 's'.
+    // while `Ctrl+Alt+S` remains a Stage shortcut that toggles `StagePacketView.show_details`.
     app.handle_event(
         press(
             KeyCode::Char('@'),
@@ -985,4 +1048,477 @@ fn bilingual_rendering_tiny_viewports_and_windows_release_altgr_hygiene() {
         app.composer.value, "@",
         "Ctrl+Alt+S must remain a Stage shortcut, not insert 's'"
     );
+    match &app.transcript[0].body {
+        TranscriptBody::Assistant {
+            stage: Some(packet),
+            ..
+        } => {
+            assert!(
+                packet.show_details,
+                "Ctrl+Alt+S must toggle StagePacketView.show_details to true"
+            );
+        }
+        other => panic!("expected Stage assistant transcript item, got {other:?}"),
+    }
+}
+
+#[test]
+fn fifo_queued_command_releases_scheduler_and_preserves_queued_attachments() {
+    let dir = TempDir::new().unwrap();
+    let mut bridge = MockBridge::new(dir.path().to_path_buf());
+    bridge.auto_complete_turns = false;
+
+    let mut app = TuiApp::new(
+        TuiAppConfig::default(),
+        bridge.initial_snapshot().unwrap(),
+        None,
+    );
+    app.splash.dismiss_on_input();
+
+    // Start an active turn so subsequent inputs enter the FIFO queue.
+    type_str(&mut app, &mut bridge, "first turn");
+    app.handle_event(press(KeyCode::Enter, KeyModifiers::NONE), &mut bridge);
+    assert!(app.busy);
+    assert_eq!(bridge.actions, vec!["turn:first turn"]);
+
+    // Queue a QUEUED slash command (`/engine runtime`) followed by a user message WITH an attachment.
+    type_str(&mut app, &mut bridge, "/engine runtime");
+    app.handle_event(press(KeyCode::Enter, KeyModifiers::NONE), &mut bridge);
+
+    let attachment = ComposerAttachment {
+        id: "img-queued-1".to_owned(),
+        media_type: "image/png".to_owned(),
+        bytes: 42,
+        source: "clipboard".to_owned(),
+        filename: Some("clip.png".to_owned()),
+        source_path: None,
+    };
+    type_str(&mut app, &mut bridge, "second with image ");
+    app.composer.insert_image(attachment.clone());
+    app.handle_event(press(KeyCode::Enter, KeyModifiers::NONE), &mut bridge);
+    assert_eq!(app.queue.len(), 2);
+
+    // Queue a third message with an attachment, then recall it with Up arrow to verify attachment recall.
+    let recall_att = ComposerAttachment {
+        id: "img-recall-2".to_owned(),
+        media_type: "image/webp".to_owned(),
+        bytes: 99,
+        source: "clipboard".to_owned(),
+        filename: Some("recall.webp".to_owned()),
+        source_path: None,
+    };
+    type_str(&mut app, &mut bridge, "recalled draft ");
+    app.composer.insert_image(recall_att.clone());
+    app.handle_event(press(KeyCode::Enter, KeyModifiers::NONE), &mut bridge);
+    assert_eq!(app.queue.len(), 3);
+
+    app.handle_event(press(KeyCode::Up, KeyModifiers::NONE), &mut bridge);
+    assert!(app.composer.value.contains("recalled draft"));
+    assert_eq!(app.composer.attachments, vec![recall_att]);
+    app.composer.clear();
+    assert_eq!(app.queue.len(), 2);
+
+    // Complete first turn -> scheduler runs `/engine runtime` (non-async), MUST call scheduler.release(),
+    // and immediately drain the following queued user message WITH its preserved attachment!
+    app.handle_host_event(
+        HostEvent::TurnCompleted {
+            snapshot: Box::new(bridge.snapshot.clone()),
+            notice: None,
+        },
+        &mut bridge,
+    );
+
+    assert!(
+        bridge.actions.iter().any(|a| a == "engine:runtime"),
+        "queued /engine runtime command should execute, actions: {:?}",
+        bridge.actions
+    );
+    assert!(
+        bridge
+            .actions
+            .iter()
+            .any(|a| a.starts_with("turn:second with image")),
+        "queued user message after command must not stall, actions: {:?}",
+        bridge.actions
+    );
+    assert_eq!(
+        bridge.submitted_attachments.last().cloned(),
+        Some(vec![attachment]),
+        "queued attachment must survive FIFO enqueue -> dequeue -> start_turn"
+    );
+}
+
+#[test]
+fn escape_head_takeover_fails_closed_when_durable_rebuild_snapshot_is_none() {
+    let dir = TempDir::new().unwrap();
+    let mut bridge = MockBridge::new(dir.path().to_path_buf());
+    bridge.auto_complete_turns = false;
+
+    let mut app = TuiApp::new(
+        TuiAppConfig::default(),
+        bridge.initial_snapshot().unwrap(),
+        None,
+    );
+    app.splash.dismiss_on_input();
+
+    // Start active turn and queue a follow-up prompt.
+    type_str(&mut app, &mut bridge, "slow turn");
+    app.handle_event(press(KeyCode::Enter, KeyModifiers::NONE), &mut bridge);
+    type_str(&mut app, &mut bridge, "queued follow-up");
+    app.handle_event(press(KeyCode::Enter, KeyModifiers::NONE), &mut bridge);
+    assert_eq!(app.queue.len(), 1);
+
+    // Press Esc while busy -> requests cancel + armed escape takeover.
+    app.handle_event(press(KeyCode::Esc, KeyModifiers::NONE), &mut bridge);
+    assert!(bridge.actions.iter().any(|a| a == "cancel"));
+
+    // Host reports cancelled turn WITHOUT a durable rebuilt snapshot (`snapshot: None`).
+    app.handle_host_event(
+        HostEvent::TurnFailed {
+            message: "rebuild failed".to_owned(),
+            cancelled: true,
+            snapshot: None,
+        },
+        &mut bridge,
+    );
+
+    // Takeover MUST fail closed: queued follow-up must NOT be auto-submitted!
+    assert!(
+        !bridge.actions.iter().any(|a| a == "turn:queued follow-up"),
+        "failed durable rebuild must not auto-submit queued item, actions: {:?}",
+        bridge.actions
+    );
+    assert_eq!(app.queue.len(), 1);
+}
+
+#[test]
+fn paste_isolation_across_modals_over_workspace_gate_question_and_rewind() {
+    let dir = TempDir::new().unwrap();
+    fs::create_dir_all(dir.path().join("workspace")).unwrap();
+    fs::write(dir.path().join("workspace/doc.md"), "original\n").unwrap();
+
+    let mut bridge = MockBridge::new(dir.path().to_path_buf());
+    let mut app = TuiApp::new(
+        TuiAppConfig::default(),
+        bridge.initial_snapshot().unwrap(),
+        None,
+    );
+    app.splash.dismiss_on_input();
+
+    // Open file in Workspace Source mode and mount a non-Composer modal (Branch picker) over Workspace.
+    app.execute_slash_command("/workspace workspace/doc.md", &mut bridge);
+    app.workspace.toggle_view_mode();
+    assert_eq!(app.workspace.view_mode(), ViewMode::Source);
+    app.handle_event(
+        press(KeyCode::Char('b'), KeyModifiers::CONTROL),
+        &mut bridge,
+    );
+    assert_eq!(
+        app.bottom_surface.resolve_for_page(app.page).kind(),
+        BottomSurfaceKind::Branch
+    );
+
+    // Pasting while Branch picker is mounted MUST NOT mutate the Workspace editor buffer.
+    app.handle_event(Event::Paste("INJECTED".to_owned()), &mut bridge);
+    assert_eq!(
+        app.workspace.buffers.active_buffer().unwrap().content(),
+        "original\n"
+    );
+    app.handle_event(press(KeyCode::Esc, KeyModifiers::NONE), &mut bridge);
+
+    // Switch to Chat with Gate pending (Confirm focused): paste MUST auto-arm note and insert text.
+    app.handle_event(
+        press(KeyCode::Char('o'), KeyModifiers::CONTROL),
+        &mut bridge,
+    );
+    app.handle_host_event(
+        HostEvent::PendingInteraction {
+            interaction: PendingHostInteraction::Gate {
+                gate: GateRequest {
+                    gate: "review".to_owned(),
+                    summary: "Approve?".to_owned(),
+                    options: None,
+                },
+                tool_call_id: "g-paste".to_owned(),
+            },
+            snapshot: Box::new(bridge.snapshot.clone()),
+        },
+        &mut bridge,
+    );
+    app.handle_event(Event::Paste("looks good".to_owned()), &mut bridge);
+    let gate_state = app.bottom_surface.gate.as_ref().unwrap();
+    assert!(gate_state.feedback_mode.is_some());
+    assert_eq!(gate_state.feedback.value, "looks good");
+    app.bottom_surface.gate = None;
+
+    // Question modal with preset choice selected (composer NOT active): paste MUST be refused.
+    app.handle_host_event(
+        HostEvent::PendingInteraction {
+            interaction: PendingHostInteraction::Question {
+                question: UserQuestionRequest {
+                    header: "Tone".to_owned(),
+                    question: "Pick tone".to_owned(),
+                    options: vec![
+                        UserQuestionOption {
+                            label: "Grim".to_owned(),
+                            description: "Dark atmosphere".to_owned(),
+                            kind: QuestionOptionKind::Model,
+                        },
+                        UserQuestionOption {
+                            label: "Custom".to_owned(),
+                            description: "Type your own".to_owned(),
+                            kind: QuestionOptionKind::Freeform,
+                        },
+                    ],
+                },
+                tool_call_id: "q-paste".to_owned(),
+            },
+            snapshot: Box::new(bridge.snapshot.clone()),
+        },
+        &mut bridge,
+    );
+    assert!(
+        !app.bottom_surface
+            .question
+            .as_ref()
+            .unwrap()
+            .composer_is_active()
+    );
+    app.handle_event(Event::Paste("custom text".to_owned()), &mut bridge);
+    assert_eq!(
+        app.bottom_surface.question.as_ref().unwrap().freeform.value,
+        ""
+    );
+    app.bottom_surface.question = None;
+
+    // Rewind modal on step 2 with non-Summarize option selected: paste MUST NOT enter summary input.
+    app.execute_slash_command("/rewind", &mut bridge);
+    app.handle_event(press(KeyCode::Up, KeyModifiers::NONE), &mut bridge); // move off "Current" onto point 0
+    app.handle_event(press(KeyCode::Enter, KeyModifiers::NONE), &mut bridge); // move to action step
+    let rewind_state = app.bottom_surface.rewind.as_ref().unwrap();
+    let opts = rewind_restore_options(rewind_state.target.as_ref().unwrap());
+    let active_restore = opts.get(rewind_state.restore_selected).copied();
+    assert_ne!(active_restore, Some(RewindRestoreOption::Summarize));
+    app.handle_event(Event::Paste("extra instructions".to_owned()), &mut bridge);
+    assert_eq!(
+        app.bottom_surface
+            .rewind
+            .as_ref()
+            .unwrap()
+            .summary_feedback
+            .value,
+        ""
+    );
+}
+
+#[test]
+fn workspace_editor_focus_does_not_leak_keys_ctrl_b_cross_page_and_model_without_registry() {
+    let dir = TempDir::new().unwrap();
+    fs::create_dir_all(dir.path().join("workspace")).unwrap();
+    fs::write(dir.path().join("workspace/readme.md"), "# Title\n").unwrap();
+
+    let mut bridge = MockBridge::new(dir.path().to_path_buf());
+    bridge.auto_complete_turns = false;
+    let mut app = TuiApp::new(
+        TuiAppConfig::default(),
+        bridge.initial_snapshot().unwrap(),
+        None,
+    );
+    app.splash.dismiss_on_input();
+
+    // `/model` with `provider_registry: None` MUST show localized notice and NOT mount ModelPickerState.
+    assert!(app.provider_registry.is_none());
+    app.execute_slash_command("/model", &mut bridge);
+    assert!(app.bottom_surface.model.is_none());
+    assert_eq!(
+        app.bottom_surface.resolve_for_page(app.page).kind(),
+        BottomSurfaceKind::Composer
+    );
+
+    // Open file in Workspace Preview mode (focus is Editor, NOT Composer).
+    app.execute_slash_command("/workspace workspace/readme.md", &mut bridge);
+    assert_eq!(app.page, ShellPage::Workspace);
+    assert_ne!(app.workspace.focus_region(), WorkspaceFocusRegion::Composer);
+
+    // Pressing keys unhandled by Preview viewer MUST NOT leak into unfocused composer.
+    app.handle_event(press(KeyCode::Char('z'), KeyModifiers::NONE), &mut bridge);
+    assert_eq!(
+        app.composer.value, "",
+        "unhandled Workspace key must not leak into unfocused composer"
+    );
+
+    // Ctrl+B opens branch picker from Workspace when idle, and is refused when busy.
+    app.handle_event(
+        press(KeyCode::Char('b'), KeyModifiers::CONTROL),
+        &mut bridge,
+    );
+    assert!(app.bottom_surface.branch.is_some());
+    app.handle_event(press(KeyCode::Esc, KeyModifiers::NONE), &mut bridge);
+    assert!(app.bottom_surface.branch.is_none());
+
+    app.busy = true;
+    app.handle_event(
+        press(KeyCode::Char('b'), KeyModifiers::CONTROL),
+        &mut bridge,
+    );
+    assert!(
+        app.bottom_surface.branch.is_none(),
+        "Ctrl+B must refuse to open branch picker while busy"
+    );
+}
+
+#[test]
+fn workspace_trash_closes_buffer_and_tmp_validation_never_bleeds_previous_findings() {
+    let dir = TempDir::new().unwrap();
+    fs::create_dir_all(dir.path().join("workspace")).unwrap();
+    fs::create_dir_all(dir.path().join("tmp")).unwrap();
+    fs::write(
+        dir.path().join("workspace/hero.md"),
+        "---\nname: Hero\n---\n## Biography\nShort.\n",
+    )
+    .unwrap();
+    fs::write(dir.path().join("tmp/scratch.md"), "scratch notes\n").unwrap();
+
+    let mut bridge = MockBridge::new(dir.path().to_path_buf());
+    let mut app = TuiApp::new(
+        TuiAppConfig::default(),
+        bridge.initial_snapshot().unwrap(),
+        None,
+    );
+    app.splash.dismiss_on_input();
+
+    // Open & validate workspace/hero.md -> produces Issues snapshot.
+    app.execute_slash_command("/workspace workspace/hero.md", &mut bridge);
+    assert!(
+        app.validation
+            .snapshot_for("workspace/hero.md")
+            .is_some_and(|s| matches!(s.verdict, ValidationVerdict::Issues { .. }))
+    );
+
+    // Open tmp/scratch.md and press Alt+V -> MUST record NoMatch for tmp/scratch.md, never bleed hero.md findings!
+    app.execute_slash_command("/workspace tmp/scratch.md", &mut bridge);
+    app.handle_event(press(KeyCode::Char('v'), KeyModifiers::ALT), &mut bridge);
+    let snap = app
+        .validation
+        .snapshot_for("tmp/scratch.md")
+        .expect("tmp/scratch.md should bind a NoMatch validation snapshot");
+    assert!(
+        matches!(snap.verdict, ValidationVerdict::NoMatch),
+        "expected NoMatch on tmp/ file, got {:?}",
+        snap.verdict
+    );
+    assert!(app.validation.snapshot_for("workspace/hero.md").is_none());
+    app.validation.close_panel();
+
+    // Re-open workspace/hero.md and trash it via FileOpOutcome::Trashed -> closes open buffer & clears validation!
+    app.execute_slash_command("/workspace workspace/hero.md", &mut bridge);
+    assert_eq!(
+        app.workspace.open_file().map(|f| f.path()),
+        Some("workspace/hero.md")
+    );
+    let trashed = vesicle_tui::workspace_ops::trash_entry(dir.path(), "workspace/hero.md").unwrap();
+    app.apply_workspace_file_op(&trashed);
+    assert!(
+        app.workspace.open_file().is_none(),
+        "trashing the open file must close it"
+    );
+    assert!(
+        app.validation.snapshot_for("workspace/hero.md").is_none(),
+        "trashing the validated file must invalidate its validation snapshot"
+    );
+}
+
+struct MockClipboard {
+    copied: Arc<Mutex<Vec<String>>>,
+}
+
+impl ClipboardBackend for MockClipboard {
+    fn write_osc52(&self, text: &str) -> bool {
+        self.copied
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(text.to_owned());
+        true
+    }
+
+    fn copy_platform_text(&self, text: &str) -> bool {
+        self.copied
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(text.to_owned());
+        true
+    }
+
+    fn read_platform_image(&self) -> Option<Vec<u8>> {
+        None
+    }
+}
+
+#[test]
+fn ctrl_c_copies_selection_or_enforces_3000ms_double_press_exit_and_splash_consumes_paste() {
+    let dir = TempDir::new().unwrap();
+    let mut bridge = MockBridge::new(dir.path().to_path_buf());
+    bridge.snapshot.transcript.push(TranscriptItem {
+        id: "u-1".to_owned(),
+        role: TranscriptRole::User,
+        body: TranscriptBody::User {
+            text: "Copyable transcript line".to_owned(),
+            images: Vec::new(),
+        },
+    });
+
+    let copied = Arc::new(Mutex::new(Vec::new()));
+    let mut app = TuiApp::new(
+        TuiAppConfig {
+            is_tty: true,
+            ..TuiAppConfig::default()
+        },
+        bridge.initial_snapshot().unwrap(),
+        None,
+    );
+    app.set_clipboard(Box::new(MockClipboard {
+        copied: Arc::clone(&copied),
+    }));
+
+    // Paste while splash is visible dismisses splash cleanly without leaking text into composer.
+    assert!(app.splash.is_visible());
+    app.handle_event(Event::Paste("leaked paste".to_owned()), &mut bridge);
+    assert!(!app.splash.is_visible());
+    assert_eq!(app.composer.value, "");
+
+    // Render once so layout metrics exist, select text in transcript, and press Ctrl+C -> copies without exiting!
+    let _ = render_text(&mut app, 80, 24);
+    app.viewport.set_selection((0, 0), (0, 24));
+    app.now_ms = 1_000;
+    app.handle_event(
+        press(KeyCode::Char('c'), KeyModifiers::CONTROL),
+        &mut bridge,
+    );
+    assert!(!app.should_quit());
+    assert!(
+        !copied.lock().unwrap().is_empty(),
+        "Ctrl+C with active selection must copy text to clipboard"
+    );
+
+    // Without selection: first Ctrl+C arms exit guard; Ctrl+C after >3000ms re-arms; second within 3000ms quits!
+    app.now_ms = 5_000;
+    app.handle_event(
+        press(KeyCode::Char('c'), KeyModifiers::CONTROL),
+        &mut bridge,
+    );
+    assert!(!app.should_quit());
+
+    app.now_ms = 8_500; // >3000ms later -> re-arms, does NOT quit
+    app.handle_event(
+        press(KeyCode::Char('c'), KeyModifiers::CONTROL),
+        &mut bridge,
+    );
+    assert!(!app.should_quit());
+
+    app.now_ms = 9_500; // within 3000ms -> quits!
+    app.handle_event(
+        press(KeyCode::Char('c'), KeyModifiers::CONTROL),
+        &mut bridge,
+    );
+    assert!(app.should_quit());
 }

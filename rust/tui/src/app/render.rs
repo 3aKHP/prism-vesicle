@@ -202,9 +202,14 @@ impl TuiApp {
         // 6. Optional completion popup or FIFO queue preview (never overlaps modals).
         if surface_kind == BottomSurfaceKind::Composer
             && !self.side_question.is_open()
-            && areas.main_stream.height >= 4
+            && metrics.body_height >= 4
         {
-            self.render_composer_popups(areas.main_stream, buf);
+            let popup_host = if self.page == ShellPage::Workspace {
+                Rect::new(area.x, areas.main_stream.y, area.width, metrics.body_height)
+            } else {
+                areas.main_stream
+            };
+            self.render_composer_popups(popup_host, buf);
         }
 
         // 7. Optional `/btw` side-question visual overlay over the Chat body.
@@ -307,12 +312,13 @@ impl TuiApp {
             return;
         }
 
+        let msg_title = t_for(locale, MessageKey::TuiMessagesPanelTitle, &[]);
         let msg_block = Block::default()
             .borders(Borders::ALL)
             .border_style(Style::default().fg(palette.section_border))
             .style(Style::default().bg(palette.bg))
             .title(Span::styled(
-                " Messages ",
+                msg_title,
                 Style::default().fg(palette.text_secondary),
             ));
         let msg_inner = msg_block.inner(stream_area);

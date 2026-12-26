@@ -5,21 +5,18 @@
 //! `vesicle-instructions`, `vesicle-validators`, and `vesicle-providers`.
 
 use std::{
+    collections::HashMap,
     path::{Path, PathBuf},
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
-        mpsc,
-    },
+    sync::{Arc, Mutex, RwLock, mpsc},
     thread,
     time::{SystemTime, UNIX_EPOCH},
 };
 
-use serde_json::Value;
+use serde_json::{Value, json};
 use vesicle_agent_loop::{
     AgentLoopEvent, ResolveEngineSwitchResult, RunPromptResult,
     interactions::{GateResolution, UserQuestionAnswer},
-    provider::ModelRef,
+    provider::{MessageRole, ModelRef, VesicleMessage},
 };
 use vesicle_attachments::store_attachment;
 use vesicle_checkpoints::{
@@ -27,38 +24,47 @@ use vesicle_checkpoints::{
     file_history::file_checkpointing_enabled,
     rewind::{find_rewind_point, rewind_code, rewind_code_and_conversation, rewind_conversation},
 };
-use vesicle_compact::{BudgetInputs, inspect_context_status};
+use vesicle_compact::{BudgetInputs, ModelLimits, inspect_context_status};
 use vesicle_config::{
-    Dotenv, ExperimentalQualityMode, ExperimentalQualitySettingsInput, ProviderRegistry,
-    load_experimental_quality_settings, permission_settings, project_preferences_at, set_config,
-    unset_config, user_directory, write_experimental_quality_settings,
+    DEFAULT_EXPERIMENTAL_QUALITY_TIMEOUT_MS, Dotenv, ExperimentalQualityMode,
+    ExperimentalQualitySettingsInput, ProviderRegistry, load_experimental_quality_settings,
+    permission_settings, permission_settings_at, project_preferences_at, quality_settings_path,
+    set_project_preference_at, unset_project_preference_at, user_directory,
+    write_experimental_quality_settings,
 };
-use vesicle_harness::{AssetStack, bundled_root};
+use vesicle_harness::{AssetStack, Selection, bundled_root};
 use vesicle_i18n::{Locale, MessageKey, t_for};
 use vesicle_instructions::{
     InstructionEngine, InstructionRoots, generate_project_instructions, resolve_effective_selection,
 };
+use vesicle_mcp::McpRegistry;
 use vesicle_permissions::{PermissionMode, PermissionResolution, PermissionRuntimeOptions};
 use vesicle_providers::{
-    CancelToken, ProviderAdapterConfig, ReasoningTier, create_core_provider_adapter,
+    CancelToken, ProviderAdapterConfig, ProviderRequest, ReasoningTier, WebSearchConfigView,
+    clear_session_web_search_override, create_core_provider_adapter,
     load_provider_proxy_policy_from_dotenv, load_tavily_api_key_from_dotenv,
+    set_session_web_search_override, web_search_supported,
 };
 use vesicle_quality::{QualityDecisionAction, maybe_generate_session_title};
 use vesicle_session::{
-    SnapshotHead, SnapshotOptions, load_session_records, load_session_snapshot,
+    SessionStore, SnapshotHead, SnapshotOptions, load_session_records, load_session_snapshot,
     title::set_session_title,
 };
 use vesicle_skills::{
-    ActivateSkillForSessionOptions, ResolveFilesystemSkillsOptions, SkillActivationMode,
-    activate_skill_for_session, resolve_engine_eligible_catalog,
+    ActivateSkillForSessionOptions, ActivationRegistry, ResolveFilesystemSkillsOptions,
+    SessionCatalogRegistry, SkillActivationMode, activate_skill_for_session,
+    refresh_session_skill_catalog, resolve_engine_eligible_catalog,
 };
 use vesicle_stage::{StartStageSessionOptions, start_stage_session};
+use vesicle_subagents::AgentManager;
 use vesicle_tui::{
-    app::{HostEvent, HostSessionSnapshot, PendingHostInteraction, TuiHostBridge},
-    chat_view::SidebarArtifact,
+    app::{
+        HostEvent, HostSessionSnapshot, PendingHostInteraction, RewindBridgeResult, TuiHostBridge,
+    },
+    chat_view::{SidebarArtifact, SidebarMcpServer, SidebarMcpState},
     commands::{
         AgentsAction, EffortTarget, InitCommandArgs, QualityAction, ReasoningDisplayMode,
-        TitleAction,
+        TitleAction, permission_mode_str, reasoning_tier_str,
     },
     composer::ComposerAttachment,
     panels::{
@@ -77,9 +83,10 @@ use crate::host_runtime::{
 
 use super::projection::{
     FrozenSideContextInput, parse_diff_stats, project_agent_cards, project_branch_tree,
-    project_frozen_side_context, project_migration_preflight, project_pending_interaction,
-    project_rewind_points, project_session_summaries, project_session_usage,
-    project_sidebar_artifacts, project_title_from_records, project_transcript_items,
+    project_composer_attachments, project_frozen_side_context, project_migration_preflight,
+    project_pending_interaction, project_rewind_points, project_session_summaries,
+    project_session_usage_from_snapshot, project_sidebar_artifacts, project_title_from_records,
+    project_transcript_items_from_snapshot,
 };
 
 /// Startup parameters for constructing a `RealHostBridge`.
@@ -112,19 +119,25 @@ impl Default for RealHostBridgeOptions {
     }
 }
 
-struct BridgeRuntimeState {
-    host: HostRuntime,
-    session_id: Option<String>,
-}
-
-/// Production `TuiHostBridge` backed by the REAL `HostRuntime` and all Rust
-/// domain crates. Runs provider turns and `/btw` side questions asynchronously
-/// on worker threads so the TUI stays responsive during streaming.
-pub struct RealHostBridge {
+/// Lightweight shared metadata & internally-synchronized handles read by
+/// `IMMEDIATE` commands (`/context`, `/title`, `/skill`, `/agents`, snapshot
+/// projection) WITHOUT ever waiting on an active turn holding `turn_host`.
+#[derive(Clone)]
+struct BridgeSharedHandles {
     project_root: PathBuf,
     user_config_dir: PathBuf,
-    bundle_dir: Option<PathBuf>,
+    explicit_user_config_dir: bool,
+    bundle_dir: PathBuf,
+    host_assets_dir: PathBuf,
     engine: String,
+    engine_system_prompt: String,
+    engine_admits_web_search: bool,
+    session_id: Option<String>,
+    selection: Arc<Selection>,
+    skill_catalogs: Arc<SessionCatalogRegistry>,
+    skill_activations: Arc<ActivationRegistry>,
+    agent_manager: Arc<AgentManager>,
+    mcp_registry: Option<Arc<McpRegistry>>,
     provider_id: Option<String>,
     model_id: Option<String>,
     permission: PermissionRuntimeOptions,
@@ -133,58 +146,32 @@ pub struct RealHostBridge {
     effort_override: Option<Option<ReasoningTier>>,
     reasoning_mode: ReasoningMode,
     locale: Locale,
-    state: Arc<Mutex<BridgeRuntimeState>>,
-    event_tx: mpsc::Sender<HostEvent>,
-    event_rx: mpsc::Receiver<HostEvent>,
-    active_cancel: Arc<AtomicBool>,
-    initial_resume: Option<String>,
 }
 
-impl RealHostBridge {
-    /// Construct a `RealHostBridge` backed by `HostRuntime`.
-    pub fn new(options: RealHostBridgeOptions) -> Result<Self, String> {
-        let user_config_dir = match options.user_config_dir {
-            Some(dir) => dir,
-            None => PathBuf::from(user_directory().map_err(|code| code.to_owned())?),
-        };
-
-        let perm_cfg = permission_settings().ok();
-        let default_mode = perm_cfg
-            .as_ref()
-            .and_then(|p| parse_permission_mode_str(&p.mode))
-            .unwrap_or(PermissionMode::Momentum);
-        let permission = PermissionRuntimeOptions {
-            mode: if options.dangerously_skip_permissions {
-                PermissionMode::Yolo
-            } else {
-                default_mode
-            },
-            shell_exec_enabled: perm_cfg.as_ref().is_some_and(|p| p.shell_exec),
-            shell_interpreter: perm_cfg
-                .as_ref()
-                .map_or_else(|| "auto".to_owned(), |p| p.shell_interpreter.clone()),
-            dangerously_skip_permissions: options.dangerously_skip_permissions,
-        };
-
-        let host = HostRuntime::new(HostRuntimeOptions {
-            project_root: options.project_root.clone(),
-            user_config_dir: user_config_dir.clone(),
-            bundle_dir: options.bundle_dir.clone(),
-            engine: options.engine.clone(),
-            mcp_config_override: None,
-            mcp_session_id_for_persistence: options.resume_session_id.clone(),
-            max_concurrent_subagents: None,
-        })
-        .map_err(|err| err.message)?;
-
-        let (event_tx, event_rx) = mpsc::channel();
-        Ok(Self {
-            project_root: options.project_root,
-            user_config_dir,
-            bundle_dir: options.bundle_dir,
-            engine: options.engine,
-            provider_id: options.provider_override,
-            model_id: options.model_override,
+impl BridgeSharedHandles {
+    fn from_host(
+        host: &HostRuntime,
+        options: &RealHostBridgeOptions,
+        explicit_user_config_dir: bool,
+        permission: PermissionRuntimeOptions,
+    ) -> Self {
+        Self {
+            project_root: host.project_root().to_path_buf(),
+            user_config_dir: host.user_config_dir().to_path_buf(),
+            explicit_user_config_dir,
+            bundle_dir: host.bundle_dir().to_path_buf(),
+            host_assets_dir: host.host_assets_dir().to_path_buf(),
+            engine: host.engine().to_owned(),
+            engine_system_prompt: host.load_engine_system_prompt().unwrap_or_default(),
+            engine_admits_web_search: host.engine_admits_web_search().unwrap_or(false),
+            session_id: options.resume_session_id.clone(),
+            selection: Arc::clone(host.selection_arc()),
+            skill_catalogs: Arc::clone(host.skill_catalogs()),
+            skill_activations: Arc::clone(host.skill_activations()),
+            agent_manager: Arc::clone(host.agent_manager()),
+            mcp_registry: host.mcp_registry().cloned(),
+            provider_id: options.provider_override.clone(),
+            model_id: options.model_override.clone(),
             permission,
             permission_mode_override: options
                 .dangerously_skip_permissions
@@ -193,30 +180,41 @@ impl RealHostBridge {
             effort_override: None,
             reasoning_mode: ReasoningMode::Collapsed,
             locale: options.locale,
-            state: Arc::new(Mutex::new(BridgeRuntimeState {
-                host,
-                session_id: options.resume_session_id.clone(),
-            })),
-            event_tx,
-            event_rx,
-            active_cancel: Arc::new(AtomicBool::new(false)),
-            initial_resume: options.resume_session_id,
-        })
+        }
     }
 
-    pub fn current_session_id(&self) -> Option<String> {
-        self.state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .session_id
-            .clone()
+    fn with_rebound_host(&self, host: &HostRuntime, session_id: Option<String>) -> Self {
+        Self {
+            project_root: host.project_root().to_path_buf(),
+            user_config_dir: host.user_config_dir().to_path_buf(),
+            explicit_user_config_dir: self.explicit_user_config_dir,
+            bundle_dir: host.bundle_dir().to_path_buf(),
+            host_assets_dir: host.host_assets_dir().to_path_buf(),
+            engine: host.engine().to_owned(),
+            engine_system_prompt: host.load_engine_system_prompt().unwrap_or_default(),
+            engine_admits_web_search: host.engine_admits_web_search().unwrap_or(false),
+            session_id,
+            selection: Arc::clone(host.selection_arc()),
+            skill_catalogs: Arc::clone(host.skill_catalogs()),
+            skill_activations: Arc::clone(host.skill_activations()),
+            agent_manager: Arc::clone(host.agent_manager()),
+            mcp_registry: host.mcp_registry().cloned(),
+            provider_id: self.provider_id.clone(),
+            model_id: self.model_id.clone(),
+            permission: self.permission.clone(),
+            permission_mode_override: self.permission_mode_override,
+            web_search_override: self.web_search_override,
+            effort_override: self.effort_override,
+            reasoning_mode: self.reasoning_mode,
+            locale: self.locale,
+        }
     }
 
     fn load_registry(&self) -> Result<ProviderRegistry, vesicle_config::ConfigError> {
         let path = self.user_config_dir.join("providers.yaml");
-        if path.is_file() {
+        if self.explicit_user_config_dir || path.is_file() {
             let source = std::fs::read_to_string(&path)
-                .map_err(|_| vesicle_config::ConfigError::from("config.read_failed"))?;
+                .map_err(|_| vesicle_config::ConfigError::from("config.providers_missing"))?;
             return ProviderRegistry::parse(&source);
         }
         ProviderRegistry::load()
@@ -224,12 +222,15 @@ impl RealHostBridge {
 
     fn load_dotenv(&self) -> Result<Dotenv, vesicle_config::ConfigError> {
         let path = self.user_config_dir.join(".env");
-        if path.is_file() {
+        if self.explicit_user_config_dir || path.is_file() {
+            if !path.is_file() {
+                return Dotenv::parse("");
+            }
             let source = std::fs::read_to_string(&path)
                 .map_err(|_| vesicle_config::ConfigError::from("config.read_failed"))?;
             return Dotenv::parse(&source);
         }
-        Dotenv::parse("")
+        Dotenv::load()
     }
 
     fn resolve_adapter_config(&self) -> Result<(ProviderAdapterConfig, Option<f64>), String> {
@@ -268,31 +269,11 @@ impl RealHostBridge {
         Ok((config, window))
     }
 
-    fn build_turn_options(&self, prompt: &str) -> Result<HostTurnOptions, String> {
-        let (adapter_config, context_window) = self.resolve_adapter_config()?;
-        let dotenv = self.load_dotenv().ok();
-        let tavily_api_key = dotenv.as_ref().and_then(load_tavily_api_key_from_dotenv);
-        let session_id = self.current_session_id();
-
-        Ok(HostTurnOptions {
-            session_id,
-            prompt: prompt.to_owned(),
-            adapter_config,
-            permission: self.permission.clone(),
-            permission_mode_override: self.permission_mode_override,
-            context_window,
-            auto_compact_limits: None,
-            auto_compact_generation: None,
-            tavily_api_key,
-            tavily_base_url: None,
-            enable_quality_guard: true,
-            enable_auto_title: true,
-        })
-    }
-
+    /// Single canonical snapshot projection shared by main thread & turn workers.
     fn build_snapshot(
         &self,
-        migration_override: Option<PendingHostInteraction>,
+        pending_override: Option<PendingHostInteraction>,
+        snapshot_value_override: Option<Value>,
     ) -> HostSessionSnapshot {
         let registry = self.load_registry().ok();
         let dotenv = self.load_dotenv().ok();
@@ -308,11 +289,8 @@ impl RealHostBridge {
                         .copied()
                         .unwrap_or(false);
                     let web_search = self.web_search_override.unwrap_or_else(|| {
-                        sel.model
-                            .capabilities
-                            .get("builtinWebSearch")
-                            .copied()
-                            .unwrap_or(false)
+                        sel.model.web_search_default.unwrap_or(false)
+                            && self.engine_admits_web_search
                     });
                     let ctx_window = sel
                         .model
@@ -357,23 +335,19 @@ impl RealHostBridge {
             ));
         }
 
-        let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let session_id = guard.session_id.clone();
-        let engine = guard.host.engine().to_owned();
+        let session_id = self.session_id.clone();
+        let engine = self.engine.clone();
 
         let (transcript, session_records, title, session_usage, pending_from_session, frozen_side) =
             if let Some(ref sid) = session_id {
                 let raw_records = load_session_records(&self.project_root, sid).unwrap_or_default();
-                let snap_val =
+                let snap_val = snapshot_value_override.unwrap_or_else(|| {
                     load_session_snapshot(&self.project_root, sid, SnapshotOptions::default())
-                        .unwrap_or(Value::Null);
-                let active_recs = snap_val["records"]
-                    .as_array()
-                    .map(Vec::as_slice)
-                    .unwrap_or(&[]);
-                let items = project_transcript_items(active_recs, &engine);
+                        .unwrap_or(Value::Null)
+                });
+                let items = project_transcript_items_from_snapshot(&snap_val, &engine);
                 let title = project_title_from_records(&raw_records);
-                let usage = project_session_usage(active_recs);
+                let usage = project_session_usage_from_snapshot(&snap_val);
                 let pending = project_pending_interaction(&snap_val);
                 let frozen = project_frozen_side_context(
                     &FrozenSideContextInput {
@@ -383,11 +357,15 @@ impl RealHostBridge {
                         model_id: &model_id,
                         reasoning_tier: self.effort_override.flatten(),
                         vision_enabled,
-                        engine_system_prompt: "",
+                        engine_system_prompt: &self.engine_system_prompt,
                     },
                     &snap_val,
                 );
-                (items, raw_records, title, usage, pending, Some(frozen))
+                let branch_records = snap_val["records"]
+                    .as_array()
+                    .cloned()
+                    .unwrap_or(raw_records);
+                (items, branch_records, title, usage, pending, Some(frozen))
             } else {
                 (Vec::new(), Vec::new(), None, None, None, None)
             };
@@ -395,9 +373,7 @@ impl RealHostBridge {
         let active_skills: Vec<String> = session_id
             .as_deref()
             .map(|sid| {
-                guard
-                    .host
-                    .skill_activations()
+                self.skill_activations
                     .list(sid)
                     .into_iter()
                     .map(|a| a.name)
@@ -407,21 +383,43 @@ impl RealHostBridge {
 
         let agents_meta = session_id
             .as_deref()
-            .and_then(|sid| guard.host.agent_manager().store().list_by_parent(sid).ok())
+            .and_then(|sid| self.agent_manager.store().list_by_parent(sid).ok())
             .unwrap_or_default();
         let agents = project_agent_cards(&agents_meta);
+
+        let mcp = match self.mcp_registry.as_deref() {
+            Some(reg) => {
+                let statuses = reg.statuses();
+                SidebarMcpState {
+                    loading: false,
+                    configured: !statuses.is_empty(),
+                    enabled: statuses.iter().any(|s| s.enabled),
+                    servers: statuses
+                        .iter()
+                        .map(|s| SidebarMcpServer {
+                            id: s.id.clone(),
+                            enabled: s.enabled,
+                            connected: s.connected,
+                            tool_count: s.tool_count,
+                            era: s.era.map(|e| format!("{e:?}").to_lowercase()),
+                        })
+                        .collect(),
+                }
+            }
+            None => SidebarMcpState::default(),
+        };
 
         let prefs = project_preferences_at(&self.project_root).unwrap_or_default();
         let theme_project_preference = prefs.theme.as_deref().and_then(ThemePreference::parse);
 
-        let quality_mode = load_experimental_quality_settings(&self.user_config_dir)
+        let quality_path = quality_settings_path(&self.user_config_dir);
+        let quality_mode = load_experimental_quality_settings(&quality_path)
             .map(|q| q.mode.as_str().to_owned())
             .unwrap_or_else(|_| "off".to_owned());
 
         let effective_perm_mode = self
             .permission_mode_override
             .unwrap_or(self.permission.mode);
-
         let session_path = session_id
             .as_deref()
             .map(|sid| format!(".vesicle/sessions/{sid}.jsonl"))
@@ -450,17 +448,135 @@ impl RealHostBridge {
             active_skills,
             agents,
             processes: Vec::new(),
-            mcp: Default::default(),
+            mcp,
             session_usage,
             context_window_tokens: ctx_window,
             provider_registry: registry.map(Arc::new),
-            pending_interaction: migration_override.or(pending_from_session),
+            pending_interaction: pending_override.or(pending_from_session),
             frozen_side_context: frozen_side,
             startup_notices,
         }
     }
+}
 
-    fn spawn_turn_worker<F>(&mut self, work: F)
+/// Production `TuiHostBridge` backed by the REAL `HostRuntime` and all Rust
+/// domain crates. Runs provider turns and `/btw` side questions asynchronously
+/// on worker threads without blocking `IMMEDIATE` host commands.
+pub struct RealHostBridge {
+    turn_host: Arc<Mutex<HostRuntime>>,
+    shared: Arc<RwLock<BridgeSharedHandles>>,
+    event_tx: mpsc::Sender<HostEvent>,
+    event_rx: mpsc::Receiver<HostEvent>,
+    active_cancel: Arc<Mutex<Option<CancelToken>>>,
+    initial_resume: Option<String>,
+    pending_parent_uuid: Option<Option<String>>,
+    ingested_attachments: HashMap<String, Value>,
+    bundle_dir_override: Option<PathBuf>,
+}
+
+impl RealHostBridge {
+    /// Construct a `RealHostBridge` backed by `HostRuntime`.
+    pub fn new(options: RealHostBridgeOptions) -> Result<Self, String> {
+        let explicit_user_config_dir = options.user_config_dir.is_some();
+        let user_config_dir = match options.user_config_dir.clone() {
+            Some(dir) => dir,
+            None => PathBuf::from(user_directory().map_err(|code| code.to_owned())?),
+        };
+
+        let perm_cfg = if explicit_user_config_dir {
+            permission_settings_at(&user_config_dir).ok()
+        } else {
+            permission_settings().ok()
+        };
+        let default_mode = perm_cfg
+            .as_ref()
+            .and_then(|p| parse_permission_mode_str(&p.mode))
+            .unwrap_or(PermissionMode::Momentum);
+        let permission = PermissionRuntimeOptions {
+            mode: if options.dangerously_skip_permissions {
+                PermissionMode::Yolo
+            } else {
+                default_mode
+            },
+            shell_exec_enabled: perm_cfg.as_ref().is_some_and(|p| p.shell_exec),
+            shell_interpreter: perm_cfg
+                .as_ref()
+                .map_or_else(|| "auto".to_owned(), |p| p.shell_interpreter.clone()),
+            dangerously_skip_permissions: options.dangerously_skip_permissions,
+        };
+
+        let host = HostRuntime::new(HostRuntimeOptions {
+            project_root: options.project_root.clone(),
+            user_config_dir: user_config_dir.clone(),
+            bundle_dir: options.bundle_dir.clone(),
+            engine: options.engine.clone(),
+            mcp_config_override: None,
+            mcp_session_id_for_persistence: options.resume_session_id.clone(),
+            max_concurrent_subagents: None,
+        })
+        .map_err(|err| err.message)?;
+
+        let shared =
+            BridgeSharedHandles::from_host(&host, &options, explicit_user_config_dir, permission);
+
+        let (event_tx, event_rx) = mpsc::channel();
+        Ok(Self {
+            turn_host: Arc::new(Mutex::new(host)),
+            shared: Arc::new(RwLock::new(shared)),
+            event_tx,
+            event_rx,
+            active_cancel: Arc::new(Mutex::new(None)),
+            initial_resume: options.resume_session_id,
+            pending_parent_uuid: None,
+            ingested_attachments: HashMap::new(),
+            bundle_dir_override: options.bundle_dir,
+        })
+    }
+
+    pub fn current_session_id(&self) -> Option<String> {
+        self.shared
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .session_id
+            .clone()
+    }
+
+    fn build_turn_options(
+        &self,
+        prompt: &str,
+        cancel: CancelToken,
+    ) -> Result<HostTurnOptions, String> {
+        let snapshot = self
+            .shared
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let (mut adapter_config, context_window) = snapshot.resolve_adapter_config()?;
+        adapter_config.cancel = cancel;
+        let dotenv = snapshot.load_dotenv().ok();
+        let tavily_api_key = dotenv.as_ref().and_then(load_tavily_api_key_from_dotenv);
+
+        Ok(HostTurnOptions {
+            session_id: snapshot.session_id,
+            prompt: prompt.to_owned(),
+            adapter_config,
+            permission: snapshot.permission,
+            permission_mode_override: snapshot.permission_mode_override,
+            context_window,
+            auto_compact_limits: None,
+            auto_compact_generation: None,
+            tavily_api_key,
+            tavily_base_url: None,
+            enable_quality_guard: true,
+            enable_auto_title: true,
+        })
+    }
+
+    fn set_active_cancel(&self, token: CancelToken) {
+        *self.active_cancel.lock().unwrap_or_else(|e| e.into_inner()) = Some(token);
+    }
+
+    fn spawn_turn_worker<F>(&mut self, cancel: CancelToken, work: F)
     where
         F: FnOnce(
                 &mut HostRuntime,
@@ -469,64 +585,32 @@ impl RealHostBridge {
             + Send
             + 'static,
     {
-        self.active_cancel.store(false, Ordering::Release);
-        let state = Arc::clone(&self.state);
+        self.set_active_cancel(cancel.clone());
+        let turn_host = Arc::clone(&self.turn_host);
+        let shared = Arc::clone(&self.shared);
+        let active_cancel = Arc::clone(&self.active_cancel);
         let tx = self.event_tx.clone();
-        let snapshot_builder = SnapshotParams {
-            project_root: self.project_root.clone(),
-            user_config_dir: self.user_config_dir.clone(),
-            provider_id: self.provider_id.clone(),
-            model_id: self.model_id.clone(),
-            permission: self.permission.clone(),
-            permission_mode_override: self.permission_mode_override,
-            web_search_override: self.web_search_override,
-            effort_override: self.effort_override,
-            reasoning_mode: self.reasoning_mode,
-            locale: self.locale,
-        };
 
         thread::spawn(move || {
-            let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut host = turn_host.lock().unwrap_or_else(|e| e.into_inner());
             let tx_live = tx.clone();
             let mut forward = |ev: &AgentLoopEvent| {
                 if let Some(mapped) = map_agent_loop_event(ev) {
                     let _ = tx_live.send(mapped);
                 }
             };
-            let outcome = work(&mut guard.host, &mut forward);
+            let outcome = work(&mut host, &mut forward);
+            drop(host);
+            *active_cancel.lock().unwrap_or_else(|e| e.into_inner()) = None;
+
             match outcome {
                 Ok(out) => {
-                    guard.session_id = Some(out.session_id.clone());
-                    let pending = match &out.result {
-                        RunPromptResult::NeedsPermission { request, .. } => {
-                            Some(PendingHostInteraction::Permission(request.clone()))
-                        }
-                        RunPromptResult::NeedsUser {
-                            gate, tool_call_id, ..
-                        } => Some(PendingHostInteraction::Gate {
-                            gate: gate.clone(),
-                            tool_call_id: tool_call_id.clone(),
-                        }),
-                        RunPromptResult::NeedsUserQuestion {
-                            question,
-                            tool_call_id,
-                            ..
-                        } => Some(PendingHostInteraction::Question {
-                            question: question.clone(),
-                            tool_call_id: tool_call_id.clone(),
-                        }),
-                        RunPromptResult::NeedsEngineSwitch {
-                            request,
-                            tool_call_id,
-                            ..
-                        } => Some(PendingHostInteraction::EngineSwitch {
-                            request: request.clone(),
-                            tool_call_id: tool_call_id.clone(),
-                        }),
-                        RunPromptResult::Complete { .. } => None,
+                    let pending = pending_from_run_result(&out.result);
+                    let snap = {
+                        let mut sh = shared.write().unwrap_or_else(|e| e.into_inner());
+                        sh.session_id = Some(out.session_id.clone());
+                        sh.build_snapshot(pending.clone(), None)
                     };
-                    let snap = snapshot_builder.build(&guard, pending.clone());
-                    drop(guard);
                     if let Some(interaction) = pending {
                         let _ = tx.send(HostEvent::PendingInteraction {
                             snapshot: Box::new(snap),
@@ -540,13 +624,30 @@ impl RealHostBridge {
                     }
                 }
                 Err(err) => {
-                    let cancelled = err.code.contains("cancel");
-                    let snap = snapshot_builder.build(&guard, None);
-                    drop(guard);
+                    let cancelled = cancel.is_cancelled() || err.code.contains("cancel");
+                    let snap = {
+                        let sh = shared.read().unwrap_or_else(|e| e.into_inner());
+                        let rebuild_ok = sh.session_id.as_deref().is_some_and(|sid| {
+                            load_session_snapshot(
+                                &sh.project_root,
+                                sid,
+                                SnapshotOptions {
+                                    head: SnapshotHead::Latest,
+                                    synthesize_dangling_tool_results: true,
+                                },
+                            )
+                            .is_ok()
+                        });
+                        if rebuild_ok || !cancelled {
+                            Some(Box::new(sh.build_snapshot(None, None)))
+                        } else {
+                            None
+                        }
+                    };
                     let _ = tx.send(HostEvent::TurnFailed {
                         message: err.message,
                         cancelled,
-                        snapshot: Some(Box::new(snap)),
+                        snapshot: snap,
                     });
                 }
             }
@@ -558,218 +659,66 @@ impl RealHostBridge {
         next_engine: &str,
         session_id: Option<String>,
     ) -> Result<(), String> {
+        let prev = self
+            .shared
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
         let new_host = HostRuntime::new(HostRuntimeOptions {
-            project_root: self.project_root.clone(),
-            user_config_dir: self.user_config_dir.clone(),
-            bundle_dir: self.bundle_dir.clone(),
+            project_root: prev.project_root.clone(),
+            user_config_dir: prev.user_config_dir.clone(),
+            bundle_dir: self.bundle_dir_override.clone(),
             engine: next_engine.to_owned(),
             mcp_config_override: None,
             mcp_session_id_for_persistence: session_id.clone(),
             max_concurrent_subagents: None,
         })
         .map_err(|e| e.message)?;
-        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        guard.host.close();
-        guard.host = new_host;
-        guard.session_id = session_id;
-        self.engine = next_engine.to_owned();
+
+        let updated = prev.with_rebound_host(&new_host, session_id);
+
+        {
+            let mut host = self.turn_host.lock().unwrap_or_else(|e| e.into_inner());
+            host.close();
+            *host = new_host;
+        }
+        *self.shared.write().unwrap_or_else(|e| e.into_inner()) = updated;
         Ok(())
     }
-}
 
-struct SnapshotParams {
-    project_root: PathBuf,
-    user_config_dir: PathBuf,
-    provider_id: Option<String>,
-    model_id: Option<String>,
-    permission: PermissionRuntimeOptions,
-    permission_mode_override: Option<PermissionMode>,
-    web_search_override: Option<bool>,
-    effort_override: Option<Option<ReasoningTier>>,
-    reasoning_mode: ReasoningMode,
-    locale: Locale,
-}
-
-impl SnapshotParams {
-    fn build(
-        &self,
-        guard: &BridgeRuntimeState,
-        pending_override: Option<PendingHostInteraction>,
-    ) -> HostSessionSnapshot {
-        let registry = {
-            let p = self.user_config_dir.join("providers.yaml");
-            if p.is_file() {
-                std::fs::read_to_string(&p)
-                    .ok()
-                    .and_then(|s| ProviderRegistry::parse(&s).ok())
-            } else {
-                ProviderRegistry::load().ok()
-            }
+    fn append_host_preference_record(&self, content: &str, metadata: Value) {
+        let sh = self.shared.read().unwrap_or_else(|e| e.into_inner());
+        let Some(sid) = sh.session_id.as_deref() else {
+            return;
         };
-        let dotenv = {
-            let p = self.user_config_dir.join(".env");
-            if p.is_file() {
-                std::fs::read_to_string(&p)
-                    .ok()
-                    .and_then(|s| Dotenv::parse(&s).ok())
-            } else {
-                Dotenv::parse("").ok()
-            }
-        };
-        let selected_info = registry.as_ref().and_then(|reg| {
-            reg.select(self.provider_id.as_deref(), self.model_id.as_deref())
-                .ok()
-                .map(|sel| {
-                    let has_key = dotenv.as_ref().and_then(|d| sel.credential(d)).is_some();
-                    let vision = sel
-                        .model
-                        .capabilities
-                        .get("vision")
-                        .copied()
-                        .unwrap_or(false);
-                    let web_search = self.web_search_override.unwrap_or_else(|| {
-                        sel.model
-                            .capabilities
-                            .get("builtinWebSearch")
-                            .copied()
-                            .unwrap_or(false)
-                    });
-                    let ctx_window = sel
-                        .model
-                        .limits
-                        .as_ref()
-                        .and_then(|l| l.context_window)
-                        .map(|w| w.max(0.0) as u64)
-                        .unwrap_or(0);
-                    (
-                        sel.profile.id.clone(),
-                        sel.model.id.clone(),
-                        has_key,
-                        vision,
-                        web_search,
-                        ctx_window,
-                    )
-                })
-        });
-
-        let (provider_id, model_id, has_api_key, vision_enabled, web_search_enabled, ctx_window) =
-            selected_info.unwrap_or_else(|| {
-                (
-                    self.provider_id
-                        .clone()
-                        .unwrap_or_else(|| "default".to_owned()),
-                    self.model_id
-                        .clone()
-                        .unwrap_or_else(|| "unconfigured".to_owned()),
-                    false,
-                    false,
-                    false,
-                    0,
-                )
-            });
-
-        let session_id = guard.session_id.clone();
-        let engine = guard.host.engine().to_owned();
-        let (transcript, session_records, title, session_usage, pending_from_session, frozen_side) =
-            if let Some(ref sid) = session_id {
-                let raw_records = load_session_records(&self.project_root, sid).unwrap_or_default();
-                let snap_val =
-                    load_session_snapshot(&self.project_root, sid, SnapshotOptions::default())
-                        .unwrap_or(Value::Null);
-                let active_recs = snap_val["records"]
-                    .as_array()
-                    .map(Vec::as_slice)
-                    .unwrap_or(&[]);
-                let items = project_transcript_items(active_recs, &engine);
-                let title = project_title_from_records(&raw_records);
-                let usage = project_session_usage(active_recs);
-                let pending = project_pending_interaction(&snap_val);
-                let frozen = project_frozen_side_context(
-                    &FrozenSideContextInput {
-                        session_id: sid,
-                        engine: &engine,
-                        provider_id: &provider_id,
-                        model_id: &model_id,
-                        reasoning_tier: self.effort_override.flatten(),
-                        vision_enabled,
-                        engine_system_prompt: "",
-                    },
-                    &snap_val,
-                );
-                (items, raw_records, title, usage, pending, Some(frozen))
-            } else {
-                (Vec::new(), Vec::new(), None, None, None, None)
-            };
-
-        let active_skills: Vec<String> = session_id
-            .as_deref()
-            .map(|sid| {
-                guard
-                    .host
-                    .skill_activations()
-                    .list(sid)
-                    .into_iter()
-                    .map(|a| a.name)
-                    .collect()
-            })
-            .unwrap_or_default();
-        let agents_meta = session_id
-            .as_deref()
-            .and_then(|sid| guard.host.agent_manager().store().list_by_parent(sid).ok())
-            .unwrap_or_default();
-        let prefs = project_preferences_at(&self.project_root).unwrap_or_default();
-        let theme_project_preference = prefs.theme.as_deref().and_then(ThemePreference::parse);
-        let quality_mode = load_experimental_quality_settings(&self.user_config_dir)
-            .map(|q| q.mode.as_str().to_owned())
-            .unwrap_or_else(|_| "off".to_owned());
-        let effective_perm_mode = self
-            .permission_mode_override
-            .unwrap_or(self.permission.mode);
-        let session_path = session_id
-            .as_deref()
-            .map(|sid| format!(".vesicle/sessions/{sid}.jsonl"))
-            .unwrap_or_else(|| "(new session)".to_owned());
-
-        let mut startup_notices = Vec::new();
-        if registry.is_none() {
-            startup_notices.push(t_for(
-                self.locale,
-                MessageKey::TuiNoProvidersConfigured,
-                &[],
-            ));
+        if let Ok(store) = SessionStore::open(&sh.project_root, sid) {
+            let _ = store.append(json!({
+                "role": "system",
+                "content": content,
+                "metadata": metadata,
+            }));
         }
+    }
 
-        HostSessionSnapshot {
-            project_root: self.project_root.clone(),
-            session_id,
-            session_path,
-            engine,
-            provider_id,
-            model_id,
-            has_api_key,
-            vision_enabled,
-            web_search_enabled,
-            effort_tier: self.effort_override.flatten(),
-            reasoning_mode: self.reasoning_mode,
-            permission_mode: effective_perm_mode,
-            dangerously_skip_permissions: self.permission.dangerously_skip_permissions,
-            quality_mode,
-            theme_project_preference,
-            title,
-            transcript,
-            session_records,
-            artifacts: project_sidebar_artifacts(&self.project_root),
-            active_skills,
-            agents: project_agent_cards(&agents_meta),
-            processes: Vec::new(),
-            mcp: Default::default(),
-            session_usage,
-            context_window_tokens: ctx_window,
-            provider_registry: registry.map(Arc::new),
-            pending_interaction: pending_override.or(pending_from_session),
-            frozen_side_context: frozen_side,
-            startup_notices,
+    fn clear_web_search_for_current_session(&self) {
+        if let Some(sid) = self.current_session_id() {
+            clear_session_web_search_override(&sid);
         }
+        self.shared
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .web_search_override = None;
+    }
+
+    fn resolve_attachment_records(&self, attachments: &[ComposerAttachment]) -> Option<Vec<Value>> {
+        if attachments.is_empty() {
+            return None;
+        }
+        let records: Vec<Value> = attachments
+            .iter()
+            .filter_map(|att| self.ingested_attachments.get(&att.id).cloned())
+            .collect();
+        (!records.is_empty()).then_some(records)
     }
 }
 
@@ -778,7 +727,8 @@ impl TuiHostBridge for RealHostBridge {
         if let Some(resume_id) = self.initial_resume.take() {
             return self.resume_session(&resume_id);
         }
-        Ok(self.build_snapshot(None))
+        let sh = self.shared.read().unwrap_or_else(|e| e.into_inner());
+        Ok(sh.build_snapshot(None, None))
     }
 
     fn poll_events(&mut self) -> Vec<HostEvent> {
@@ -792,17 +742,27 @@ impl TuiHostBridge for RealHostBridge {
     fn start_turn(
         &mut self,
         prompt: &str,
-        _attachments: &[ComposerAttachment],
+        attachments: &[ComposerAttachment],
     ) -> Result<(), String> {
-        let options = self.build_turn_options(prompt)?;
-        self.spawn_turn_worker(move |host, observer| {
-            host.run_turn_with_observer(options, Some(observer))
+        let cancel = CancelToken::new();
+        let options = self.build_turn_options(prompt, cancel.clone())?;
+        let parent_uuid = self.pending_parent_uuid.take();
+        let images = self.resolve_attachment_records(attachments);
+        self.spawn_turn_worker(cancel, move |host, observer| {
+            host.run_turn_with_prompt_options(options, parent_uuid, images, Some(observer))
         });
         Ok(())
     }
 
     fn cancel_active_turn(&mut self) {
-        self.active_cancel.store(true, Ordering::Release);
+        if let Some(token) = self
+            .active_cancel
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+        {
+            token.cancel();
+        }
     }
 
     fn resolve_permission(
@@ -814,10 +774,11 @@ impl TuiHostBridge for RealHostBridge {
         let session_id = self
             .current_session_id()
             .ok_or_else(|| "No active session to resolve permission.".to_owned())?;
-        let options = self.build_turn_options("")?;
+        let cancel = CancelToken::new();
+        let options = self.build_turn_options("", cancel.clone())?;
         let req_id = request_id.to_owned();
         let hash = plan_hash.map(str::to_owned);
-        self.spawn_turn_worker(move |host, observer| {
+        self.spawn_turn_worker(cancel, move |host, observer| {
             host.resolve_permission_with_observer(
                 &session_id,
                 &req_id,
@@ -838,9 +799,10 @@ impl TuiHostBridge for RealHostBridge {
         let session_id = self
             .current_session_id()
             .ok_or_else(|| "No active session to resolve gate.".to_owned())?;
-        let options = self.build_turn_options("")?;
+        let cancel = CancelToken::new();
+        let options = self.build_turn_options("", cancel.clone())?;
         let call_id = tool_call_id.to_owned();
-        self.spawn_turn_worker(move |host, observer| {
+        self.spawn_turn_worker(cancel, move |host, observer| {
             host.resolve_gate_with_observer(
                 &session_id,
                 &call_id,
@@ -860,9 +822,10 @@ impl TuiHostBridge for RealHostBridge {
         let session_id = self
             .current_session_id()
             .ok_or_else(|| "No active session to resolve question.".to_owned())?;
-        let options = self.build_turn_options("")?;
+        let cancel = CancelToken::new();
+        let options = self.build_turn_options("", cancel.clone())?;
         let call_id = tool_call_id.to_owned();
-        self.spawn_turn_worker(move |host, observer| {
+        self.spawn_turn_worker(cancel, move |host, observer| {
             host.resolve_user_question_with_observer(
                 &session_id,
                 &call_id,
@@ -883,36 +846,110 @@ impl TuiHostBridge for RealHostBridge {
         let session_id = self
             .current_session_id()
             .ok_or_else(|| "No active session to resolve engine switch.".to_owned())?;
-        let options = self.build_turn_options("")?;
-        let res = {
-            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            guard
-                .host
-                .resolve_engine_switch(&session_id, tool_call_id, resolution, options)
-                .map_err(|e| e.message)?
-        };
-        match res.0 {
-            ResolveEngineSwitchResult::EngineSwitched { transition, .. } => {
-                self.rebind_engine(&transition.to_engine, None)?;
-                let snap = self.build_snapshot(None);
-                let notice = t_for(
-                    self.locale,
-                    MessageKey::TuiEngineSwitched,
-                    &[("engine", transition.to_engine.into())],
-                );
-                let _ = self.event_tx.send(HostEvent::TurnCompleted {
-                    snapshot: Box::new(snap),
-                    notice: Some(notice),
-                });
+        let cancel = CancelToken::new();
+        let options = self.build_turn_options("", cancel.clone())?;
+        self.set_active_cancel(cancel.clone());
+
+        let turn_host = Arc::clone(&self.turn_host);
+        let shared = Arc::clone(&self.shared);
+        let active_cancel = Arc::clone(&self.active_cancel);
+        let bundle_override = self.bundle_dir_override.clone();
+        let tx = self.event_tx.clone();
+        let call_id = tool_call_id.to_owned();
+
+        thread::spawn(move || {
+            let mut host = turn_host.lock().unwrap_or_else(|e| e.into_inner());
+            let tx_live = tx.clone();
+            let mut forward = |ev: &AgentLoopEvent| {
+                if let Some(mapped) = map_agent_loop_event(ev) {
+                    let _ = tx_live.send(mapped);
+                }
+            };
+            let res = host.resolve_engine_switch_with_observer(
+                &session_id,
+                &call_id,
+                resolution,
+                options,
+                Some(&mut forward),
+            );
+            match res {
+                Ok((ResolveEngineSwitchResult::EngineSwitched { transition, .. }, _)) => {
+                    let prev = shared.read().unwrap_or_else(|e| e.into_inner()).clone();
+                    match HostRuntime::new(HostRuntimeOptions {
+                        project_root: prev.project_root.clone(),
+                        user_config_dir: prev.user_config_dir.clone(),
+                        bundle_dir: bundle_override,
+                        engine: transition.to_engine.clone(),
+                        mcp_config_override: None,
+                        mcp_session_id_for_persistence: Some(session_id.clone()),
+                        max_concurrent_subagents: None,
+                    }) {
+                        Ok(new_host) => {
+                            let updated =
+                                prev.with_rebound_host(&new_host, Some(session_id.clone()));
+                            host.close();
+                            *host = new_host;
+                            drop(host);
+                            let notice = t_for(
+                                updated.locale,
+                                MessageKey::TuiEngineSwitched,
+                                &[("engine", transition.to_engine.into())],
+                            );
+                            let snap = updated.build_snapshot(None, None);
+                            *shared.write().unwrap_or_else(|e| e.into_inner()) = updated;
+                            *active_cancel.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                            let _ = tx.send(HostEvent::TurnCompleted {
+                                snapshot: Box::new(snap),
+                                notice: Some(notice),
+                            });
+                        }
+                        Err(err) => {
+                            drop(host);
+                            *active_cancel.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                            let _ = tx.send(HostEvent::TurnFailed {
+                                message: err.message,
+                                cancelled: false,
+                                snapshot: None,
+                            });
+                        }
+                    }
+                }
+                Ok((ResolveEngineSwitchResult::Continued { result }, _)) => {
+                    drop(host);
+                    *active_cancel.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                    let pending = pending_from_run_result(&result);
+                    let snap = shared
+                        .read()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .build_snapshot(pending.clone(), None);
+                    if let Some(interaction) = pending {
+                        let _ = tx.send(HostEvent::PendingInteraction {
+                            snapshot: Box::new(snap),
+                            interaction,
+                        });
+                    } else {
+                        let _ = tx.send(HostEvent::TurnCompleted {
+                            snapshot: Box::new(snap),
+                            notice: None,
+                        });
+                    }
+                }
+                Err(err) => {
+                    drop(host);
+                    *active_cancel.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                    let cancelled = cancel.is_cancelled() || err.code.contains("cancel");
+                    let snap = shared
+                        .read()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .build_snapshot(None, None);
+                    let _ = tx.send(HostEvent::TurnFailed {
+                        message: err.message,
+                        cancelled,
+                        snapshot: Some(Box::new(snap)),
+                    });
+                }
             }
-            ResolveEngineSwitchResult::Continued { .. } => {
-                let snap = self.build_snapshot(None);
-                let _ = self.event_tx.send(HostEvent::TurnCompleted {
-                    snapshot: Box::new(snap),
-                    notice: None,
-                });
-            }
-        }
+        });
         Ok(())
     }
 
@@ -928,20 +965,37 @@ impl TuiHostBridge for RealHostBridge {
             QualityDecisionResolution::Stop => QualityDecisionAction::Stop,
             QualityDecisionResolution::Retry => QualityDecisionAction::Retry,
         };
-        let _settlement = {
-            let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            guard
-                .host
-                .settle_quality_decision(&session_id, action, None)
-                .map_err(|e| e.message)?
-        };
-        let snap = self.build_snapshot(None);
+        {
+            let host = self.turn_host.lock().unwrap_or_else(|e| e.into_inner());
+            host.settle_quality_decision(&session_id, action, None)
+                .map_err(|e| e.message)?;
+        }
+        let snap = self
+            .shared
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .build_snapshot(None, None);
         Ok((snap, format!("Quality decision settled ({action:?}).")))
     }
 
     fn confirm_migration(&mut self, session_id: &str) -> Result<HostSessionSnapshot, String> {
+        let (project_root, user_config_dir, bundle_dir) = {
+            let sh = self.shared.read().unwrap_or_else(|e| e.into_inner());
+            (
+                sh.project_root.clone(),
+                sh.user_config_dir.clone(),
+                sh.bundle_dir.clone(),
+            )
+        };
         let flags = [std::ffi::OsString::from("--confirm")];
-        crate::migration::commit(&self.project_root, session_id, &flags).map_err(|e| e.message)?;
+        crate::migration::commit_at(
+            &project_root,
+            session_id,
+            &user_config_dir,
+            &bundle_dir,
+            &flags,
+        )
+        .map_err(|e| e.message)?;
         self.resume_session(session_id)
     }
 
@@ -950,27 +1004,132 @@ impl TuiHostBridge for RealHostBridge {
         provider_id: &str,
         model_id: &str,
     ) -> Result<HostSessionSnapshot, String> {
-        let registry = self
-            .load_registry()
-            .map_err(|e| format!("Registry error: {}", e.code))?;
-        let selected = registry
-            .select(Some(provider_id), Some(model_id))
-            .map_err(|e| format!("Invalid provider/model ({})", e.code))?;
-        self.provider_id = Some(selected.profile.id.clone());
-        self.model_id = Some(selected.model.id.clone());
-        Ok(self.build_snapshot(None))
+        let (selected_provider, selected_model) = {
+            let sh = self.shared.read().unwrap_or_else(|e| e.into_inner());
+            let registry = sh
+                .load_registry()
+                .map_err(|e| format!("Registry error: {}", e.code))?;
+            let selected = registry
+                .select(Some(provider_id), Some(model_id))
+                .map_err(|e| format!("Invalid provider/model ({})", e.code))?;
+            (selected.profile.id.clone(), selected.model.id.clone())
+        };
+        self.clear_web_search_for_current_session();
+        {
+            let mut sh = self.shared.write().unwrap_or_else(|e| e.into_inner());
+            sh.provider_id = Some(selected_provider.clone());
+            sh.model_id = Some(selected_model.clone());
+        }
+        self.append_host_preference_record(
+            &format!("Switched model to {selected_provider}/{selected_model}."),
+            json!({
+                "kind": "host-preference",
+                "providerId": selected_provider,
+                "model": selected_model,
+            }),
+        );
+        let sh = self.shared.read().unwrap_or_else(|e| e.into_inner());
+        Ok(sh.build_snapshot(None, None))
     }
 
     fn switch_engine(
         &mut self,
         engine: &str,
-        _summary: bool,
-        _summary_instructions: Option<&str>,
+        summary: bool,
+        summary_instructions: Option<&str>,
     ) -> Result<(HostSessionSnapshot, String), String> {
-        self.rebind_engine(engine, None)?;
-        let snap = self.build_snapshot(None);
+        let prev = self
+            .shared
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let existing_sid = prev.session_id.clone();
+
+        if let Some(ref sid) = existing_sid {
+            let handoff_text = if summary {
+                let (mut cfg, _) = prev.resolve_adapter_config()?;
+                cfg.streaming = false;
+                cfg.default_web_search = false;
+                cfg.default_reasoning_tier = None;
+                let adapter =
+                    create_core_provider_adapter(cfg.clone()).map_err(|e| e.to_string())?;
+                let model_ref = ModelRef {
+                    provider: cfg.provider_id,
+                    model: cfg.model,
+                };
+                let prompt = format!(
+                    "Summarize the session state for handing off from {} to {}. {}",
+                    prev.engine,
+                    engine,
+                    summary_instructions.unwrap_or("")
+                );
+                let msgs = vec![VesicleMessage {
+                    role: MessageRole::User,
+                    content: prompt,
+                    kind: None,
+                    reasoning_content: None,
+                    thinking_blocks: None,
+                    tool_call_id: None,
+                    tool_ok: None,
+                    tool_calls: Vec::new(),
+                    provider_state: None,
+                    web_search: None,
+                    images: None,
+                }];
+                let system = vec!["Provide a concise handoff summary.".to_owned()];
+                let req = ProviderRequest {
+                    id: "engine-handoff-summary",
+                    model: &model_ref,
+                    system: &system,
+                    messages: &msgs,
+                    tools: &[],
+                    generation: None,
+                    reasoning_tier: None,
+                    web_search: false,
+                    project_root: Some(&prev.project_root),
+                    cancel: None,
+                    on_retry: None,
+                };
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .map_err(|e| e.to_string())?;
+                rt.block_on(adapter.complete_async(&req))
+                    .map(|r| r.content)
+                    .map_err(|e| e.to_string())?
+            } else {
+                format!("Switched engine from {} to {}.", prev.engine, engine)
+            };
+
+            if let Ok(store) = SessionStore::open(&prev.project_root, sid) {
+                let _ = store.append(json!({
+                    "role": "system",
+                    "content": format!("Engine switched to {engine}."),
+                    "metadata": {
+                        "kind": "engine-switch",
+                        "engine": engine,
+                        "fromEngine": prev.engine,
+                        "targetEngine": engine,
+                        "handoffSummary": handoff_text,
+                    }
+                }));
+                let _ = store.append(json!({
+                    "role": "user",
+                    "content": format!("[Engine Handoff -> {engine}]\n{handoff_text}"),
+                    "metadata": {
+                        "kind": "engine-handoff",
+                        "engine": engine,
+                    }
+                }));
+            }
+        }
+
+        // Preserve existing session_id across engine switch!
+        self.rebind_engine(engine, existing_sid)?;
+        let sh = self.shared.read().unwrap_or_else(|e| e.into_inner());
+        let snap = sh.build_snapshot(None, None);
         let notice = t_for(
-            self.locale,
+            sh.locale,
             MessageKey::TuiEngineSwitched,
             &[("engine", engine.into())],
         );
@@ -985,9 +1144,20 @@ impl TuiHostBridge for RealHostBridge {
         if mode == PermissionMode::Yolo && !confirmed_yolo {
             return Err("YOLO requires explicit two-stage confirmation.".to_owned());
         }
-        self.permission.mode = mode;
-        self.permission_mode_override = Some(mode);
-        Ok(self.build_snapshot(None))
+        {
+            let mut sh = self.shared.write().unwrap_or_else(|e| e.into_inner());
+            sh.permission.mode = mode;
+            sh.permission_mode_override = Some(mode);
+        }
+        self.append_host_preference_record(
+            &format!("Permission mode set to {}.", permission_mode_str(mode)),
+            json!({
+                "kind": "host-preference",
+                "permissionMode": permission_mode_str(mode),
+            }),
+        );
+        let sh = self.shared.read().unwrap_or_else(|e| e.into_inner());
+        Ok(sh.build_snapshot(None, None))
     }
 
     fn set_theme(
@@ -996,13 +1166,19 @@ impl TuiHostBridge for RealHostBridge {
         persist: bool,
         unset_project: bool,
     ) -> Result<String, String> {
+        let project_root = self
+            .shared
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .project_root
+            .clone();
         if unset_project {
-            unset_config("preferences", "theme")
+            unset_project_preference_at(&project_root, "theme")
                 .map_err(|e| format!("Config error: {}", e.code))?;
             return Ok("Removed project theme preference.".to_owned());
         }
         if persist && let Some(p) = pref {
-            set_config("preferences", "theme", p.as_str())
+            set_project_preference_at(&project_root, "theme", p.as_str())
                 .map_err(|e| format!("Config error: {}", e.code))?;
             return Ok(format!("Persisted project theme: {}.", p.as_str()));
         }
@@ -1013,103 +1189,226 @@ impl TuiHostBridge for RealHostBridge {
     }
 
     fn set_web_search(&mut self, enabled: bool) -> Result<HostSessionSnapshot, String> {
-        self.web_search_override = Some(enabled);
-        Ok(self.build_snapshot(None))
+        let sh_snap = self
+            .shared
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if enabled {
+            if !sh_snap.engine_admits_web_search {
+                return Err(format!(
+                    "Engine '{}' does not admit built-in web search.",
+                    sh_snap.engine
+                ));
+            }
+            let (adapter_cfg, _) = sh_snap.resolve_adapter_config()?;
+            let view = WebSearchConfigView::from(&adapter_cfg);
+            if !web_search_supported(&view) {
+                return Err(format!(
+                    "Selected model '{}/{}' does not support provider-native built-in web search.",
+                    adapter_cfg.provider_id, adapter_cfg.model
+                ));
+            }
+        }
+        if let Some(ref sid) = sh_snap.session_id {
+            set_session_web_search_override(sid, enabled);
+        }
+        {
+            let mut sh = self.shared.write().unwrap_or_else(|e| e.into_inner());
+            sh.web_search_override = Some(enabled);
+        }
+        let sh = self.shared.read().unwrap_or_else(|e| e.into_inner());
+        Ok(sh.build_snapshot(None, None))
     }
 
     fn set_effort(&mut self, target: EffortTarget) -> Result<HostSessionSnapshot, String> {
-        self.effort_override = match target {
-            EffortTarget::Auto => Some(None),
-            EffortTarget::Tier(tier) => Some(Some(tier)),
+        let next = match target {
+            EffortTarget::Auto => None,
+            EffortTarget::Tier(tier) => Some(tier),
         };
-        Ok(self.build_snapshot(None))
+        {
+            let mut sh = self.shared.write().unwrap_or_else(|e| e.into_inner());
+            sh.effort_override = Some(next);
+        }
+        let tier_val = next.map(reasoning_tier_str);
+        self.append_host_preference_record(
+            &format!("Reasoning effort set to {}.", tier_val.unwrap_or("auto")),
+            json!({
+                "kind": "host-preference",
+                "reasoningTier": tier_val,
+            }),
+        );
+        let sh = self.shared.read().unwrap_or_else(|e| e.into_inner());
+        Ok(sh.build_snapshot(None, None))
     }
 
     fn set_reasoning_display(&mut self, mode: ReasoningDisplayMode) -> Result<String, String> {
-        self.reasoning_mode = match mode {
+        let mapped = match mode {
             ReasoningDisplayMode::Hidden => ReasoningMode::Hidden,
             ReasoningDisplayMode::Collapsed => ReasoningMode::Collapsed,
             ReasoningDisplayMode::Expanded => ReasoningMode::Expanded,
         };
-        Ok(format!(
-            "Reasoning display: {}",
-            self.reasoning_mode.label()
-        ))
+        let wire = match mode {
+            ReasoningDisplayMode::Hidden => "hidden",
+            ReasoningDisplayMode::Collapsed => "collapsed",
+            ReasoningDisplayMode::Expanded => "expanded",
+        };
+        {
+            let mut sh = self.shared.write().unwrap_or_else(|e| e.into_inner());
+            sh.reasoning_mode = mapped;
+        }
+        self.append_host_preference_record(
+            &format!("Reasoning display set to {wire}."),
+            json!({
+                "kind": "host-preference",
+                "reasoningDisplayMode": wire,
+            }),
+        );
+        Ok(format!("Reasoning display: {}", mapped.label()))
     }
 
     fn list_sessions(&mut self) -> Result<Vec<SessionSummary>, String> {
-        project_session_summaries(&self.project_root)
+        let root = self
+            .shared
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .project_root
+            .clone();
+        project_session_summaries(&root)
     }
 
     fn resume_session(&mut self, session_id: &str) -> Result<HostSessionSnapshot, String> {
+        let prev = self
+            .shared
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
         let snapshot =
-            load_session_snapshot(&self.project_root, session_id, SnapshotOptions::default())
+            load_session_snapshot(&prev.project_root, session_id, SnapshotOptions::default())
                 .map_err(|e| e.message)?;
         let session_engine = snapshot["engine"]
             .as_str()
             .filter(|s| !s.is_empty())
-            .unwrap_or(&self.engine)
+            .unwrap_or(&prev.engine)
             .to_owned();
 
-        let preflight = crate::migration::preflight(&self.project_root, session_id);
-        let migration_interaction =
-            project_migration_preflight(session_id, &session_engine, &preflight).map(|report| {
-                PendingHostInteraction::Migration {
+        let preflight = crate::migration::preflight_at(
+            &prev.project_root,
+            session_id,
+            &prev.user_config_dir,
+            &prev.bundle_dir,
+        );
+        if let Some(report) = project_migration_preflight(session_id, &session_engine, &preflight) {
+            // Do NOT mutate active session_id or engine before migration is confirmed!
+            // If the user cancels the migration modal, the active session remains untouched.
+            return Ok(prev.build_snapshot(
+                Some(PendingHostInteraction::Migration {
                     session_id: session_id.to_owned(),
                     report,
-                }
-            });
+                }),
+                None,
+            ));
+        }
 
-        if session_engine != self.engine {
+        self.clear_web_search_for_current_session();
+        self.pending_parent_uuid = None;
+
+        if session_engine != prev.engine {
             self.rebind_engine(&session_engine, Some(session_id.to_owned()))?;
         } else {
-            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            guard.session_id = Some(session_id.to_owned());
+            self.shared
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .session_id = Some(session_id.to_owned());
         }
-        Ok(self.build_snapshot(migration_interaction))
+
+        // Restore durable host preferences projected from the resumed session.
+        {
+            let mut sh = self.shared.write().unwrap_or_else(|e| e.into_inner());
+            if let Some(sel) = snapshot["providerSelection"].as_object()
+                && let (Some(p), Some(m)) = (
+                    sel.get("provider").and_then(Value::as_str),
+                    sel.get("model").and_then(Value::as_str),
+                )
+            {
+                sh.provider_id = Some(p.to_owned());
+                sh.model_id = Some(m.to_owned());
+            }
+            if let Some(tier_str) = snapshot["reasoningTier"].as_str()
+                && let Ok(tier) = tier_str.parse::<ReasoningTier>()
+            {
+                sh.effort_override = Some(Some(tier));
+            }
+            if let Some(disp) = snapshot["reasoningDisplayMode"].as_str() {
+                sh.reasoning_mode = match disp {
+                    "hidden" => ReasoningMode::Hidden,
+                    "expanded" => ReasoningMode::Expanded,
+                    _ => ReasoningMode::Collapsed,
+                };
+            }
+        }
+
+        let sh = self.shared.read().unwrap_or_else(|e| e.into_inner());
+        Ok(sh.build_snapshot(None, Some(snapshot)))
     }
 
     fn new_session(&mut self) -> Result<HostSessionSnapshot, String> {
-        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        guard.session_id = None;
-        drop(guard);
-        Ok(self.build_snapshot(None))
+        self.clear_web_search_for_current_session();
+        self.pending_parent_uuid = None;
+        self.ingested_attachments.clear();
+        {
+            let mut sh = self.shared.write().unwrap_or_else(|e| e.into_inner());
+            sh.session_id = None;
+        }
+        let sh = self.shared.read().unwrap_or_else(|e| e.into_inner());
+        Ok(sh.build_snapshot(None, None))
     }
 
     fn list_branch_tree(&mut self) -> Result<Vec<BranchTreeFork>, String> {
-        let sid = self
-            .current_session_id()
+        let sh = self.shared.read().unwrap_or_else(|e| e.into_inner());
+        let sid = sh
+            .session_id
+            .as_deref()
             .ok_or_else(|| "No active session to inspect branches.".to_owned())?;
-        project_branch_tree(&self.project_root, &sid)
+        project_branch_tree(&sh.project_root, sid)
     }
 
     fn preview_branch_switch(
         &mut self,
         target_leaf: &str,
     ) -> Result<Option<RewindDiffStats>, String> {
-        let sid = self
-            .current_session_id()
+        let sh = self.shared.read().unwrap_or_else(|e| e.into_inner());
+        let sid = sh
+            .session_id
+            .as_deref()
             .ok_or_else(|| "No active session.".to_owned())?;
-        let preview = candidate_switch_preview(&self.project_root, &sid, target_leaf)
-            .map_err(|e| e.message)?;
+        let preview =
+            candidate_switch_preview(&sh.project_root, sid, target_leaf).map_err(|e| e.message)?;
         let val = serde_json::to_value(preview).map_err(|e| e.to_string())?;
         Ok(parse_diff_stats(&val["diffStats"]))
     }
 
     fn switch_branch(&mut self, target_leaf: &str) -> Result<HostSessionSnapshot, String> {
-        let sid = self
-            .current_session_id()
+        let sh = self.shared.read().unwrap_or_else(|e| e.into_inner());
+        let sid = sh
+            .session_id
+            .as_deref()
             .ok_or_else(|| "No active session to switch branches.".to_owned())?;
-        switch_candidate_file_state(&self.project_root, &sid, target_leaf, || Ok(()))
+        switch_candidate_file_state(&sh.project_root, sid, target_leaf, || Ok(()))
             .map_err(|e| e.message)?;
-        Ok(self.build_snapshot(None))
+        let snap = sh.build_snapshot(None, None);
+        drop(sh);
+        self.pending_parent_uuid = None;
+        Ok(snap)
     }
 
     fn list_rewind_points(&mut self) -> Result<(Vec<RewindPoint>, bool), String> {
-        let sid = self
-            .current_session_id()
+        let sh = self.shared.read().unwrap_or_else(|e| e.into_inner());
+        let sid = sh
+            .session_id
+            .as_deref()
             .ok_or_else(|| "No active session to rewind.".to_owned())?;
-        let points = project_rewind_points(&self.project_root, &sid)?;
+        let points = project_rewind_points(&sh.project_root, sid)?;
         Ok((points, file_checkpointing_enabled()))
     }
 
@@ -1118,58 +1417,118 @@ impl TuiHostBridge for RealHostBridge {
         point_uuid: &str,
         option: RewindRestoreOption,
         summary_feedback: Option<&str>,
-    ) -> Result<(HostSessionSnapshot, String), String> {
-        let sid = self
-            .current_session_id()
+    ) -> Result<RewindBridgeResult, String> {
+        let sh = self
+            .shared
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let sid = sh
+            .session_id
+            .as_deref()
             .ok_or_else(|| "No active session to rewind.".to_owned())?;
-        let point = find_rewind_point(&self.project_root, &sid, SnapshotHead::Latest, point_uuid)
+        let point = find_rewind_point(&sh.project_root, sid, SnapshotHead::Latest, point_uuid)
             .map_err(|e| e.message)?;
-        let mode_label = match option {
+
+        match option {
             RewindRestoreOption::Conversation => {
-                rewind_conversation(&self.project_root, &sid, &point).map_err(|e| e.message)?;
-                "conversation"
+                let rewound =
+                    rewind_conversation(&sh.project_root, sid, &point).map_err(|e| e.message)?;
+                let val = serde_json::to_value(&rewound).map_err(|e| e.to_string())?;
+                let parent = val["parentUuid"].as_str().map(str::to_owned);
+                let restored_prompt = val["prompt"].as_str().map(str::to_owned);
+                let restored_images = project_composer_attachments(val.get("images"));
+                self.pending_parent_uuid = Some(parent);
+                let snap = sh.build_snapshot(None, Some(val["snapshot"].clone()));
+                let notice = t_for(
+                    sh.locale,
+                    MessageKey::TuiRewindComplete,
+                    &[("mode", "conversation".into())],
+                );
+                Ok(RewindBridgeResult {
+                    snapshot: snap,
+                    notice,
+                    restored_prompt,
+                    restored_images,
+                })
             }
             RewindRestoreOption::Code => {
-                rewind_code(&self.project_root, &sid, &point).map_err(|e| e.message)?;
-                "code"
+                let _ = rewind_code(&sh.project_root, sid, &point).map_err(|e| e.message)?;
+                let snap = sh.build_snapshot(None, None);
+                let notice = t_for(
+                    sh.locale,
+                    MessageKey::TuiRewindComplete,
+                    &[("mode", "code".into())],
+                );
+                Ok(RewindBridgeResult {
+                    snapshot: snap,
+                    notice,
+                    restored_prompt: None,
+                    restored_images: Vec::new(),
+                })
             }
             RewindRestoreOption::Both => {
-                rewind_code_and_conversation(&self.project_root, &sid, &point)
+                let rewound = rewind_code_and_conversation(&sh.project_root, sid, &point)
                     .map_err(|e| e.message)?;
-                "both"
+                let val = serde_json::to_value(&rewound).map_err(|e| e.to_string())?;
+                let parent = val["parentUuid"].as_str().map(str::to_owned);
+                let restored_prompt = val["prompt"].as_str().map(str::to_owned);
+                let restored_images = project_composer_attachments(val.get("images"));
+                self.pending_parent_uuid = Some(parent);
+                let snap = sh.build_snapshot(None, Some(val["snapshot"].clone()));
+                let notice = t_for(
+                    sh.locale,
+                    MessageKey::TuiRewindComplete,
+                    &[("mode", "both".into())],
+                );
+                Ok(RewindBridgeResult {
+                    snapshot: snap,
+                    notice,
+                    restored_prompt,
+                    restored_images,
+                })
             }
             RewindRestoreOption::Summarize => {
-                return self.compact_session(summary_feedback);
+                let (snap, notice) = self.compact_session(summary_feedback)?;
+                Ok(RewindBridgeResult {
+                    snapshot: snap,
+                    notice,
+                    restored_prompt: None,
+                    restored_images: Vec::new(),
+                })
             }
-            RewindRestoreOption::Nevermind => {
-                return Ok((self.build_snapshot(None), String::new()));
-            }
-        };
-        let snap = self.build_snapshot(None);
-        let notice = t_for(
-            self.locale,
-            MessageKey::TuiRewindComplete,
-            &[("mode", mode_label.into())],
-        );
-        Ok((snap, notice))
+            RewindRestoreOption::Nevermind => Ok(RewindBridgeResult {
+                snapshot: sh.build_snapshot(None, None),
+                notice: String::new(),
+                restored_prompt: None,
+                restored_images: Vec::new(),
+            }),
+        }
     }
 
     fn regenerate_turn(&mut self, target_fork_uuid: Option<&str>) -> Result<(), String> {
-        let session_id = self
-            .current_session_id()
+        let sh = self
+            .shared
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let session_id = sh
+            .session_id
+            .clone()
             .ok_or_else(|| "No active session to regenerate.".to_owned())?;
         let target_uuid = match target_fork_uuid {
             Some(uuid) => uuid.to_owned(),
             None => {
-                let points = project_rewind_points(&self.project_root, &session_id)?;
+                let points = project_rewind_points(&sh.project_root, &session_id)?;
                 points
                     .last()
                     .map(|p| p.uuid.clone())
                     .ok_or_else(|| "No authored turn available to regenerate.".to_owned())?
             }
         };
-        let options = self.build_turn_options("")?;
-        self.spawn_turn_worker(move |host, observer| {
+        let cancel = CancelToken::new();
+        let options = self.build_turn_options("", cancel.clone())?;
+        self.spawn_turn_worker(cancel, move |host, observer| {
             host.regenerate_turn_with_observer(&session_id, &target_uuid, options, Some(observer))
         });
         Ok(())
@@ -1179,10 +1538,16 @@ impl TuiHostBridge for RealHostBridge {
         &mut self,
         instructions: Option<&str>,
     ) -> Result<(HostSessionSnapshot, String), String> {
-        let session_id = self
-            .current_session_id()
+        let sh = self
+            .shared
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let session_id = sh
+            .session_id
+            .clone()
             .ok_or_else(|| "No active session to compact.".to_owned())?;
-        let (adapter_config, context_window) = self.resolve_adapter_config()?;
+        let (adapter_config, context_window) = sh.resolve_adapter_config()?;
         let compact_opts = HostCompactionOptions {
             adapter_config,
             instructions: instructions.map(str::to_owned),
@@ -1190,89 +1555,174 @@ impl TuiHostBridge for RealHostBridge {
             enable_remote_compact: false,
             summary_override: None,
         };
-        let outcome = {
-            let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            guard
-                .host
-                .compact_session(&session_id, compact_opts)
-                .map_err(|e| e.message)?
-        };
-        let snap = self.build_snapshot(None);
-        let _ = outcome;
-        let notice = t_for(self.locale, MessageKey::TuiCompactComplete, &[]);
+        {
+            let host = self.turn_host.lock().unwrap_or_else(|e| e.into_inner());
+            host.compact_session(&session_id, compact_opts)
+                .map_err(|e| e.message)?;
+        }
+        self.pending_parent_uuid = None;
+        let snap = self
+            .shared
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .build_snapshot(None, None);
+        let notice = t_for(sh.locale, MessageKey::TuiCompactComplete, &[]);
         Ok((snap, notice))
     }
 
     fn context_status(&mut self) -> Result<String, String> {
-        let Some(sid) = self.current_session_id() else {
+        // Non-blocking: reads only from `shared` (never locks `turn_host`).
+        let sh = self
+            .shared
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let Some(sid) = sh.session_id.as_deref() else {
             return Ok("No active session yet.".to_owned());
         };
-        let snapshot = load_session_snapshot(&self.project_root, &sid, SnapshotOptions::default())
+        let snapshot = load_session_snapshot(&sh.project_root, sid, SnapshotOptions::default())
             .map_err(|e| e.message)?;
-        let model = ModelRef {
-            provider: self
-                .provider_id
-                .clone()
-                .unwrap_or_else(|| "default".to_owned()),
-            model: self
-                .model_id
-                .clone()
-                .unwrap_or_else(|| "default".to_owned()),
-        };
-        let status = inspect_context_status(&snapshot, &model, &BudgetInputs::default());
+        let (provider, model, window) = sh
+            .load_registry()
+            .ok()
+            .and_then(|reg| {
+                reg.select(sh.provider_id.as_deref(), sh.model_id.as_deref())
+                    .ok()
+                    .map(|sel| {
+                        (
+                            sel.profile.id.clone(),
+                            sel.model.id.clone(),
+                            sel.model.limits.as_ref().and_then(|l| l.context_window),
+                        )
+                    })
+            })
+            .unwrap_or_else(|| {
+                (
+                    sh.provider_id.unwrap_or_else(|| "default".to_owned()),
+                    sh.model_id.unwrap_or_else(|| "default".to_owned()),
+                    None,
+                )
+            });
+        let model_ref = ModelRef { provider, model };
+        let mut budget = BudgetInputs::default();
+        if let Some(w) = window {
+            budget.limits = Some(ModelLimits {
+                context_window: Some(w),
+                max_output_tokens: None,
+                auto_compact: None,
+            });
+        }
+        let status = inspect_context_status(&snapshot, &model_ref, &budget);
         serde_json::to_string_pretty(&status).map_err(|e| e.to_string())
     }
 
     fn instructions_status(&mut self) -> Result<String, String> {
-        let engine = InstructionEngine::active(&self.engine)
-            .ok_or_else(|| format!("Unknown engine: {}", self.engine))?;
+        let sh = self.shared.read().unwrap_or_else(|e| e.into_inner());
+        let engine = InstructionEngine::active(&sh.engine)
+            .ok_or_else(|| format!("Unknown engine: {}", sh.engine))?;
         let roots = InstructionRoots {
-            user: &self.user_config_dir,
-            project: &self.project_root,
+            user: &sh.user_config_dir,
+            project: &sh.project_root,
         };
         let selection = resolve_effective_selection(roots, engine);
         serde_json::to_string_pretty(&selection).map_err(|e| e.to_string())
     }
 
     fn init_instructions(&mut self, args: &InitCommandArgs) -> Result<String, String> {
+        let sh = self
+            .shared
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
         let notes = args.notes.as_deref();
-        let default_draft = format!(
-            "# Project Instructions\n\n{}\n",
-            notes.unwrap_or("Follow project conventions and keep artifacts in approved roots.")
-        );
-        let result = generate_project_instructions(&self.project_root, args.force, notes, |_| {
-            Ok(default_draft.clone())
-        })?;
-        Ok(format!(
-            "Initialized project instructions at {}.",
-            result.path
-        ))
+        let result =
+            generate_project_instructions(&sh.project_root, args.force, notes, |digest| {
+                let (mut cfg, _) = sh.resolve_adapter_config()?;
+                cfg.streaming = false;
+                cfg.default_web_search = false;
+                cfg.default_reasoning_tier = None;
+                let adapter =
+                    create_core_provider_adapter(cfg.clone()).map_err(|e| e.to_string())?;
+                let model_ref = ModelRef {
+                    provider: cfg.provider_id,
+                    model: cfg.model,
+                };
+                let system = vec![
+                    "Draft concise project instructions (VESICLE.md) based on the project scan."
+                        .to_owned(),
+                ];
+                let msgs = vec![VesicleMessage {
+                    role: MessageRole::User,
+                    content: digest.to_owned(),
+                    kind: None,
+                    reasoning_content: None,
+                    thinking_blocks: None,
+                    tool_call_id: None,
+                    tool_ok: None,
+                    tool_calls: Vec::new(),
+                    provider_state: None,
+                    web_search: None,
+                    images: None,
+                }];
+                let req = ProviderRequest {
+                    id: "init-instructions-draft",
+                    model: &model_ref,
+                    system: &system,
+                    messages: &msgs,
+                    tools: &[],
+                    generation: None,
+                    reasoning_tier: None,
+                    web_search: false,
+                    project_root: Some(&sh.project_root),
+                    cancel: None,
+                    on_retry: None,
+                };
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .map_err(|e| e.to_string())?;
+                rt.block_on(adapter.complete_async(&req))
+                    .map(|r| r.content)
+                    .map_err(|e| e.to_string())
+            })?;
+        let mut msg = format!("Initialized project instructions at {}.", result.path);
+        if let Some(backup) = result.backup_path {
+            msg.push_str(&format!(" Previous file backed up to {backup}."));
+        }
+        if !result.masked_by_engine_overrides.is_empty() {
+            msg.push_str(&format!(
+                " Note: engine overrides present ({:?}).",
+                result.masked_by_engine_overrides
+            ));
+        }
+        Ok(msg)
     }
 
     fn list_skills(&mut self) -> Result<Vec<SkillCatalogItem>, String> {
-        let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        // Non-blocking: reads only from `shared`.
+        let sh = self.shared.read().unwrap_or_else(|e| e.into_inner());
         let assets = AssetStack::new(
-            guard.host.selection(),
-            guard.host.project_root(),
-            guard.host.user_config_dir(),
-            guard.host.bundle_dir(),
+            &sh.selection,
+            &sh.project_root,
+            &sh.user_config_dir,
+            &sh.bundle_dir,
         );
         let fs_opts = ResolveFilesystemSkillsOptions {
-            host_assets_directory: Some(guard.host.host_assets_dir()),
+            host_assets_directory: Some(&sh.host_assets_dir),
             asset_stack: Some(&assets),
             harness_roots_override: None,
         };
-        let sid = guard.session_id.as_deref().unwrap_or("__tui-preview__");
-        let frozen = guard.host.skill_catalogs().resolve_session_catalog(
-            guard.host.project_root(),
-            guard.host.user_config_dir(),
-            guard.host.engine(),
+        let sid = sh.session_id.as_deref().unwrap_or("__tui-preview__");
+        let frozen = sh.skill_catalogs.resolve_session_catalog(
+            &sh.project_root,
+            &sh.user_config_dir,
+            &sh.engine,
             sid,
             None,
             None,
             &fs_opts,
         );
-        let eligible = resolve_engine_eligible_catalog(&frozen, guard.host.engine());
+        let eligible = resolve_engine_eligible_catalog(&frozen, &sh.engine);
         Ok(eligible
             .catalog
             .entries
@@ -1289,9 +1739,10 @@ impl TuiHostBridge for RealHostBridge {
     fn activate_skill(
         &mut self,
         name: &str,
-        _context_only: bool,
+        context_only: bool,
         _task_text: Option<&str>,
     ) -> Result<(HostSessionSnapshot, String), String> {
+        // Non-blocking: uses internally-synchronized Skill registries without locking `turn_host`.
         let session_id = match self.current_session_id() {
             Some(sid) => sid,
             None => {
@@ -1299,47 +1750,55 @@ impl TuiHostBridge for RealHostBridge {
                     "session_{}",
                     vesicle_permissions::new_uuid().map_err(|e| e.to_string())?
                 );
-                self.state
-                    .lock()
+                self.shared
+                    .write()
                     .unwrap_or_else(|e| e.into_inner())
                     .session_id = Some(id.clone());
                 id
             }
         };
-        {
-            let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            let assets = AssetStack::new(
-                guard.host.selection(),
-                guard.host.project_root(),
-                guard.host.user_config_dir(),
-                guard.host.bundle_dir(),
-            );
-            let fs_opts = ResolveFilesystemSkillsOptions {
-                host_assets_directory: Some(guard.host.host_assets_dir()),
-                asset_stack: Some(&assets),
-                harness_roots_override: None,
-            };
-            let act_opts = ActivateSkillForSessionOptions {
-                engine_id: guard.host.engine(),
-                mode: SkillActivationMode::ContextOnly,
-                parent_uuid: None,
-                context_window: None,
-                filesystem_options: fs_opts,
-            };
-            activate_skill_for_session(
-                guard.host.project_root(),
-                guard.host.user_config_dir(),
-                &session_id,
-                name,
-                guard.host.skill_catalogs(),
-                guard.host.skill_activations(),
-                &act_opts,
-            )
-            .map_err(|e| e.message)?;
-        }
-        let snap = self.build_snapshot(None);
+        let sh = self
+            .shared
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let assets = AssetStack::new(
+            &sh.selection,
+            &sh.project_root,
+            &sh.user_config_dir,
+            &sh.bundle_dir,
+        );
+        let fs_opts = ResolveFilesystemSkillsOptions {
+            host_assets_directory: Some(&sh.host_assets_dir),
+            asset_stack: Some(&assets),
+            harness_roots_override: None,
+        };
+        let mode = if context_only {
+            SkillActivationMode::ContextOnly
+        } else {
+            SkillActivationMode::Invoke
+        };
+        let act_opts = ActivateSkillForSessionOptions {
+            engine_id: &sh.engine,
+            mode,
+            parent_uuid: None,
+            context_window: None,
+            filesystem_options: fs_opts,
+        };
+        activate_skill_for_session(
+            &sh.project_root,
+            &sh.user_config_dir,
+            &session_id,
+            name,
+            &sh.skill_catalogs,
+            &sh.skill_activations,
+            &act_opts,
+        )
+        .map_err(|e| e.message)?;
+
+        let snap = sh.build_snapshot(None, None);
         let notice = t_for(
-            self.locale,
+            sh.locale,
             MessageKey::TuiSkillActivated,
             &[("name", name.into())],
         );
@@ -1347,25 +1806,60 @@ impl TuiHostBridge for RealHostBridge {
     }
 
     fn refresh_skills(&mut self) -> Result<(HostSessionSnapshot, String), String> {
-        let items = self.list_skills()?;
-        let snap = self.build_snapshot(None);
-        Ok((
-            snap,
-            format!("Skill catalog refreshed ({} eligible).", items.len()),
-        ))
+        let sh = self
+            .shared
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let assets = AssetStack::new(
+            &sh.selection,
+            &sh.project_root,
+            &sh.user_config_dir,
+            &sh.bundle_dir,
+        );
+        let fs_opts = ResolveFilesystemSkillsOptions {
+            host_assets_directory: Some(&sh.host_assets_dir),
+            asset_stack: Some(&assets),
+            harness_roots_override: None,
+        };
+        if let Some(ref sid) = sh.session_id {
+            let refreshed = refresh_session_skill_catalog(
+                &sh.project_root,
+                &sh.user_config_dir,
+                sid,
+                None,
+                &sh.skill_catalogs,
+                &fs_opts,
+            )
+            .map_err(|e| e.message)?;
+            let count = refreshed.drift.catalog.catalog.entries.len();
+            let snap = sh.build_snapshot(None, None);
+            Ok((snap, format!("Skill catalog refreshed ({count} eligible).")))
+        } else {
+            let items = self.list_skills()?;
+            let snap = sh.build_snapshot(None, None);
+            Ok((
+                snap,
+                format!("Skill catalog refreshed ({} eligible).", items.len()),
+            ))
+        }
     }
 
     fn agents_action(
         &mut self,
         action: &AgentsAction,
     ) -> Result<(Option<HostSessionSnapshot>, String), String> {
-        let sid = self.current_session_id();
+        // Non-blocking for List / Inspect / Stop: reads `shared.agent_manager` directly!
+        let sh = self
+            .shared
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let sid = sh.session_id.as_deref();
         match action {
             AgentsAction::List => {
-                let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
                 let agents = sid
-                    .as_deref()
-                    .and_then(|s| guard.host.agent_manager().store().list_by_parent(s).ok())
+                    .and_then(|s| sh.agent_manager.store().list_by_parent(s).ok())
                     .unwrap_or_default();
                 if agents.is_empty() {
                     Ok((None, "No SubAgents in this session.".to_owned()))
@@ -1382,12 +1876,7 @@ impl TuiHostBridge for RealHostBridge {
                 let Some(sid) = sid else {
                     return Err("No active session.".to_owned());
                 };
-                let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                let resolved = guard
-                    .host
-                    .agent_manager()
-                    .store()
-                    .resolve_reference(handle, &sid)?;
+                let resolved = sh.agent_manager.store().resolve_reference(handle, sid)?;
                 serde_json::to_string_pretty(&resolved)
                     .map(|s| (None, s))
                     .map_err(|e| e.to_string())
@@ -1396,11 +1885,8 @@ impl TuiHostBridge for RealHostBridge {
                 let Some(sid) = sid else {
                     return Err("No active session.".to_owned());
                 };
-                let stopped = {
-                    let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                    guard.host.agent_manager().interrupt(handle, &sid)
-                };
-                let snap = self.build_snapshot(None);
+                let stopped = sh.agent_manager.interrupt(handle, sid);
+                let snap = sh.build_snapshot(None, None);
                 if stopped {
                     Ok((Some(snap), format!("Stopped SubAgent {handle}.")))
                 } else {
@@ -1412,13 +1898,11 @@ impl TuiHostBridge for RealHostBridge {
                     return Err("No active session.".to_owned());
                 };
                 let delivered = {
-                    let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                    guard
-                        .host
-                        .deliver_background_agents(&sid, true)
+                    let host = self.turn_host.lock().unwrap_or_else(|e| e.into_inner());
+                    host.deliver_background_agents(sid, true)
                         .map_err(|e| e.message)?
                 };
-                let snap = self.build_snapshot(None);
+                let snap = sh.build_snapshot(None, None);
                 Ok((
                     Some(snap),
                     format!(
@@ -1431,20 +1915,25 @@ impl TuiHostBridge for RealHostBridge {
     }
 
     fn drain_background_agents(&mut self) -> Result<Option<(HostSessionSnapshot, String)>, String> {
-        let Some(sid) = self.current_session_id() else {
+        let sh = self
+            .shared
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let Some(sid) = sh.session_id.as_deref() else {
             return Ok(None);
         };
-        let delivered = {
-            let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            guard
-                .host
-                .deliver_background_agents(&sid, true)
-                .map_err(|e| e.message)?
+        let Ok(host) = self.turn_host.try_lock() else {
+            return Ok(None);
         };
+        let delivered = host
+            .deliver_background_agents(sid, true)
+            .map_err(|e| e.message)?;
+        drop(host);
         if delivered.entries.is_empty() {
             return Ok(None);
         }
-        let snap = self.build_snapshot(None);
+        let snap = sh.build_snapshot(None, None);
         Ok(Some((
             snap,
             format!(
@@ -1455,7 +1944,14 @@ impl TuiHostBridge for RealHostBridge {
     }
 
     fn quality_status(&mut self) -> Result<String, String> {
-        let settings = load_experimental_quality_settings(&self.user_config_dir)
+        let user_dir = self
+            .shared
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .user_config_dir
+            .clone();
+        let q_path = quality_settings_path(&user_dir);
+        let settings = load_experimental_quality_settings(&q_path)
             .map_err(|e| format!("Quality config error ({})", e.code))?;
         Ok(format!(
             "Experimental Quality Judge mode: {}",
@@ -1468,14 +1964,32 @@ impl TuiHostBridge for RealHostBridge {
         action: &QualityAction,
         confirmed_rewrite: bool,
     ) -> Result<(HostSessionSnapshot, String), String> {
+        let sh = self
+            .shared
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let active_tuple = || -> Result<(String, String), String> {
+            let reg = sh
+                .load_registry()
+                .map_err(|e| format!("Registry unavailable ({})", e.code))?;
+            let sel = reg
+                .select(sh.provider_id.as_deref(), sh.model_id.as_deref())
+                .map_err(|e| format!("Active provider/model unavailable ({})", e.code))?;
+            Ok((sel.profile.id.clone(), sel.model.id.clone()))
+        };
+
         let (mode, provider, model, timeout_ms) = match action {
             QualityAction::Off => (ExperimentalQualityMode::Off, None, None, None),
-            QualityAction::ObserveBare => (
-                ExperimentalQualityMode::Observe,
-                self.provider_id.clone(),
-                self.model_id.clone(),
-                None,
-            ),
+            QualityAction::ObserveBare => {
+                let (p, m) = active_tuple()?;
+                (
+                    ExperimentalQualityMode::Observe,
+                    Some(p),
+                    Some(m),
+                    Some(DEFAULT_EXPERIMENTAL_QUALITY_TIMEOUT_MS),
+                )
+            }
             QualityAction::ObserveExplicit {
                 provider,
                 model,
@@ -1490,11 +2004,12 @@ impl TuiHostBridge for RealHostBridge {
                 if !confirmed_rewrite {
                     return Err("Rewrite mode requires two-stage confirmation.".to_owned());
                 }
+                let (p, m) = active_tuple()?;
                 (
                     ExperimentalQualityMode::Rewrite,
-                    self.provider_id.clone(),
-                    self.model_id.clone(),
-                    None,
+                    Some(p),
+                    Some(m),
+                    Some(DEFAULT_EXPERIMENTAL_QUALITY_TIMEOUT_MS),
                 )
             }
             QualityAction::RewriteExplicit {
@@ -1514,7 +2029,7 @@ impl TuiHostBridge for RealHostBridge {
             }
             QualityAction::OpenPicker | QualityAction::Status => {
                 let status = self.quality_status()?;
-                return Ok((self.build_snapshot(None), status));
+                return Ok((sh.build_snapshot(None, None), status));
             }
         };
 
@@ -1524,9 +2039,10 @@ impl TuiHostBridge for RealHostBridge {
             model_id: model,
             judge_timeout_ms: timeout_ms,
         };
-        write_experimental_quality_settings(&self.user_config_dir, &input)
+        let q_path = quality_settings_path(&sh.user_config_dir);
+        write_experimental_quality_settings(&q_path, &input)
             .map_err(|e| format!("Failed to save quality.yaml ({})", e.code))?;
-        let snap = self.build_snapshot(None);
+        let snap = sh.build_snapshot(None, None);
         Ok((
             snap,
             format!("Quality Guard mode set to {}.", mode.as_str()),
@@ -1538,48 +2054,60 @@ impl TuiHostBridge for RealHostBridge {
         character_path: &str,
         scenario_path: &str,
     ) -> Result<(HostSessionSnapshot, String), String> {
-        let bundle_dir = match self.bundle_dir.clone() {
+        let sh = self
+            .shared
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let bundle_dir = match self.bundle_dir_override.clone() {
             Some(dir) => dir,
             None => {
-                if self.project_root.join("harness-manifest.json").is_file() {
-                    self.project_root.clone()
+                if sh.project_root.join("harness-manifest.json").is_file() {
+                    sh.project_root.clone()
                 } else {
                     bundled_root().map_err(|c| c.to_owned())?
                 }
             }
         };
-        let provider_id = self
-            .provider_id
-            .clone()
-            .unwrap_or_else(|| "default".to_owned());
-        let model_id = self
-            .model_id
-            .clone()
-            .unwrap_or_else(|| "default-model".to_owned());
+        let (provider_id, model_id) = sh
+            .load_registry()
+            .ok()
+            .and_then(|reg| {
+                reg.select(sh.provider_id.as_deref(), sh.model_id.as_deref())
+                    .ok()
+                    .map(|sel| (sel.profile.id.clone(), sel.model.id.clone()))
+            })
+            .unwrap_or_else(|| {
+                (
+                    sh.provider_id
+                        .clone()
+                        .unwrap_or_else(|| "default".to_owned()),
+                    sh.model_id
+                        .clone()
+                        .unwrap_or_else(|| "default-model".to_owned()),
+                )
+            });
+
         let started = start_stage_session(&StartStageSessionOptions {
-            root_dir: &self.project_root,
-            user_config_dir: &self.user_config_dir,
+            root_dir: &sh.project_root,
+            user_config_dir: &sh.user_config_dir,
             bundle_root: &bundle_dir,
             character_path,
             scenario_path,
             provider: &provider_id,
             provider_id: &provider_id,
             model: &model_id,
-            permission_mode: self
-                .permission_mode_override
-                .unwrap_or(self.permission.mode),
-            reasoning_tier: self
-                .effort_override
-                .flatten()
-                .map(vesicle_tui::commands::reasoning_tier_str),
+            permission_mode: sh.permission_mode_override.unwrap_or(sh.permission.mode),
+            reasoning_tier: sh.effort_override.flatten().map(reasoning_tier_str),
             session_id: None,
         })
         .map_err(|e| e.message)?;
 
         self.rebind_engine("stage", Some(started.session_id.clone()))?;
-        let snap = self.build_snapshot(None);
+        let updated = self.shared.read().unwrap_or_else(|e| e.into_inner());
+        let snap = updated.build_snapshot(None, None);
         let notice = t_for(
-            self.locale,
+            updated.locale,
             MessageKey::TuiStageBootstrapped,
             &[("session_id", started.session_id.into())],
         );
@@ -1590,29 +2118,39 @@ impl TuiHostBridge for RealHostBridge {
         &mut self,
         action: &TitleAction,
     ) -> Result<(HostSessionSnapshot, String), String> {
-        let sid = self
-            .current_session_id()
+        // Non-blocking for Show and Rename (never locks `turn_host`).
+        let sh = self
+            .shared
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let sid = sh
+            .session_id
+            .clone()
             .ok_or_else(|| "No active session for /title.".to_owned())?;
         match action {
             TitleAction::Show => {
                 let records =
-                    load_session_records(&self.project_root, &sid).map_err(|e| e.message)?;
+                    load_session_records(&sh.project_root, &sid).map_err(|e| e.message)?;
                 let title =
                     project_title_from_records(&records).unwrap_or_else(|| "(untitled)".to_owned());
-                Ok((self.build_snapshot(None), format!("Session title: {title}")))
+                Ok((
+                    sh.build_snapshot(None, None),
+                    format!("Session title: {title}"),
+                ))
             }
             TitleAction::Rename(new_title) => {
-                set_session_title(&self.project_root, &sid, new_title).map_err(|e| e.message)?;
-                let snap = self.build_snapshot(None);
+                set_session_title(&sh.project_root, &sid, new_title).map_err(|e| e.message)?;
+                let snap = sh.build_snapshot(None, None);
                 let notice = t_for(
-                    self.locale,
+                    sh.locale,
                     MessageKey::TuiTitleUpdated,
                     &[("title", new_title.as_str().into())],
                 );
                 Ok((snap, notice))
             }
             TitleAction::Regenerate => {
-                let (mut cfg, _) = self.resolve_adapter_config()?;
+                let (mut cfg, _) = sh.resolve_adapter_config()?;
                 cfg.streaming = false;
                 cfg.default_web_search = false;
                 cfg.default_reasoning_tier = None;
@@ -1626,7 +2164,7 @@ impl TuiHostBridge for RealHostBridge {
                     .unwrap_or_default()
                     .as_millis() as i64;
                 let _ = maybe_generate_session_title(
-                    &self.project_root,
+                    &sh.project_root,
                     &sid,
                     &mut adapter,
                     &model_ref,
@@ -1635,13 +2173,13 @@ impl TuiHostBridge for RealHostBridge {
                     None,
                 )
                 .map_err(|e| e.message)?;
-                let snap = self.build_snapshot(None);
+                let snap = sh.build_snapshot(None, None);
                 let display = snap
                     .title
                     .clone()
                     .unwrap_or_else(|| "(untitled)".to_owned());
                 let notice = t_for(
-                    self.locale,
+                    sh.locale,
                     MessageKey::TuiTitleUpdated,
                     &[("title", display.into())],
                 );
@@ -1658,19 +2196,23 @@ impl TuiHostBridge for RealHostBridge {
         question: &str,
         cancel: CancelToken,
     ) -> Result<(), String> {
-        let (mut adapter_cfg, _) = self.resolve_adapter_config()?;
+        let sh = self
+            .shared
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let (mut adapter_cfg, _) = sh.resolve_adapter_config()?;
         adapter_cfg.streaming = false;
         adapter_cfg.default_web_search = false;
         adapter_cfg.default_reasoning_tier = None;
-        let side_prompt = load_side_question_prompt(&self.project_root);
+        let side_prompt = load_side_question_prompt(&sh.project_root);
         let built = build_side_question_request(exchange_id, &frozen, question, Some(&side_prompt));
         let tx = self.event_tx.clone();
         let sid = session_id.to_owned();
         let ex_id = exchange_id.to_owned();
+        let project_root = sh.project_root;
 
-        let project_root = self.project_root.clone();
-
-        // Isolated detached thread: NEVER locks `HostRuntime` or mutates session state.
+        // Isolated detached thread: NEVER locks `turn_host` or mutates session state.
         thread::spawn(move || {
             let result = (|| -> Result<vesicle_agent_loop::provider::VesicleResponse, String> {
                 if cancel.is_cancelled() {
@@ -1696,32 +2238,38 @@ impl TuiHostBridge for RealHostBridge {
     }
 
     fn list_artifacts(&mut self) -> Result<Vec<SidebarArtifact>, String> {
-        Ok(project_sidebar_artifacts(&self.project_root))
+        let root = self
+            .shared
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .project_root
+            .clone();
+        Ok(project_sidebar_artifacts(&root))
     }
 
     fn preview_artifact(&mut self, target: &str) -> Result<String, String> {
-        let entry = resolve_artifact_target(&self.project_root, target)?;
-        let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let sh = self.shared.read().unwrap_or_else(|e| e.into_inner());
+        let entry = resolve_artifact_target(&sh.project_root, target)?;
         let assets = AssetStack::new(
-            guard.host.selection(),
-            guard.host.project_root(),
-            guard.host.user_config_dir(),
-            guard.host.bundle_dir(),
+            &sh.selection,
+            &sh.project_root,
+            &sh.user_config_dir,
+            &sh.bundle_dir,
         );
-        let preview = load_artifact_preview(&self.project_root, &assets, entry, false)?;
+        let preview = load_artifact_preview(&sh.project_root, &assets, entry, false)?;
         Ok(preview.content.preview)
     }
 
     fn validate_artifact(&mut self, target: &str) -> Result<String, String> {
-        let entry = resolve_artifact_target(&self.project_root, target)?;
-        let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let sh = self.shared.read().unwrap_or_else(|e| e.into_inner());
+        let entry = resolve_artifact_target(&sh.project_root, target)?;
         let assets = AssetStack::new(
-            guard.host.selection(),
-            guard.host.project_root(),
-            guard.host.user_config_dir(),
-            guard.host.bundle_dir(),
+            &sh.selection,
+            &sh.project_root,
+            &sh.user_config_dir,
+            &sh.bundle_dir,
         );
-        let preview = load_artifact_preview(&self.project_root, &assets, entry, true)?;
+        let preview = load_artifact_preview(&sh.project_root, &assets, entry, true)?;
         serde_json::to_string_pretty(&preview.validation).map_err(|e| e.to_string())
     }
 
@@ -1730,23 +2278,63 @@ impl TuiHostBridge for RealHostBridge {
         bytes: &[u8],
         media_type: &str,
     ) -> Result<ComposerAttachment, String> {
-        let stored = store_attachment(
-            &self.project_root,
-            bytes,
-            media_type,
-            "clipboard",
-            "clipboard.png",
-        )
-        .map_err(|e| e.code.to_owned())?;
+        let root = self
+            .shared
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .project_root
+            .clone();
+        let ext = match media_type {
+            "image/jpeg" => "jpg",
+            "image/webp" => "webp",
+            "image/gif" => "gif",
+            _ => "png",
+        };
+        let filename = format!("clipboard.{ext}");
+        let stored = store_attachment(&root, bytes, media_type, "clipboard", &filename)
+            .map_err(|e| e.code.to_owned())?;
         let id = stored["id"].as_str().unwrap_or("clipboard-img").to_owned();
+        let path = stored["path"].as_str().map(str::to_owned);
+        self.ingested_attachments.insert(id.clone(), stored);
         Ok(ComposerAttachment {
             id,
             media_type: media_type.to_owned(),
             bytes: bytes.len(),
             source: "clipboard".to_owned(),
-            filename: Some("clipboard.png".to_owned()),
-            source_path: None,
+            filename: Some(filename),
+            source_path: path,
         })
+    }
+}
+
+fn pending_from_run_result(result: &RunPromptResult) -> Option<PendingHostInteraction> {
+    match result {
+        RunPromptResult::NeedsPermission { request, .. } => {
+            Some(PendingHostInteraction::Permission(request.clone()))
+        }
+        RunPromptResult::NeedsUser {
+            gate, tool_call_id, ..
+        } => Some(PendingHostInteraction::Gate {
+            gate: gate.clone(),
+            tool_call_id: tool_call_id.clone(),
+        }),
+        RunPromptResult::NeedsUserQuestion {
+            question,
+            tool_call_id,
+            ..
+        } => Some(PendingHostInteraction::Question {
+            question: question.clone(),
+            tool_call_id: tool_call_id.clone(),
+        }),
+        RunPromptResult::NeedsEngineSwitch {
+            request,
+            tool_call_id,
+            ..
+        } => Some(PendingHostInteraction::EngineSwitch {
+            request: request.clone(),
+            tool_call_id: tool_call_id.clone(),
+        }),
+        RunPromptResult::Complete { .. } => None,
     }
 }
 
