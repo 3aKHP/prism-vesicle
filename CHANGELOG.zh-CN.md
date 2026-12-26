@@ -10,6 +10,8 @@
 
 ### 新增
 
+- **Rust S4 交互式 TUI、Workspace 工作台、引导配置向导与中英双语本地化。** 新增 `rust/i18n`（`vesicle-i18n`）、`rust/tui`（`vesicle-tui`）与 `rust/setup`（`vesicle-setup`），在不引入任何新外部依赖的前提下将 Rust 工作区扩展至 25 个 crate，并通过解耦的 `TuiHostBridge` 契约将 `vesicle-rust-dev tui`、`vesicle-rust-dev setup` 与 `vesicle-rust-dev debug markdown-runtime` 接入真实 `HostRuntime`。覆盖启动语言解析（`--lang`、`settings.yaml language`、`VESICLE_LANG`、`LC_ALL`、`LANG`）、基于 `pulldown-cmark` 严格双波浪线渲染的 Chat 外壳、多行输入器、原生剪贴板文本与图片粘贴、全部 25 个斜杠命令、参数补全、FIFO 队列与 Escape 接管、回合焦点、`/btw`、带 `Ctrl+O` 优先权和 Workspace 待决条的统一底部决策面板／选择器／阅读视图、完整 Workspace B3/B4/B5 编辑、`.vesicle/trash/` 文件管理、页内校验与外部编辑器挂起恢复移交、带一次性项目启动的事务化 28 步引导配置，以及 Linux PTY（`scripts/smoke/migration/rust-s4-tui-pty.py`）和原生 Windows ConPTY（`scripts/smoke/migration/rust-s4-tui-conpty.py`）双平台 CI 门禁。人工终端实机观察（H4）与打包切换（S5）仍为后续阶段；稳定版 `vesicle` 命令继续使用 TypeScript。
+
 - **Rust S3 跨域恢复门禁与统一宿主运行时。** 在 `vesicle-rust-dev` 中新增基于真实 Registry 装配的 `HostRuntime`，将供应商、MCP、Skills、SubAgents、Quality Guard、Stage、上下文压缩、进程管理与实时标题生成统一纳入同一会话与工具面边界，并新增双平台 CI 冒烟门禁（`bun scripts/smoke/migration/rust-s3-cross-domain.ts`），与 TypeScript `loadSessionSnapshot` 对拍六项跨域恢复场景。
 
 - **Rust 真实供应商适配器、Responses Profile、代理、远端压缩与 Tavily 搜索工具。** 新增 `rust/providers`（`vesicle-providers`），实现 `openai-chat-compatible`、`anthropic-messages`、`gemini-generate-content` 与全部六个 `openai-responses` Profile（`openai-public`、`codex-beta-2026-02-06`、`codex-http-relay`、`mimo-subset-2026-07-30`、`deepseek-subset-2026-07-31`、`deepseek-subset-2026-08-19`）、持久 WebSocket 与 HTTP 回退、`VESICLE_PROVIDER_PROXY` HTTP/CONNECT 代理与脱敏诊断（WebSocket CONNECT 支持 `http://` 代理，`https://` 代理快速失败回退到 HTTP）、带属主缓存的 Responses 远端压缩 v2（`standalone -> 404 -> inline`）、内置搜索门控，以及全部五项 Tavily 宿主工具与搜索互斥。

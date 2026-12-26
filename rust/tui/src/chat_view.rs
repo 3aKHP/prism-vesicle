@@ -347,9 +347,11 @@ pub fn render_splash(
     }
 }
 
-/// Returns `true` only while the transcript has no conversation items and no
-/// in-flight stream. Compacted history retains a host `is_compact_summary`
-/// record, ensuring the empty hero never reappears over compacted transcripts.
+/// Returns `true` only while the transcript has no conversation items, no
+/// multiline command output (such as `/help` or `/context`), and no in-flight
+/// stream. Single-line startup notices stay above the hero; compacted history
+/// retains `is_compact_summary`, ensuring the empty hero never reappears over
+/// compacted transcripts.
 pub fn should_show_empty_hero(
     items: &[TranscriptItem],
     streaming_reasoning: &str,
@@ -358,7 +360,13 @@ pub fn should_show_empty_hero(
     if !streaming_reasoning.trim().is_empty() || !streaming_assistant.trim().is_empty() {
         return false;
     }
-    !items.iter().any(TranscriptItem::is_conversation_item)
+    !items.iter().any(|item| {
+        item.is_conversation_item()
+            || matches!(
+                &item.body,
+                TranscriptBody::System { text, .. } if text.contains('\n')
+            )
+    })
 }
 
 /// Render the static empty-session hero (`brand::COMPACT_MARK`, wordmark,
@@ -378,17 +386,19 @@ pub fn render_empty_hero(
     let max_y = area.y.saturating_add(area.height);
 
     for notice in notices {
-        if y >= max_y {
-            return;
+        for raw_line in notice.lines() {
+            if y >= max_y {
+                return;
+            }
+            let line = Line::from(Span::styled(
+                truncate_line(raw_line, usize::from(area.width)),
+                Style::default().fg(palette.system),
+            ));
+            buf.set_line(area.x, y, &line, area.width);
+            y = y.saturating_add(1);
         }
-        let line = Line::from(Span::styled(
-            truncate_line(notice, usize::from(area.width)),
-            Style::default().fg(palette.system),
-        ));
-        buf.set_line(area.x, y, &line, area.width);
-        y = y.saturating_add(1);
     }
-    if !notices.is_empty() && y < max_y {
+    if y > area.y && y < max_y {
         y = y.saturating_add(1);
     }
 
@@ -1453,6 +1463,21 @@ mod tests {
         };
         assert!(should_show_empty_hero(
             std::slice::from_ref(&notice),
+            "",
+            ""
+        ));
+
+        let help_output = TranscriptItem {
+            id: "help-1".to_owned(),
+            role: TranscriptRole::System,
+            body: TranscriptBody::System {
+                text: "Commands:\n  /help  show this help".to_owned(),
+                is_error: false,
+                is_compact_summary: false,
+            },
+        };
+        assert!(!should_show_empty_hero(
+            &[notice.clone(), help_output],
             "",
             ""
         ));

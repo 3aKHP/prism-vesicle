@@ -212,6 +212,10 @@ jobs:
         if: steps.rust.outputs.enabled == 'true' && runner.os == 'Linux'
         timeout-minutes: 2
         run: python3 scripts/smoke/migration/rust-terminal-pty.py
+      - name: Exercise Rust S4 TUI and Setup under a Linux PTY
+        if: steps.rust.outputs.enabled == 'true' && runner.os == 'Linux'
+        timeout-minutes: 2
+        run: python3 scripts/smoke/migration/rust-s4-tui-pty.py
       - name: Install the Windows ConPTY smoke driver
         if: steps.rust.outputs.enabled == 'true' && runner.os == 'Windows'
         timeout-minutes: 2
@@ -221,6 +225,10 @@ jobs:
         if: steps.rust.outputs.enabled == 'true' && runner.os == 'Windows'
         timeout-minutes: 2
         run: python scripts/smoke/migration/rust-terminal-conpty.py
+      - name: Exercise Rust S4 TUI and Setup under native Windows ConPTY
+        if: steps.rust.outputs.enabled == 'true' && runner.os == 'Windows'
+        timeout-minutes: 2
+        run: python scripts/smoke/migration/rust-s4-tui-conpty.py
       - name: Run the H1 decision packet with the native Windows provider executable
         if: steps.rust.outputs.enabled == 'true' && runner.os == 'Windows'
         timeout-minutes: 2
