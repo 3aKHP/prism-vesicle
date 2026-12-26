@@ -85,6 +85,46 @@ pub(super) fn status() -> Result<String, InspectError> {
     Ok(report)
 }
 
+pub(super) fn status_json() -> Result<String, InspectError> {
+    let directory = user_directory().map_err(error)?;
+    let configuration = Path::new(&directory);
+    let bundle = bundled_root().map_err(error)?;
+    let project = project()?;
+    let selected = load_selection(&project, configuration, &bundle).map_err(error)?;
+    let assets = AssetStack::new(&selected, &project, configuration, &bundle);
+    let selection = if selected.managed {
+        "managed"
+    } else {
+        "bundled"
+    };
+    let layers: Vec<serde_json::Value> = assets
+        .layers()
+        .map_err(error)?
+        .into_iter()
+        .map(|layer| {
+            serde_json::json!({
+                "source": layer.source.label(),
+                "directory": layer.directory.display().to_string(),
+                "present": layer.files.is_some(),
+                "fileCount": layer.files.unwrap_or(0),
+            })
+        })
+        .collect();
+    let payload = serde_json::json!({
+        "bundledRoot": bundle.display().to_string(),
+        "layers": layers,
+        "activeBaseline": {
+            "selection": selection,
+            "packId": selected.identity.pack_id,
+            "packVersion": selected.identity.pack_version,
+            "manifestSha256": selected.identity.manifest_sha256,
+        }
+    });
+    serde_json::to_string_pretty(&payload)
+        .map(|json| format!("{json}\n"))
+        .map_err(|_| error("harness.output_failed"))
+}
+
 pub(super) fn materialize(path: &OsStr, global: bool) -> Result<String, InspectError> {
     let logical = path.to_str().ok_or_else(|| error("harness.invalid_path"))?;
     let directory = user_directory().map_err(error)?;

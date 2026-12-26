@@ -2181,7 +2181,9 @@ impl TuiHostBridge for RealHostBridge {
         let bundle_dir = match self.bundle_dir_override.clone() {
             Some(dir) => dir,
             None => {
-                if sh.project_root.join("harness-manifest.json").is_file() {
+                if !crate::runtime_paths::has_explicit_bundle_dir()
+                    && sh.project_root.join("harness-manifest.json").is_file()
+                {
                     sh.project_root.clone()
                 } else {
                     bundled_root().map_err(|c| c.to_owned())?

@@ -8,7 +8,6 @@ pub mod executor;
 pub mod surface;
 
 use std::{
-    env,
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
@@ -161,10 +160,7 @@ impl HostRuntime {
             Some(dir) => dir,
             None => resolve_bundle_root(&options.project_root)?,
         };
-        let host_assets_dir = env::var_os("VESICLE_HOST_ASSETS_DIR")
-            .filter(|value| !value.is_empty())
-            .map(PathBuf::from)
-            .unwrap_or_else(|| bundle_dir.join("host-assets"));
+        let host_assets_dir = crate::runtime_paths::resolve_host_assets_dir(&bundle_dir);
 
         let selection =
             load_selection(&options.project_root, &options.user_config_dir, &bundle_dir).map_err(
@@ -1201,7 +1197,9 @@ fn effective_permission_options(
 }
 
 fn resolve_bundle_root(project_root: &Path) -> Result<PathBuf, SessionError> {
-    if project_root.join("harness-manifest.json").is_file() {
+    if !crate::runtime_paths::has_explicit_bundle_dir()
+        && project_root.join("harness-manifest.json").is_file()
+    {
         return Ok(project_root.to_path_buf());
     }
     bundled_root().map_err(|code| SessionError::new(code, "Bundled Harness root is unavailable."))

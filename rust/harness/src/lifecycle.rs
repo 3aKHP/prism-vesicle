@@ -63,6 +63,16 @@ pub struct Selection {
 }
 
 pub fn bundled_root() -> Result<PathBuf, &'static str> {
+    if let Some(bundle_dir) = env::var_os("VESICLE_BUNDLE_DIR").filter(|value| !value.is_empty()) {
+        let candidate = PathBuf::from(bundle_dir);
+        return candidate
+            .join("harness-manifest.json")
+            .try_exists()
+            .ok()
+            .filter(|&exists| exists)
+            .map(|_| candidate)
+            .ok_or("harness.bundle_unavailable");
+    }
     let executable = env::current_exe().map_err(|_| "harness.bundle_unavailable")?;
     let directory = executable.parent().ok_or("harness.bundle_unavailable")?;
     // The shipped layout is beside the executable. Cargo's development

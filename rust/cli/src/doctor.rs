@@ -15,9 +15,10 @@ pub(super) fn run() -> Result<String, InspectError> {
     let configuration = user_directory().map_err(error)?;
     let project = env::current_dir().map_err(|_| error("config.project_unavailable"))?;
     let mut report = format!(
-        "Prism Vesicle Doctor\nRuntime: Rust {}\nProject: {}\n",
-        env!("CARGO_PKG_VERSION"),
-        project.display()
+        "Prism Vesicle Doctor\nRuntime: Rust {}\nProject: {}\nConfig: {}\n",
+        env!("VESICLE_PRODUCT_VERSION"),
+        project.display(),
+        configuration
     );
     let validation = validate_configuration().map_err(config_error)?;
     for result in &validation.results {
@@ -75,8 +76,15 @@ pub(super) fn run() -> Result<String, InspectError> {
 }
 
 fn skills(project: &Path, config: &Path, report: &mut String) {
-    let inspection =
-        resolve_filesystem_skills(project, config, &ResolveFilesystemSkillsOptions::default());
+    let host_assets = crate::runtime_paths::resolve_host_assets_dir_opt();
+    let inspection = resolve_filesystem_skills(
+        project,
+        config,
+        &ResolveFilesystemSkillsOptions {
+            host_assets_directory: host_assets.as_deref(),
+            ..ResolveFilesystemSkillsOptions::default()
+        },
+    );
     let shadowed = inspection
         .result
         .diagnostics
@@ -93,6 +101,109 @@ fn skills(project: &Path, config: &Path, report: &mut String) {
         inspection.result.skills.len(),
         inspection.result.invalid.len(),
     );
+}
+
+pub(super) fn run_json() -> Result<String, InspectError> {
+    let configuration = user_directory().map_err(error)?;
+    let config_path = Path::new(&configuration);
+    let project = env::current_dir().map_err(|_| error("config.project_unavailable"))?;
+    let validation = validate_configuration().map_err(config_error)?;
+
+    let provider_json = match (ProviderRegistry::load(), Dotenv::load()) {
+        (Ok(registry), Ok(env_file)) => match registry.select(
+            Some(&registry.default_provider),
+            Some(&registry.default_model),
+        ) {
+            Ok(selection) => {
+                let profile = selection.profile;
+                serde_json::json!({
+                    "available": true,
+                    "provider": printable(&profile.id),
+                    "protocol": profile.protocol,
+                    "model": printable(&selection.model.id),
+                    "baseUrl": diagnostic_origin(selection.base_url),
+                    "apiKeyAvailable": selection.credential(&env_file).is_some_and(|v| !v.is_empty()),
+                    "tavilyAvailable": env_file.effective_value("TAVILY_API_KEY").is_some_and(|v| !v.is_empty()),
+                    "proxy": provider_proxy_diagnostic(selection.base_url, &env_file),
+                })
+            }
+            Err(_) => serde_json::json!({ "available": false }),
+        },
+        _ => serde_json::json!({ "available": false }),
+    };
+
+    let permissions_json = permission_settings().ok().map(|permissions| {
+        serde_json::json!({
+            "mode": permissions.mode,
+            "exists": permissions.exists,
+            "shellExec": permissions.shell_exec,
+            "shellInterpreter": permissions.shell_interpreter,
+            "shellAvailable": permissions.available,
+        })
+    });
+
+    let harness_json = match bundled_root().and_then(|bundle| {
+        let selected = load_selection(&project, config_path, &bundle)?;
+        let stack = AssetStack::new(&selected, &project, config_path, &bundle);
+        let layers = stack.layers()?;
+        Ok((bundle, selected, layers))
+    }) {
+        Ok((bundle, selected, layers)) => serde_json::json!({
+            "available": true,
+            "selection": if selected.managed { "managed" } else { "bundled" },
+            "packId": selected.identity.pack_id,
+            "packVersion": selected.identity.pack_version,
+            "manifestSha256": selected.identity.manifest_sha256,
+            "bundledRoot": bundle.display().to_string(),
+            "layers": layers.iter().map(|layer| serde_json::json!({
+                "source": layer.source.label(),
+                "directory": layer.directory.display().to_string(),
+                "files": layer.files,
+            })).collect::<Vec<_>>(),
+        }),
+        Err(code) => serde_json::json!({
+            "available": false,
+            "error": code,
+        }),
+    };
+
+    let host_assets = crate::runtime_paths::resolve_host_assets_dir_opt();
+    let skill_inspection = resolve_filesystem_skills(
+        &project,
+        config_path,
+        &ResolveFilesystemSkillsOptions {
+            host_assets_directory: host_assets.as_deref(),
+            ..ResolveFilesystemSkillsOptions::default()
+        },
+    );
+    let shadowed = skill_inspection
+        .result
+        .diagnostics
+        .iter()
+        .filter(|diagnostic| diagnostic.kind == SkillDiagnosticKind::Shadowed)
+        .count();
+    let installed_count = read_active_index(config_path)
+        .ok()
+        .map(|index| index.entries.len());
+
+    let payload = serde_json::json!({
+        "runtime": format!("Rust {}", env!("VESICLE_PRODUCT_VERSION")),
+        "project": project.display().to_string(),
+        "config": configuration,
+        "validation": validation,
+        "provider": provider_json,
+        "permissions": permissions_json,
+        "harness": harness_json,
+        "skills": {
+            "valid": skill_inspection.result.skills.len(),
+            "invalid": skill_inspection.result.invalid.len(),
+            "shadowed": shadowed,
+            "installed": installed_count,
+        },
+    });
+    serde_json::to_string_pretty(&payload)
+        .map(|json| format!("{json}\n"))
+        .map_err(|_| error("doctor.output_failed"))
 }
 
 fn provider(report: &mut String) {

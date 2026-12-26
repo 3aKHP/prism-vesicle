@@ -10,6 +10,10 @@ publish.workspace = true
 name = "vesicle-rust-dev"
 path = "src/main.rs"
 
+[[bin]]
+name = "prism-vesicle"
+path = "src/product_main.rs"
+
 [lints]
 workspace = true
 
