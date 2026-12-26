@@ -20,5 +20,13 @@ serde_json.workspace = true
 tempfile.workspace = true
 unicode-segmentation.workspace = true
 unicode-width.workspace = true
+vesicle-agent-loop = { path = "../agent-loop" }
 vesicle-attachments = { path = "../attachments" }
+vesicle-compact = { path = "../compact" }
+vesicle-config = { path = "../config" }
 vesicle-i18n = { path = "../i18n" }
+vesicle-permissions = { path = "../permissions" }
+vesicle-providers = { path = "../providers" }
+vesicle-session = { path = "../session" }
+vesicle-stage = { path = "../stage" }
+vesicle-tools = { path = "../tools" }

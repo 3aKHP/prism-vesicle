@@ -1,13 +1,17 @@
 pub mod brand;
 pub mod chat_view;
 pub mod clipboard;
+pub mod commands;
 pub mod composer;
 pub mod format;
 pub mod layout;
 pub mod markdown;
+pub mod queue;
+pub mod side_question;
 pub mod terminal_title;
 pub mod theme;
 pub mod transcript;
+pub mod turn_focus;
 
 pub use brand::{
     COMPACT_MARK, LightCell, MarkRun, MarkVariant, PRIMARY_MARK, SPLASH_FADE_STEPS,
