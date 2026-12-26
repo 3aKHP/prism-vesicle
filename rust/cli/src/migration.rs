@@ -284,7 +284,12 @@ fn report_with_dirs<'a>(
     }
 
     let selection_fields = &snapshot["providerSelection"];
-    let registry = ProviderRegistry::load().ok();
+    let registry = match user_config_override {
+        Some(dir) => std::fs::read_to_string(dir.join("providers.yaml"))
+            .ok()
+            .and_then(|raw| ProviderRegistry::parse(&raw).ok()),
+        None => ProviderRegistry::load().ok(),
+    };
     let provider = registry.as_ref().and_then(|registry| {
         registry
             .select(
@@ -353,7 +358,14 @@ fn report_with_dirs<'a>(
         report.warn("serializer", "Image attachments could not be materialized; the serializer dry-run ran without them: The selected model does not declare capabilities.vision: true; image attachments were not sent.");
     }
     if let Some(tool) = snapshot["pendingPermission"]["toolName"].as_str()
-        && !permission_tool_is_available(tool, &profile, &provider, vision, fresh.count != 0)
+        && !permission_tool_is_available(
+            tool,
+            &profile,
+            &provider,
+            vision,
+            fresh.count != 0,
+            user_config_override,
+        )
     {
         report.warn("resume", format!("The pending permission request for \"{tool}\" is not part of the resolved tool surface; it will surface as a failed call on continuation."));
     }
@@ -374,13 +386,21 @@ fn permission_tool_is_available(
     provider: &ProviderConfig<'_>,
     vision: bool,
     skills: bool,
+    user_config_override: Option<&Path>,
 ) -> bool {
     // Migration preflight includes Agent definitions even when Stage has no built-ins.
     if prompt::AGENT_TOOLS.contains(&tool) {
         return true;
     }
-    let tavily =
-        Dotenv::load().is_ok_and(|dotenv| dotenv.effective_value("TAVILY_API_KEY").is_some());
+    let tavily = match user_config_override {
+        Some(dir) => std::fs::read_to_string(dir.join(".env"))
+            .ok()
+            .and_then(|raw| Dotenv::parse(&raw).ok())
+            .is_some_and(|dotenv| dotenv.effective_value("TAVILY_API_KEY").is_some()),
+        None => {
+            Dotenv::load().is_ok_and(|dotenv| dotenv.effective_value("TAVILY_API_KEY").is_some())
+        }
+    };
     let admits_search = match provider.profile.protocol.as_str() {
         "gemini-generate-content" => true,
         "openai-responses" => matches!(

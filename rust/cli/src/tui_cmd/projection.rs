@@ -736,7 +736,7 @@ pub fn parse_diff_stats(value: &Value) -> Option<RewindDiffStats> {
 }
 
 /// Convert a migration preflight JSON report into `MigrationPreflightReport`
-/// whenever Harness identity differs (`from` vs `to`) or preflight reports findings.
+/// whenever the recorded Harness identity differs from the active baseline.
 pub fn project_migration_preflight(
     session_id: &str,
     engine: &str,
@@ -755,18 +755,21 @@ pub fn project_migration_preflight(
             f.pack_id != t.pack_id
                 || f.pack_version != t.pack_version
                 || report["from"]["manifestSha256"] != report["to"]["manifestSha256"]
+                || report["from"]["adapterId"] != report["to"]["adapterId"]
+                || report["from"]["adapterVersion"] != report["to"]["adapterVersion"]
+                || report["from"]["adapterHash"] != report["to"]["adapterHash"]
         }
-        (None, Some(_)) => report["from"].is_null() && report["verdict"] != "clean",
+        (None, Some(_)) => true,
         _ => false,
     };
+    if !harness_mismatch {
+        return None;
+    }
     let verdict = match report["verdict"].as_str() {
         Some("blocking") => MigrationVerdict::Blocking,
         Some("warning") => MigrationVerdict::Warning,
         _ => MigrationVerdict::Clean,
     };
-    if !harness_mismatch && verdict == MigrationVerdict::Clean {
-        return None;
-    }
 
     let findings = report["findings"]
         .as_array()
