@@ -2771,6 +2771,7 @@ dependencies = [
  "vesicle-session",
  "vesicle-stage",
  "vesicle-tools",
+ "vesicle-validators",
 ]
 
 [[package]]

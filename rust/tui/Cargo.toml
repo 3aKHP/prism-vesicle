@@ -30,3 +30,4 @@ vesicle-providers = { path = "../providers" }
 vesicle-session = { path = "../session" }
 vesicle-stage = { path = "../stage" }
 vesicle-tools = { path = "../tools" }
+vesicle-validators = { path = "../validators" }
