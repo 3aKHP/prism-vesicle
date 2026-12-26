@@ -246,6 +246,30 @@ describe("Rust RC thin-Node launcher resolution", () => {
       expect(missing.message).toContain("portable");
     }
   });
+
+  test("spawning node bin/vesicle-rust-launcher.mjs with unsupported platform exits 1 with actionable stderr and zero stack trace", async () => {
+    const launcherPath = join(REPO_ROOT, "bin", "vesicle-rust-launcher.mjs");
+    const child = Bun.spawn(["node", launcherPath, "--version"], {
+      cwd: REPO_ROOT,
+      env: {
+        ...process.env,
+        VESICLE_LAUNCHER_PLATFORM: "freebsd-x64",
+      },
+      stdin: "ignore",
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([
+      new Response(child.stdout).text(),
+      new Response(child.stderr).text(),
+      child.exited,
+    ]);
+    expect(exitCode).toBe(1);
+    expect(stdout).toBe("");
+    expect(stderr).toContain("freebsd-x64");
+    expect(stderr).toContain("Supported platform keys:");
+    expect(stderr).not.toMatch(/at\s+file:\/\/|node:internal|\n\s+at\s+/);
+  });
 });
 
 describe("Rust RC platform matrix honesty", () => {

@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { delimiter, dirname, join, resolve } from "node:path";
 import { buildRustNpmRcPackage } from "../../build/build-rust-npm-rc.ts";
 import {
+  type BuildProfile,
   binaryFileNameForPlatform,
   buildCargoProductBinary,
   buildRustRelease,
@@ -33,9 +34,7 @@ const PASSTHROUGH_ENV_KEYS = [
   "APPDATA",
   "LOCALAPPDATA",
   "SystemRoot",
-  "SYSTEMROOT",
   "ComSpec",
-  "COMSPEC",
   "PATHEXT",
   "WINDIR",
   "LANG",
@@ -46,15 +45,15 @@ const PASSTHROUGH_ENV_KEYS = [
   "TMPDIR",
 ] as const;
 
-const FORBIDDEN_NPM_PACKAGES = [
-  "@3akhp/opentui-",
-  "@opentui/",
-  "solid-js",
-  "@babel/",
-  "web-tree-sitter",
-  "@modelcontextprotocol/",
-  "bun",
-] as const;
+const FORBIDDEN_NPM_PACKAGE_PATTERNS: readonly { label: string; pattern: RegExp }[] = [
+  { label: "@3akhp/opentui-*", pattern: /(?:^|[\s/\\])@3akhp\/opentui-[a-z0-9-]+@/ },
+  { label: "@opentui/*", pattern: /(?:^|[\s/\\])@opentui\/[a-z0-9-]+@/ },
+  { label: "solid-js", pattern: /(?:^|[\s/\\])solid-js@/ },
+  { label: "@babel/*", pattern: /(?:^|[\s/\\])@babel\/[a-z0-9-]+@/ },
+  { label: "web-tree-sitter", pattern: /(?:^|[\s/\\])web-tree-sitter@/ },
+  { label: "@modelcontextprotocol/*", pattern: /(?:^|[\s/\\])@modelcontextprotocol\/[a-z0-9-]+@/ },
+  { label: "bun", pattern: /(?:^|[\s/\\])bun@/ },
+];
 
 const SECRET_CANARY = "sk-s5-portable-secret-canary-do-not-print";
 const URL_SECRET_CANARY = "s5-url-secret-canary";
@@ -226,6 +225,19 @@ function buildHermeticEnv(options: {
       }
     }
   }
+  return env;
+}
+
+function buildNpmCliEnv(npmCache: string): Record<string, string> {
+  const env: Record<string, string> = {};
+  for (const [key, value] of Object.entries(process.env)) {
+    if (value === undefined) continue;
+    if (/^vesicle_/i.test(key)) continue;
+    env[key] = value;
+  }
+  env.npm_config_cache = npmCache;
+  env.npm_config_update_notifier = "false";
+  env.npm_config_fund = "false";
   return env;
 }
 
@@ -421,7 +433,9 @@ function assertCleanNpmTree(label: string, result: SpawnOutput): void {
     result.exitCode === 0 && !/invalid|extraneous|ELSPROBLEMS/i.test(combined),
     `${label} is not clean (exit ${result.exitCode}):\n${combined.slice(-4000)}`,
   );
-  const foundForbidden = FORBIDDEN_NPM_PACKAGES.filter((pkg) => combined.includes(pkg));
+  const foundForbidden = FORBIDDEN_NPM_PACKAGE_PATTERNS.filter(({ pattern }) => pattern.test(combined)).map(
+    ({ label: pkgLabel }) => pkgLabel,
+  );
   assert(
     foundForbidden.length === 0,
     `${label} unexpectedly contains legacy TS/OpenTUI/Bun dependencies: ${foundForbidden.join(", ")}\n${combined.slice(-4000)}`,
@@ -499,9 +513,14 @@ async function assertNpmCliConsumer(options: {
   );
 }
 
-function parseCliArgs(argv: string[]): { binary?: string; version?: string } {
+function inferBuildProfile(binaryPath: string): BuildProfile {
+  return /(?:^|[\\/])release[\\/]/i.test(binaryPath) ? "release" : "debug";
+}
+
+function parseCliArgs(argv: string[]): { binary?: string; version?: string; profile?: BuildProfile } {
   let binary: string | undefined;
   let version: string | undefined;
+  let profile: BuildProfile | undefined;
   for (let index = 0; index < argv.length; index += 1) {
     const token = argv[index];
     if (token === "--binary") {
@@ -514,16 +533,23 @@ function parseCliArgs(argv: string[]): { binary?: string; version?: string } {
       if (!value) throw new Error("--version requires a semver string.");
       version = validateSemver(value);
       index += 1;
+    } else if (token === "--profile") {
+      const value = argv[index + 1];
+      if (value !== "release" && value !== "debug") {
+        throw new Error(`--profile must be "release" or "debug", got "${value ?? ""}".`);
+      }
+      profile = value;
+      index += 1;
     } else if (token === "--help" || token === "-h") {
       console.log(
-        "Usage: bun run scripts/smoke/migration/rust-s5-portable-and-npm.ts [--binary <path>] [--version <semver>]",
+        "Usage: bun run scripts/smoke/migration/rust-s5-portable-and-npm.ts [--binary <path>] [--version <semver>] [--profile release|debug]",
       );
       process.exit(0);
     } else {
       throw new Error(`Unknown option: ${token}`);
     }
   }
-  return { binary, version };
+  return { binary, version, profile };
 }
 
 async function main(): Promise<void> {
@@ -565,7 +591,7 @@ async function main(): Promise<void> {
     const release = await buildRustRelease({
       repoRoot,
       version: expectedVersion,
-      profile: "debug",
+      profile: cliArgs.profile ?? inferBuildProfile(binaryPath),
       outDir: releaseOutDir,
       binaryPath,
     });
@@ -918,16 +944,9 @@ async function main(): Promise<void> {
     });
     const pureNodePath = await buildPureNodePath(workRoot, repoRoot, realNodeExe);
 
-    // npm CLI runs with the host PATH so npm itself is reachable; installed `vesicle` runs strictly on pureNodePath!
-    const npmCliEnv: Record<string, string> = {
-      ...buildHermeticEnv({
-        pathValue: process.env.PATH ?? "",
-        configDir,
-      }),
-      npm_config_cache: npmCache,
-      npm_config_update_notifier: "false",
-      npm_config_fund: "false",
-    };
+    // npm CLI preserves proxy/CA/registry/Windows SystemDrive env (minus VESICLE_*);
+    // installed `vesicle` execution stays strictly under buildHermeticEnv + pureNodePath.
+    const npmCliEnv = buildNpmCliEnv(npmCache);
 
     const globalExecutable = npmBinPath(globalPrefix, true);
     const localExecutable = npmBinPath(join(localProject, "node_modules"), false);

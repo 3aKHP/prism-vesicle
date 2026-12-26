@@ -90,11 +90,11 @@ export function normalizePosixPath(value: string): string {
 
 export function assertPortableEntryAllowlist(relativePaths: string[], binaryName: string): void {
   const allowedTopLevel = new Set<string>([...PORTABLE_TOP_LEVEL_SHARED, binaryName]);
+  const normalized = relativePaths.map((entry) => normalizePosixPath(entry).replace(/^\.\/+/, ""));
   const unexpectedTopLevel: string[] = [];
   const forbidden: string[] = [];
 
-  for (const rawPath of relativePaths) {
-    const posixPath = normalizePosixPath(rawPath).replace(/^\.\/+/, "");
+  for (const posixPath of normalized) {
     const topLevel = posixPath.split("/")[0] ?? "";
     if (!allowedTopLevel.has(topLevel)) {
       unexpectedTopLevel.push(posixPath);
@@ -111,14 +111,14 @@ export function assertPortableEntryAllowlist(relativePaths: string[], binaryName
     throw new Error(`Staged portable release contains non-allowlisted paths: ${unexpectedTopLevel.join(", ")}`);
   }
 
-  const normalizedSet = new Set(relativePaths.map((entry) => normalizePosixPath(entry)));
+  const normalizedSet = new Set(normalized);
   for (const required of [binaryName, "harness-manifest.json", "LICENSE"]) {
     if (!normalizedSet.has(required)) {
       throw new Error(`Staged portable release is missing required file: ${required}`);
     }
   }
   for (const requiredPrefix of ["assets/", "host-assets/"]) {
-    if (!relativePaths.some((entry) => normalizePosixPath(entry).startsWith(requiredPrefix))) {
+    if (!normalized.some((entry) => entry.startsWith(requiredPrefix))) {
       throw new Error(`Staged portable release is missing required directory contents: ${requiredPrefix}`);
     }
   }
@@ -150,7 +150,7 @@ export async function resolveCargoBinaryPath(
   platform: NodeJS.Platform = process.platform,
 ): Promise<string> {
   const targetDir = process.env.CARGO_TARGET_DIR?.trim()
-    ? resolve(process.env.CARGO_TARGET_DIR.trim())
+    ? resolve(repoRoot, process.env.CARGO_TARGET_DIR.trim())
     : join(repoRoot, "target");
   return join(targetDir, profile, binaryFileNameForPlatform(platform));
 }

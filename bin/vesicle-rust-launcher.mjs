@@ -153,19 +153,23 @@ function formatActionableError({ reason, platformKey, platform, arch, optionalPa
   ].join("\n");
 }
 
+function canonicalizePath(targetPath) {
+  const nativeRealpath = realpathSync.native ?? realpathSync;
+  try {
+    return nativeRealpath(targetPath);
+  } catch {
+    return resolve(targetPath);
+  }
+}
+
 export function resolveNativeBinary(options = {}) {
-  const packageRoot = resolve(
-    options.packageRoot ?? resolve(dirname(fileURLToPath(import.meta.url)), ".."),
-  );
+  const packageRoot = options.packageRoot
+    ? resolve(options.packageRoot)
+    : resolve(dirname(canonicalizePath(fileURLToPath(import.meta.url))), "..");
   const platform = options.platform ?? process.platform;
   const arch = options.arch ?? process.arch;
   const env = options.env ?? process.env;
-  const isFile =
-    typeof options.isFile === "function"
-      ? options.isFile
-      : typeof options.existsSync === "function"
-        ? options.existsSync
-        : defaultIsFile;
+  const isFile = typeof options.isFile === "function" ? options.isFile : defaultIsFile;
 
   const platformKey = computePlatformKey({
     platform,
@@ -255,11 +259,12 @@ function isExecutedDirectly() {
   if (!entryArg) {
     return false;
   }
-  try {
-    return realpathSync(entryArg) === realpathSync(fileURLToPath(import.meta.url));
-  } catch {
-    return resolve(entryArg) === fileURLToPath(import.meta.url);
+  const entryPath = canonicalizePath(entryArg);
+  const modulePath = canonicalizePath(fileURLToPath(import.meta.url));
+  if (process.platform === "win32") {
+    return entryPath.toLowerCase() === modulePath.toLowerCase();
   }
+  return entryPath === modulePath;
 }
 
 function exitCodeForSignal(signal) {
@@ -275,10 +280,10 @@ function runCli() {
   }
 
   const childEnv = { ...process.env };
-  if (!childEnv.VESICLE_BUNDLE_DIR) {
+  if (!process.env.VESICLE_BUNDLE_DIR) {
     childEnv.VESICLE_BUNDLE_DIR = resolved.packageRoot;
   }
-  if (!childEnv.VESICLE_HOST_ASSETS_DIR) {
+  if (!process.env.VESICLE_HOST_ASSETS_DIR) {
     childEnv.VESICLE_HOST_ASSETS_DIR = join(resolved.packageRoot, "host-assets");
   }
 

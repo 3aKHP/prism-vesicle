@@ -357,9 +357,14 @@ export async function buildRustNpmRcPackage(options: BuildRustNpmRcOptions): Pro
   }
 
   const packedPaths = packResult.files.map((file) => file.path);
-  validateNpmTarballPaths(packedPaths, spec.key);
-
   const tarballPath = join(outDir, packResult.filename);
+  try {
+    validateNpmTarballPaths(packedPaths, spec.key);
+  } catch (error) {
+    await rm(tarballPath, { force: true }).catch(() => undefined);
+    throw error;
+  }
+
   const tarballInfo = await stat(tarballPath).catch(() => null);
   if (!tarballInfo?.isFile()) {
     throw new Error(`Expected npm RC tarball was not found at ${tarballPath}.`);
