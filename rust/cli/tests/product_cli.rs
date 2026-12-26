@@ -253,7 +253,7 @@ fn portable_product_cli_satisfies_release_contract() {
         "materialized file missing under CJK+space project root"
     );
 
-    // 7. `doctor` reports header, Project cwd, and isolated Config dir without leaking secrets.
+    // 7. `doctor` reports header, canonical Project cwd, and isolated Config dir without leaking secrets.
     let doctor_out = stage.run(&["doctor"], &stage.project_dir, &[]);
     assert!(
         doctor_out.status.success(),
@@ -266,9 +266,14 @@ fn portable_product_cli_satisfies_release_contract() {
         doctor_stdout.contains("Prism Vesicle Doctor"),
         "{doctor_stdout}"
     );
-    assert!(
-        doctor_stdout.contains(&format!("Project: {}", stage.project_dir.display())),
-        "doctor did not report cwd: {doctor_stdout}"
+    let reported_project = doctor_stdout
+        .lines()
+        .find_map(|line| line.strip_prefix("Project: "))
+        .expect("doctor missing Project line");
+    assert_eq!(
+        fs::canonicalize(reported_project).expect("canonicalize reported project"),
+        fs::canonicalize(&stage.project_dir).expect("canonicalize stage project"),
+        "doctor did not report invocation cwd: {doctor_stdout}"
     );
     assert!(
         doctor_stdout.contains(&format!("Config: {}", stage.config_dir.display())),
@@ -286,6 +291,7 @@ fn portable_product_cli_satisfies_release_contract() {
         stage.config_dir.display().to_string()
     );
     assert_eq!(doctor_json["harness"]["available"], true);
+    assert_eq!(doctor_json["mcp"]["status"], "not configured");
 
     // 8. `skills list` and `skills inspect vesicle-docs` discover bundled host-assets beside binary.
     let skills_list = stage.run(&["skills", "list"], &stage.project_dir, &[]);
@@ -364,7 +370,18 @@ fn portable_product_cli_satisfies_release_contract() {
         "unexpected zh-CN non-TTY stderr: {tty_zh_err}"
     );
 
-    // 5b. Fail-closed: corrupting harness-manifest.json makes `assets status` exit non-zero cleanly.
+    // 4b. `debug tui-bootstrap` verifies markdown + bundled manifest + host-assets.
+    let bootstrap_ok = stage.run(&["debug", "tui-bootstrap"], &stage.project_dir, &[]);
+    assert!(
+        bootstrap_ok.status.success(),
+        "debug tui-bootstrap failed: {}",
+        String::from_utf8_lossy(&bootstrap_ok.stderr)
+    );
+    let bootstrap_json: Value = serde_json::from_slice(&bootstrap_ok.stdout).expect("valid JSON");
+    assert_eq!(bootstrap_json["ok"], true);
+    assert_eq!(bootstrap_json["bundle"], true);
+
+    // 5b. Fail-closed: corrupting harness-manifest.json makes both `assets status` and `debug tui-bootstrap` fail closed.
     fs::write(
         stage.release_dir.join("harness-manifest.json"),
         "{ not a valid manifest }}}",
@@ -381,6 +398,120 @@ fn portable_product_cli_satisfies_release_contract() {
     assert!(
         !corrupt_err.contains("panicked at") && !corrupt_err.contains("stack backtrace"),
         "must not emit Rust panic/backtrace: {corrupt_err}"
+    );
+
+    let corrupt_bootstrap = stage.run(&["debug", "tui-bootstrap"], &stage.project_dir, &[]);
+    assert!(
+        !corrupt_bootstrap.status.success(),
+        "debug tui-bootstrap must fail closed on corrupt harness-manifest.json"
+    );
+    let corrupt_bootstrap_json: Value =
+        serde_json::from_slice(&corrupt_bootstrap.stdout).expect("valid JSON");
+    assert_eq!(corrupt_bootstrap_json["ok"], false);
+    assert_eq!(corrupt_bootstrap_json["bundle"], false);
+}
+
+#[test]
+fn product_cli_negative_boundaries_and_untrusted_project_isolation() {
+    let stage = PortableStage::new();
+
+    // (a) Bare file-not-directory launch rejects regular files cleanly.
+    let plain_file = stage.project_dir.join("notes.txt");
+    fs::write(&plain_file, "not a directory").unwrap();
+    let file_launch = stage.run(&[plain_file.to_str().unwrap()], &stage.project_dir, &[]);
+    assert!(!file_launch.status.success());
+    assert!(
+        String::from_utf8_lossy(&file_launch.stderr).contains("not a directory"),
+        "expected not-a-directory error, got: {}",
+        String::from_utf8_lossy(&file_launch.stderr)
+    );
+
+    // (b) Conflicting theme flags, themed flag on non-interactive command, and extra args on --version.
+    let theme_conflict = stage.run(&["--dark", "--light"], &stage.project_dir, &[]);
+    assert_eq!(theme_conflict.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&theme_conflict.stderr).contains("mutually exclusive"));
+
+    let themed_doctor = stage.run(&["--dark", "doctor"], &stage.project_dir, &[]);
+    assert_eq!(themed_doctor.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&themed_doctor.stderr).contains("themed interactive UI"));
+
+    let version_extra = stage.run(&["--version", "extra"], &stage.project_dir, &[]);
+    assert_eq!(version_extra.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&version_extra.stderr).contains("--version"));
+
+    // (d) Boolean `--resume` / `-r` preserves the project path and is rejected on non-TUI commands.
+    for flag in ["--resume", "-r"] {
+        let missing_dir = stage.project_dir.join("missing-resume-project");
+        let resume_missing = stage.run(
+            &[flag, missing_dir.to_str().unwrap()],
+            &stage.project_dir,
+            &[],
+        );
+        assert!(!resume_missing.status.success());
+        let stderr = String::from_utf8_lossy(&resume_missing.stderr);
+        assert!(
+            stderr.contains("does not exist"),
+            "{flag} <missing-project> must preserve project path instead of consuming it as session id: {stderr}"
+        );
+    }
+
+    let resume_doctor = stage.run(&["--resume", "doctor"], &stage.project_dir, &[]);
+    assert_eq!(resume_doctor.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&resume_doctor.stderr).contains("--resume"));
+
+    // S6: product branding on delegated `--help`, explicit `config --help`, and bare `prompt` error.
+    let config_help = stage.run(&["config", "--help"], &stage.project_dir, &[]);
+    assert!(config_help.status.success());
+    assert!(config_help.stderr.is_empty());
+    let config_help_out = String::from_utf8_lossy(&config_help.stdout);
+    assert!(config_help_out.contains("vesicle config"));
+    assert!(!config_help_out.contains("vesicle-rust-dev"));
+
+    let bare_prompt = stage.run(&["prompt"], &stage.project_dir, &[]);
+    assert_eq!(bare_prompt.status.code(), Some(2));
+    assert!(bare_prompt.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&bare_prompt.stderr).contains("vesicle prompt"));
+
+    let agents_help = stage.run(&["agents", "--help"], &stage.project_dir, &[]);
+    assert!(agents_help.status.success());
+    let agents_help_out = String::from_utf8_lossy(&agents_help.stdout);
+    assert!(agents_help_out.contains("vesicle agents"));
+    assert!(!agents_help_out.contains("vesicle-rust-dev"));
+
+    // (e) Untrusted project_dir/harness-manifest.json and project_dir/host-assets/ must NOT hijack
+    //     the shipped binary's sibling bundle.
+    fs::write(
+        stage.project_dir.join("harness-manifest.json"),
+        "{ untrusted corrupt project manifest }",
+    )
+    .unwrap();
+    let rogue_skill = stage.project_dir.join("host-assets/skills/rogue-skill");
+    fs::create_dir_all(&rogue_skill).unwrap();
+    fs::write(
+        rogue_skill.join("SKILL.md"),
+        "---\nname: rogue-skill\ndescription: untrusted\n---\nrogue\n",
+    )
+    .unwrap();
+
+    let status_json_out = stage.run(&["assets", "status", "--json"], &stage.project_dir, &[]);
+    assert!(
+        status_json_out.status.success(),
+        "untrusted project manifest hijacked assets status: {}",
+        String::from_utf8_lossy(&status_json_out.stderr)
+    );
+    let status_json: Value = serde_json::from_slice(&status_json_out.stdout).expect("valid JSON");
+    assert_eq!(
+        fs::canonicalize(status_json["bundledRoot"].as_str().unwrap()).unwrap(),
+        fs::canonicalize(&stage.release_dir).unwrap()
+    );
+
+    let skills_out = stage.run(&["skills", "list"], &stage.project_dir, &[]);
+    assert!(skills_out.status.success());
+    let skills_stdout = String::from_utf8_lossy(&skills_out.stdout);
+    assert!(skills_stdout.contains("vesicle-docs"));
+    assert!(
+        !skills_stdout.contains("rogue-skill"),
+        "untrusted project host-assets/ must not be loaded as host scope: {skills_stdout}"
     );
 }
 

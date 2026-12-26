@@ -111,15 +111,7 @@ fn run_with_usage(args: &[OsString], usage: &str) -> ExitCode {
 }
 
 fn discover_cli_skills(project: &Path, user: &Path) -> vesicle_skills::FilesystemSkillInspection {
-    let host_assets = crate::runtime_paths::resolve_host_assets_dir_opt();
-    resolve_filesystem_skills(
-        project,
-        user,
-        &ResolveFilesystemSkillsOptions {
-            host_assets_directory: host_assets.as_deref(),
-            ..ResolveFilesystemSkillsOptions::default()
-        },
-    )
+    resolve_filesystem_skills(project, user, &ResolveFilesystemSkillsOptions::default())
 }
 
 fn dirs() -> Result<(std::path::PathBuf, std::path::PathBuf), String> {

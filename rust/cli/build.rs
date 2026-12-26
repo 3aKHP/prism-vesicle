@@ -15,51 +15,57 @@ fn main() {
             env::var("CARGO_PKG_VERSION").expect("CARGO_PKG_VERSION must be set by Cargo")
         });
 
+    if product_version.chars().any(char::is_control) {
+        panic!("VESICLE_PRODUCT_VERSION must not contain control characters.");
+    }
+    let (major, minor, patch) = parse_numeric_version(&product_version);
+
     println!("cargo:rustc-env=VESICLE_PRODUCT_VERSION={product_version}");
 
     if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;
     }
 
-    embed_windows_brand_resources(&product_version);
+    embed_windows_brand_resources(major, minor, patch);
 }
 
-fn embed_windows_brand_resources(product_version: &str) {
-    let (major, minor, patch) = parse_numeric_version(product_version);
+fn embed_windows_brand_resources(major: u16, minor: u16, patch: u16) {
     let version_dots = format!("{major}.{minor}.{patch}.0");
     let version_commas = format!("{major},{minor},{patch},0");
 
     let manifest_dir =
         PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR must be set"));
-    let icon_rel = manifest_dir
+    let icon_source = manifest_dir
         .join("..")
         .join("..")
         .join("brand")
         .join("windows")
         .join("prism-vesicle.ico");
-    if !icon_rel.is_file() {
+    if !icon_source.is_file() {
         panic!(
             "Windows brand icon missing at {}; refusing to build an unbranded Windows binary.",
-            icon_rel.display()
+            icon_source.display()
         );
     }
-    let icon_canonical = fs::canonicalize(&icon_rel).unwrap_or_else(|err| {
-        panic!(
-            "Failed to canonicalize Windows brand icon {}: {err}",
-            icon_rel.display()
-        )
-    });
-    let icon_escaped = escape_rc_path(&icon_canonical);
 
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR must be set"));
+    let staged_icon = out_dir.join("prism-vesicle.ico");
+    fs::copy(&icon_source, &staged_icon).unwrap_or_else(|err| {
+        panic!(
+            "Failed to stage Windows brand icon {} -> {}: {err}",
+            icon_source.display(),
+            staged_icon.display()
+        )
+    });
+
     let rc_path = out_dir.join("prism-vesicle.rc");
-    let rc_content = render_rc_script(&icon_escaped, &version_commas, &version_dots);
+    let rc_content = render_rc_script(&version_commas, &version_dots);
     fs::write(&rc_path, rc_content)
         .unwrap_or_else(|err| panic!("Failed to write {}: {err}", rc_path.display()));
 
     let target_env = env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
     let target_arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
-    let compiled = compile_rc_file(&rc_path, &out_dir, &target_arch, &target_env);
+    let compiled = compile_rc_file(&out_dir, &target_arch, &target_env);
 
     println!(
         "cargo:rustc-link-arg-bin=prism-vesicle={}",
@@ -79,23 +85,9 @@ fn parse_numeric_version(version: &str) -> (u16, u16, u16) {
     (parts[0], parts[1], parts[2])
 }
 
-fn escape_rc_path(path: &Path) -> String {
-    let raw = path.to_string_lossy();
-    // Strip Windows verbatim path prefixes (`\\?\C:\...` -> `C:\...`,
-    // `\\?\UNC\server\share` -> `\\server\share`) that older resource compilers reject.
-    let stripped = if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
-        format!(r"\\{unc}")
-    } else if let Some(drive) = raw.strip_prefix(r"\\?\") {
-        drive.to_owned()
-    } else {
-        raw.into_owned()
-    };
-    stripped.replace('\\', r"\\").replace('"', r#"\""#)
-}
-
-fn render_rc_script(escaped_ico_path: &str, version_commas: &str, version_dots: &str) -> String {
+fn render_rc_script(version_commas: &str, version_dots: &str) -> String {
     format!(
-        r#"1 ICON "{escaped_ico_path}"
+        r#"1 ICON "prism-vesicle.ico"
 
 1 VERSIONINFO
 FILEVERSION {version_commas}
@@ -135,46 +127,54 @@ enum ResourceCompiler {
     Windres(PathBuf),
 }
 
-fn compile_rc_file(rc_path: &Path, out_dir: &Path, target_arch: &str, target_env: &str) -> PathBuf {
-    let compiler = find_resource_compiler(target_arch).unwrap_or_else(|| {
+fn compile_rc_file(out_dir: &Path, target_arch: &str, target_env: &str) -> PathBuf {
+    let compiler = find_resource_compiler(target_arch, target_env).unwrap_or_else(|| {
         panic!(
-            "No Windows resource compiler (rc.exe, llvm-rc, or windres) found; \
+            "No Windows resource compiler found for target_arch={target_arch} target_env={target_env}; \
              cannot embed Windows PE brand icon and VersionInfo into prism-vesicle.exe."
         )
     });
 
-    let (output_path, mut cmd) = match compiler {
+    let (output_name, mut cmd) = match compiler {
         ResourceCompiler::MsRc(exe) => {
-            let res = out_dir.join("prism-vesicle.res");
             let mut command = Command::new(&exe);
-            command.arg("/nologo").arg("/fo").arg(&res).arg(rc_path);
-            (res, command)
+            command
+                .arg("/nologo")
+                .arg("/c")
+                .arg("65001")
+                .arg("/fo")
+                .arg("prism-vesicle.res")
+                .arg("prism-vesicle.rc");
+            ("prism-vesicle.res", command)
         }
         ResourceCompiler::LlvmRc(exe) => {
-            let res = out_dir.join("prism-vesicle.res");
             let mut command = Command::new(&exe);
-            command.arg("/fo").arg(&res).arg(rc_path);
-            (res, command)
+            command
+                .arg("/fo")
+                .arg("prism-vesicle.res")
+                .arg("prism-vesicle.rc");
+            ("prism-vesicle.res", command)
         }
         ResourceCompiler::Windres(exe) => {
             let use_coff = target_env == "gnu";
-            let out = out_dir.join(if use_coff {
+            let out_name = if use_coff {
                 "prism-vesicle.res.o"
             } else {
                 "prism-vesicle.res"
-            });
+            };
             let mut command = Command::new(&exe);
             command
                 .arg("-O")
                 .arg(if use_coff { "coff" } else { "res" })
                 .arg("-i")
-                .arg(rc_path)
+                .arg("prism-vesicle.rc")
                 .arg("-o")
-                .arg(&out);
-            (out, command)
+                .arg(out_name);
+            (out_name, command)
         }
     };
 
+    cmd.current_dir(out_dir);
     let output = cmd
         .output()
         .unwrap_or_else(|err| panic!("Failed to invoke Windows resource compiler: {err}"));
@@ -186,6 +186,8 @@ fn compile_rc_file(rc_path: &Path, out_dir: &Path, target_arch: &str, target_env
             String::from_utf8_lossy(&output.stderr),
         );
     }
+
+    let output_path = out_dir.join(output_name);
     if !output_path.is_file() {
         panic!(
             "Windows resource compiler succeeded but did not produce {}.",
@@ -195,7 +197,32 @@ fn compile_rc_file(rc_path: &Path, out_dir: &Path, target_arch: &str, target_env
     output_path
 }
 
-fn find_resource_compiler(target_arch: &str) -> Option<ResourceCompiler> {
+fn find_resource_compiler(target_arch: &str, target_env: &str) -> Option<ResourceCompiler> {
+    if target_env == "gnu" {
+        let candidates: &[&str] = match target_arch {
+            "x86_64" => &[
+                "x86_64-w64-mingw32-windres.exe",
+                "x86_64-w64-mingw32-windres",
+                "windres.exe",
+                "windres",
+            ],
+            "aarch64" => &[
+                "aarch64-w64-mingw32-windres.exe",
+                "aarch64-w64-mingw32-windres",
+                "windres.exe",
+                "windres",
+            ],
+            "x86" => &[
+                "i686-w64-mingw32-windres.exe",
+                "i686-w64-mingw32-windres",
+                "windres.exe",
+                "windres",
+            ],
+            _ => &["windres.exe", "windres"],
+        };
+        return find_in_path(candidates).map(ResourceCompiler::Windres);
+    }
+
     if let Some(rc) = find_in_path(&["rc.exe"]) {
         return Some(ResourceCompiler::MsRc(rc));
     }

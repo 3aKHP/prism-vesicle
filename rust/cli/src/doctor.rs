@@ -76,15 +76,8 @@ pub(super) fn run() -> Result<String, InspectError> {
 }
 
 fn skills(project: &Path, config: &Path, report: &mut String) {
-    let host_assets = crate::runtime_paths::resolve_host_assets_dir_opt();
-    let inspection = resolve_filesystem_skills(
-        project,
-        config,
-        &ResolveFilesystemSkillsOptions {
-            host_assets_directory: host_assets.as_deref(),
-            ..ResolveFilesystemSkillsOptions::default()
-        },
-    );
+    let inspection =
+        resolve_filesystem_skills(project, config, &ResolveFilesystemSkillsOptions::default());
     let shadowed = inspection
         .result
         .diagnostics
@@ -167,14 +160,32 @@ pub(super) fn run_json() -> Result<String, InspectError> {
         }),
     };
 
-    let host_assets = crate::runtime_paths::resolve_host_assets_dir_opt();
+    let mcp_json = match Dotenv::load() {
+        Ok(env_file) => match ConfigView::Mcp.read() {
+            Ok(None) => serde_json::json!({ "status": "not configured", "serverCount": 0 }),
+            Ok(Some(source)) if source.is_empty() => {
+                serde_json::json!({ "status": "not configured", "serverCount": 0 })
+            }
+            Ok(Some(source)) => match McpRegistry::parse(&source, &env_file) {
+                Ok(registry) if registry.enabled => serde_json::json!({
+                    "status": "enabled",
+                    "serverCount": registry.servers.len(),
+                }),
+                Ok(registry) => serde_json::json!({
+                    "status": "disabled",
+                    "serverCount": registry.servers.len(),
+                }),
+                Err(_) => serde_json::json!({ "status": "invalid" }),
+            },
+            Err(_) => serde_json::json!({ "status": "unavailable" }),
+        },
+        Err(_) => serde_json::json!({ "status": "unavailable" }),
+    };
+
     let skill_inspection = resolve_filesystem_skills(
         &project,
         config_path,
-        &ResolveFilesystemSkillsOptions {
-            host_assets_directory: host_assets.as_deref(),
-            ..ResolveFilesystemSkillsOptions::default()
-        },
+        &ResolveFilesystemSkillsOptions::default(),
     );
     let shadowed = skill_inspection
         .result
@@ -193,6 +204,7 @@ pub(super) fn run_json() -> Result<String, InspectError> {
         "validation": validation,
         "provider": provider_json,
         "permissions": permissions_json,
+        "mcp": mcp_json,
         "harness": harness_json,
         "skills": {
             "valid": skill_inspection.result.skills.len(),

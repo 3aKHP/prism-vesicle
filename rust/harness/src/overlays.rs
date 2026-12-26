@@ -83,10 +83,7 @@ impl<'a> AssetStack<'a> {
             selection,
             project,
             configuration,
-            host: std::env::var_os("VESICLE_HOST_ASSETS_DIR")
-                .filter(|value| !value.is_empty())
-                .map(PathBuf::from)
-                .unwrap_or_else(|| bundle.join("host-assets")),
+            host: crate::host_assets_dir(bundle),
         }
     }
 

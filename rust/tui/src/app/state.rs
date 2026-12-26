@@ -25,8 +25,8 @@ use crate::{
     composer::ComposerState,
     panels::{
         BottomSurfaceState, DispatchContext, GatePromptState, MigrationPromptState,
-        PermissionPromptState, QualityDecisionPromptState, QuestionPromptState, ShellPage,
-        sync_reader_for_surface,
+        PermissionPromptState, QualityDecisionPromptState, QuestionPromptState, SessionPickerState,
+        ShellPage, sync_reader_for_surface,
     },
     queue::{CommandScheduler, CtrlCExitGuard, InputQueue, PromptEscapeController},
     reading::ReadingController,
@@ -83,6 +83,7 @@ pub struct TuiAppConfig {
     pub reduced_motion: bool,
     pub title_config: TerminalTitleConfig,
     pub env_theme_raw: Option<String>,
+    pub open_resume_picker: bool,
 }
 
 impl Default for TuiAppConfig {
@@ -100,6 +101,7 @@ impl Default for TuiAppConfig {
                 is_tty: false,
             },
             env_theme_raw: None,
+            open_resume_picker: false,
         }
     }
 }
@@ -264,6 +266,32 @@ impl TuiApp {
         app.sync_auto_theme_schedule(Local::now());
         app.sync_terminal_title();
         app
+    }
+
+    /// Execute bridge-backed startup actions requested by `TuiAppConfig`
+    /// (such as `-r`/`--resume` opening the session picker immediately).
+    pub fn apply_startup_actions(&mut self, bridge: &mut dyn TuiHostBridge) {
+        if self.config.open_resume_picker {
+            self.open_resume_picker(bridge);
+        }
+    }
+
+    /// Populate and open the `/resume` session picker from the host bridge.
+    pub fn open_resume_picker(&mut self, bridge: &mut dyn TuiHostBridge) {
+        match bridge.list_sessions() {
+            Ok(sessions) => {
+                self.cached_sessions = sessions
+                    .iter()
+                    .map(|s| SessionCandidate {
+                        session_id: s.session_id.clone(),
+                        preview: s.title.clone().unwrap_or_else(|| s.preview.clone()),
+                    })
+                    .collect();
+                self.bottom_surface.session = Some(SessionPickerState::new(sessions));
+                self.sync_reader();
+            }
+            Err(err) => self.push_system_notice(err, true),
+        }
     }
 
     /// Replace the clipboard backend (used in deterministic tests).

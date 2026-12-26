@@ -44,13 +44,25 @@ const DOCTOR_USAGE: &str = "Usage:
 const PROMPT_USAGE: &str = "Usage: vesicle prompt dump|shape --engine <id>
 Engines: etl, runtime, evaluate, weaver, weaver-orch, dyad, stage";
 
+const CONFIG_USAGE: &str = "Usage:
+  vesicle config path
+  vesicle config show <providers|env|permissions|mcp|quality|settings|preferences>
+  vesicle config validate
+  vesicle config discover-models <provider>
+  vesicle config set <file> <key> <value>
+  vesicle config unset <file> <key>
+  vesicle config add-provider --json <entry> | remove-provider <id>
+  vesicle config add-model <provider> --json <entry> | remove-model <provider> <id>
+  vesicle config add-mcp --json <entry> | remove-mcp <id>
+  vesicle config env-set-empty <key> | env-set-proxy <url> | env-remove <key>";
+
 #[derive(Default)]
 struct LaunchFlags {
     engine: Option<String>,
     provider: Option<String>,
     model: Option<String>,
     resume_session_id: Option<String>,
-    resume_flag: bool,
+    open_resume_picker: bool,
     dark: bool,
     light: bool,
     dangerously_skip_permissions: bool,
@@ -75,7 +87,7 @@ impl LaunchFlags {
             || self.provider.is_some()
             || self.model.is_some()
             || self.resume_session_id.is_some()
-            || self.resume_flag
+            || self.open_resume_picker
             || self.dark
             || self.light
             || self.dangerously_skip_permissions
@@ -214,7 +226,11 @@ fn parse_invocation(
                 flags.dangerously_skip_permissions = true;
                 i += 1;
             }
-            "--engine" | "--provider" | "--model" | "--resume" => {
+            "--resume" => {
+                flags.open_resume_picker = true;
+                i += 1;
+            }
+            "--engine" | "--provider" | "--model" => {
                 i += parse_launch_value_option(raw_args, i, &mut flags)?;
             }
             t if t.starts_with("--engine=")
@@ -233,7 +249,7 @@ fn parse_invocation(
                     match ch {
                         'v' | 'V' => version = true,
                         'h' => help = true,
-                        'r' => flags.resume_flag = true,
+                        'r' => flags.open_resume_picker = true,
                         other => {
                             return Err((format!("Unknown option: -{other}"), ExitCode::from(2)));
                         }
@@ -317,7 +333,11 @@ fn parse_invocation(
                 flags.dangerously_skip_permissions = true;
                 i += 1;
             }
-            "--engine" | "--provider" | "--model" | "--resume" => {
+            "--resume" => {
+                flags.open_resume_picker = true;
+                i += 1;
+            }
+            "--engine" | "--provider" | "--model" => {
                 i += parse_launch_value_option(raw_args, i, &mut flags)?;
             }
             t if t.starts_with("--engine=")
@@ -334,7 +354,7 @@ fn parse_invocation(
             t if t.len() > 1 && t.starts_with('-') => {
                 for ch in t[1..].chars() {
                     if ch == 'r' {
-                        flags.resume_flag = true;
+                        flags.open_resume_picker = true;
                     } else {
                         return Err((format!("Unknown option: -{ch}"), ExitCode::from(2)));
                     }
@@ -446,17 +466,6 @@ fn parse_launch_value_option(
     flags: &mut LaunchFlags,
 ) -> Result<usize, (String, ExitCode)> {
     let flag = args[index].to_str().unwrap_or("");
-    if flag == "--resume" {
-        flags.resume_flag = true;
-        if let Some(next) = args.get(index + 1).and_then(|v| v.to_str())
-            && !next.is_empty()
-            && !next.starts_with('-')
-        {
-            flags.resume_session_id = Some(next.to_owned());
-            return Ok(2);
-        }
-        return Ok(1);
-    }
     let val = args
         .get(index + 1)
         .and_then(|v| v.to_str())
@@ -486,7 +495,6 @@ fn parse_launch_equals_option(
         "--provider" => flags.provider = Some(val.to_owned()),
         "--model" => flags.model = Some(val.to_owned()),
         "--resume" => {
-            flags.resume_flag = true;
             flags.resume_session_id = Some(val.to_owned());
         }
         _ => return Err((format!("Unknown option: {token}"), ExitCode::from(2))),
@@ -528,12 +536,14 @@ fn launch_tui(explicit_project: Option<&OsStr>, flags: LaunchFlags, locale: Loca
         },
     };
 
+    let open_resume_picker = flags.open_resume_picker && flags.resume_session_id.is_none();
     let opts = TuiLaunchOptions {
         project_root,
         engine: flags.engine.unwrap_or_else(|| "etl".to_owned()),
         provider: flags.provider,
         model: flags.model,
         resume_session_id: flags.resume_session_id,
+        open_resume_picker,
         theme,
         locale,
         dangerously_skip_permissions: flags.dangerously_skip_permissions,
@@ -580,7 +590,7 @@ fn dispatch_command(
     locale: Locale,
 ) -> ExitCode {
     if !matches!(name, "tui" | "launch" | "dev") {
-        if top_flags.resume_flag || top_flags.resume_session_id.is_some() {
+        if top_flags.open_resume_picker || top_flags.resume_session_id.is_some() {
             let _ = writeln!(
                 io::stderr(),
                 "`--resume`/`-r` only applies to launching the TUI."
@@ -630,43 +640,43 @@ fn dispatch_command(
         "config" => run_config_product(args, locale),
         "instructions" | "artifact" | "validate" => {
             if args.iter().any(|arg| arg == "--help" || arg == "-h") {
-                return crate::write_output(workbench::USAGE);
+                return crate::write_output(product_usage(workbench::USAGE));
             }
             crate::write_session_result(workbench::run(name, args))
         }
         "quality" => {
             if args.is_empty() || args.iter().any(|arg| arg == "--help" || arg == "-h") {
-                return crate::write_output(quality_cmd::USAGE);
+                return crate::write_output(product_usage(quality_cmd::USAGE));
             }
             crate::write_session_result(quality_cmd::run(args))
         }
         "stage" => {
             if args.is_empty() || args.iter().any(|arg| arg == "--help" || arg == "-h") {
-                return crate::write_output(stage_cmd::USAGE);
+                return crate::write_output(product_usage(stage_cmd::USAGE));
             }
             crate::write_session_result(stage_cmd::run(args))
         }
         "agents" => {
             if args.is_empty() || args.iter().any(|arg| arg == "--help" || arg == "-h") {
-                return crate::write_output(subagent_cmd::USAGE);
+                return crate::write_output(product_usage(subagent_cmd::USAGE));
             }
             crate::write_session_result(subagent_cmd::run(args))
         }
         "mcp" => {
             if args.is_empty() || args.iter().any(|arg| arg == "--help" || arg == "-h") {
-                return crate::write_output(mcp_cmd::USAGE);
+                return crate::write_output(product_usage(mcp_cmd::USAGE));
             }
             crate::write_session_result(mcp_cmd::run(args))
         }
         "session" => {
             if args.is_empty() || matches!(args, [help] if help == "--help" || help == "-h") {
-                return crate::write_output(session_compaction::USAGE);
+                return crate::write_output(product_usage(session_compaction::USAGE));
             }
             crate::write_session_result(session::run(args))
         }
         "process" => {
             if args.is_empty() || matches!(args, [help] if help == "--help" || help == "-h") {
-                return crate::write_output(process::USAGE);
+                return crate::write_output(product_usage(process::USAGE));
             }
             crate::write_session_result(process::run(args))
         }
@@ -722,7 +732,11 @@ fn run_tui_subcommand(args: &[OsString], mut flags: LaunchFlags, locale: Locale)
                 flags.dangerously_skip_permissions = true;
                 i += 1;
             }
-            "--engine" | "--provider" | "--model" | "--resume" => {
+            "--resume" | "-r" => {
+                flags.open_resume_picker = true;
+                i += 1;
+            }
+            "--engine" | "--provider" | "--model" => {
                 match parse_launch_value_option(args, i, &mut flags) {
                     Ok(consumed) => i += consumed,
                     Err((msg, code)) => {
@@ -740,10 +754,6 @@ fn run_tui_subcommand(args: &[OsString], mut flags: LaunchFlags, locale: Locale)
                     let _ = writeln!(io::stderr(), "{msg}");
                     return code;
                 }
-                i += 1;
-            }
-            "-r" => {
-                flags.resume_flag = true;
                 i += 1;
             }
             t if t.starts_with('-') => {
@@ -844,8 +854,12 @@ fn run_debug_product(args: &[OsString]) -> ExitCode {
         [sub] if sub == "tui-bootstrap" => {
             let markdown = vesicle_tui::markdown::markdown_runtime_diagnostic();
             let bundle_ok = vesicle_harness::bundled_root()
-                .map(|root| runtime_paths::resolve_host_assets_dir(&root).is_dir())
-                .unwrap_or(false);
+                .ok()
+                .filter(|root| {
+                    vesicle_harness::verify_pack(root, vesicle_harness::Layout::Bundled).is_ok()
+                        && runtime_paths::resolve_host_assets_dir(root).is_dir()
+                })
+                .is_some();
             let ok = markdown.ok && bundle_ok;
             let payload = serde_json::json!({
                 "ok": ok,
@@ -868,13 +882,20 @@ fn run_debug_product(args: &[OsString]) -> ExitCode {
 }
 
 fn run_prompt_product(args: &[OsString]) -> ExitCode {
-    if args.is_empty() || args.iter().any(|arg| arg == "--help" || arg == "-h") {
+    if args.is_empty() {
+        let _ = writeln!(io::stderr(), "{PROMPT_USAGE}");
+        return ExitCode::from(2);
+    }
+    if args.iter().any(|arg| arg == "--help" || arg == "-h") {
         return write_stdout_bytes(format!("{PROMPT_USAGE}\n").as_bytes());
     }
     write_inspect_result(prompt::run(args), false)
 }
 
 fn run_config_product(args: &[OsString], locale: Locale) -> ExitCode {
+    if matches!(args, [flag] if flag == "--help" || flag == "-h") {
+        return write_stdout_bytes(format!("{CONFIG_USAGE}\n").as_bytes());
+    }
     if matches!(args, [action] if action == "validate") {
         return crate::run_validation();
     }
@@ -896,6 +917,10 @@ fn run_config_product(args: &[OsString], locale: Locale) -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+fn product_usage(raw: &str) -> String {
+    raw.replace("vesicle-rust-dev", "vesicle")
 }
 
 fn write_inspect_result(result: Result<String, InspectError>, json_errors: bool) -> ExitCode {

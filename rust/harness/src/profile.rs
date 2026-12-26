@@ -247,11 +247,11 @@ fn external_assets(
     {
         std::path::PathBuf::from(dir)
     } else {
-        match layout {
+        let base = match layout {
             Layout::Bundled => root.to_owned(),
             Layout::Managed => bundled_root()?,
-        }
-        .join("host-assets")
+        };
+        crate::host_assets_dir(&base)
     };
     let mut remaining = super::INVENTORY_LIMIT;
     for name in &inventory.manifest().external_host_assets {
